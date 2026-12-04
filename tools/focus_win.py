@@ -1,4 +1,4 @@
-# 把 KG笔记 主窗口置前并打印窗口矩形（给 one_shot.py 用）。
+# 把 焦点笔记 主窗口置前并打印窗口矩形（给 one_shot.py 用）。
 # 用法：python tools/focus_win.py            → 输出 "l t r b"
 #       python tools/focus_win.py --no-focus → 只打印矩形，不置前
 import ctypes
@@ -8,7 +8,7 @@ from ctypes import wintypes
 u = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
-TITLE = "KG笔记"
+TITLE = "焦点笔记"
 
 
 class RECT(ctypes.Structure):

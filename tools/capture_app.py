@@ -55,7 +55,7 @@ START_HOME = VIA_CARD or HOME_ONLY or bool(VIEW_CLICK) or MORE_CLICK
 proc = subprocess.Popen([EXE] if START_HOME else [EXE, "--open-first"])
 if START_HOME:
     import uiautomation as auto
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(8):
         print("NO WINDOW (home)")
         proc.kill()
@@ -123,7 +123,7 @@ if VIA_CARD:
     # 需要核对真实界面时改走用户路径：启动到首页 → UIA 点第一张卡片进编辑页。
     # 用法：FOCUSNOTE_VIA_CARD=1 python tools/capture_app.py 12
     import uiautomation as auto
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(8):
         print("NO WINDOW (home)")
         proc.kill()
@@ -163,7 +163,7 @@ if proc.poll() is not None:
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     print("NO WINDOW")
     sys.exit(2)

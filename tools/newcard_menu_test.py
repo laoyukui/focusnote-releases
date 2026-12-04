@@ -19,7 +19,7 @@ env["FOCUSNOTE_FORCE_LICENSE"] = "paid"
 proc = subprocess.Popen([EXE], env=env)
 time.sleep(14)
 
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(3):
     print("FAIL 窗口没起来")
     sys.exit(1)

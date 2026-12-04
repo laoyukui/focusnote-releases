@@ -43,7 +43,7 @@ def grab(path):
     g.DeleteDC.argtypes = [wintypes.HDC]
     u.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     rc = wintypes.RECT()
     u.GetClientRect(hwnd, ctypes.byref(rc))
     w, h = rc.right, rc.bottom
@@ -69,7 +69,7 @@ env = dict(os.environ, FOCUSNOTE_LIBRARY=LIB, FOCUSNOTE_FORCE_LICENSE="paid")
 proc = subprocess.Popen([EXE], env=env)
 time.sleep(11)
 
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(3):
     print("NO WINDOW")
     sys.exit(2)

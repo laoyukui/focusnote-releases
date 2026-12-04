@@ -43,7 +43,7 @@ def grab(path):
     g.DeleteDC.argtypes = [wintypes.HDC]
     u.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     rc = wintypes.RECT()
     u.GetClientRect(hwnd, ctypes.byref(rc))
     w, h = rc.right, rc.bottom
@@ -69,7 +69,7 @@ if proc.poll() is not None:
     print("APP EXITED code=%d" % proc.returncode)
     sys.exit(1)
 
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(3):
     print("NO WINDOW")
     sys.exit(2)
@@ -77,7 +77,7 @@ if not win.Exists(3):
 # UIA 里卡片区不是标准 ScrollViewer（ItemsRepeater），直接发滚轮事件。
 u = ctypes.windll.user32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 u.SetForegroundWindow(hwnd)
 time.sleep(0.8)
 rc = wintypes.RECT()

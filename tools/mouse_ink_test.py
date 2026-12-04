@@ -27,7 +27,7 @@ ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.SetCursorPos.restype = wintypes.BOOL
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     print("NO WINDOW")
     raise SystemExit(2)

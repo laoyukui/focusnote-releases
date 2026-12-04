@@ -193,7 +193,7 @@ def main():
         f_desc = ImageFont.truetype("C:/Windows/Fonts/msyh.ttc", 14)
     except OSError:
         f_title = f_name = f_desc = ImageFont.load_default()
-    bd.text((24, 20), "KG笔记 · 新工具栏图标（11 枚）", font=f_title, fill="#2B2B33")
+    bd.text((24, 20), "焦点笔记 · 新工具栏图标（11 枚）", font=f_title, fill="#2B2B33")
     bd.text((24, 58), "已去掉白边与水印 · 按工具栏真实顺序排列", font=f_desc, fill="#7A7A88")
     for i, key in enumerate(ORDER):
         col, row = i % cols, i // cols
@@ -224,7 +224,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KG笔记 · 工具栏图标预览</title>
+<title>焦点笔记 · 工具栏图标预览</title>
 <style>
   :root{ --accent:__ACCENT__; --ink:#26252E; --sub:#7B7B89; --line:#E9E7F2; }
   *{box-sizing:border-box}
@@ -320,7 +320,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="window">
     <div class="titlebar">
-      <span class="back">‹ 返回首页</span><span>KG笔记 · 随记</span>
+      <span class="back">‹ 返回首页</span><span>焦点笔记 · 随记</span>
       <span class="sp"></span><span class="winbtns">—　▢　✕</span>
     </div>
     <div class="toolbar" id="toolbar">

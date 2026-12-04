@@ -46,7 +46,7 @@ time.sleep(1.0)
 
 _env = dict(os.environ, FOCUSNOTE_BITMAP_LOG="1")
 proc = subprocess.Popen([EXE], env=_env)
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(10):
     print("NO WINDOW")
     proc.kill()

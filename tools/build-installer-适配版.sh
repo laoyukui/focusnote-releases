@@ -23,9 +23,9 @@ find "$PUBLISH" -name '*.pdb' -delete
 du -sh "$PUBLISH"
 
 echo "[3/3] 编译安装包 (LZMA2)"
-rm -f "$ROOT/发布/KG笔记-Setup-"*.exe
+rm -f "$ROOT/发布/焦点笔记-Setup-"*.exe
 "$ISCC" "$ROOT/installer/焦点笔记.iss" 2>&1 | grep -E "Successful|Error|aborted|Compiling|Issuer" | tail -8
 
 echo "=== 产物 ==="
-ls -lh "$ROOT/发布/KG笔记-Setup-"*.exe
+ls -lh "$ROOT/发布/焦点笔记-Setup-"*.exe
 echo "DONE"

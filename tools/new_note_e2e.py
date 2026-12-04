@@ -51,7 +51,7 @@ def one_round(i):
     env = dict(os.environ, FOCUSNOTE_LIBRARY=LIB)
     proc = subprocess.Popen([EXE, "--new-note"], env=env)
 
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(20):
         print("round %d: 没有窗口" % i)
         proc.kill()

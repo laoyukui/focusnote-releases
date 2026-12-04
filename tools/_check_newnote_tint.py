@@ -94,7 +94,7 @@ if proc.poll() is not None:
 
 import uiautomation as auto
 
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 print("window exists:", win.Exists(8))
 
 radios, labels = [], []

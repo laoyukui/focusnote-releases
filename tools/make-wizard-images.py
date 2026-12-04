@@ -65,7 +65,7 @@ def make_large():
 
     d = ImageDraw.Draw(img)
     f = pick_font(18)
-    text = "KG笔记"
+    text = "焦点笔记"
     tw = d.textlength(text, font=f)
     d.text(((w - tw) / 2, h * 0.72), text, font=f, fill=(236, 234, 255))
 

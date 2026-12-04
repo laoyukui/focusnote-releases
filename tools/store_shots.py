@@ -137,7 +137,7 @@ u.FindWindowW.restype = wintypes.HWND
 def find_window(deadline=45):
     end = time.time() + deadline
     while time.time() < end:
-        hwnd = u.FindWindowW(None, "KG笔记")
+        hwnd = u.FindWindowW(None, "焦点笔记")
         if hwnd:
             return hwnd
         time.sleep(0.5)

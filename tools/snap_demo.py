@@ -123,7 +123,7 @@ def main():
             print(line)
 
     time.sleep(1.2)
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     if hwnd:
         shot(hwnd, OUT)
 

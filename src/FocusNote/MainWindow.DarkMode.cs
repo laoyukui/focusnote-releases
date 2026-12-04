@@ -220,7 +220,7 @@ public sealed partial class MainWindow
             AddProbeStroke(page, 80, 440, 560, 440);
             SetScroll(page.Top);
             await Task.Delay(1500);
-            // 别改窗口标题：外部 PrintWindow 截图靠 "KG笔记" 找窗口
+            // 别改窗口标题：外部 PrintWindow 截图靠 "焦点笔记" 找窗口
             InkProbe.Log($"{tag} ready theme={ThemeService.Current} dark={ThemeService.IsDark}");
         }
         catch (Exception ex)

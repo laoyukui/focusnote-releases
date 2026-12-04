@@ -23,7 +23,7 @@ for i in range(N):
         print(i, results[-1], flush=True)
         continue
 
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(3):
         results.append("没有窗口")
         print(i, results[-1], flush=True)

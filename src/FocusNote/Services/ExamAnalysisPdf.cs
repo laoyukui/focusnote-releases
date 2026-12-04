@@ -65,7 +65,7 @@ internal static class ExamAnalysisPdf
 
         var doc = new PdfSharp.Pdf.PdfDocument();
         doc.Info.Title = "试卷分析 · " + report.Title;
-        doc.Info.Creator = "KG笔记";
+        doc.Info.Creator = "焦点笔记";
         doc.Info.Subject = report.Subject;
 
         var w = new Writer(doc);
@@ -401,7 +401,7 @@ internal static class ExamAnalysisPdf
 
             var y = PageH - 32;
             g.DrawLine(RulePen, MarginX, y - 9, PageW - MarginX, y - 9);
-            g.DrawString("KG笔记 · 试卷分析报告", F(8), FaintBrush, MarginX, y, XStringFormats.TopLeft);
+            g.DrawString("焦点笔记 · 试卷分析报告", F(8), FaintBrush, MarginX, y, XStringFormats.TopLeft);
             g.DrawString($"第 {i + 1} / {total} 页", F(8), FaintBrush,
                          PageW - MarginX, y, XStringFormats.TopRight);
 

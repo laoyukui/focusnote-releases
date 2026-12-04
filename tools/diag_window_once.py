@@ -34,7 +34,7 @@ proc = subprocess.Popen([exe, "--snap-live"], env=env,
                         stdout=open(os.path.join(os.environ["TEMP"], "diag_out.txt"), "wb"))
 time.sleep(12)
 
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 print("hwnd=", hwnd)
 if not hwnd:
     proc.kill()

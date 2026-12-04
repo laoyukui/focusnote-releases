@@ -55,7 +55,7 @@ time.sleep(1.5)  # 让探针收尾、窗口稳定
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     import uiautomation as auto
     wins = [c for c in auto.GetRootControl().GetChildren()

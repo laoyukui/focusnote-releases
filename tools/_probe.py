@@ -23,7 +23,7 @@ subprocess.run(["taskkill", "/F", "/IM", "FocusNote.exe"], capture_output=True)
 time.sleep(1.0)
 proc = subprocess.Popen([EXE])
 
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(10):
     print("NO WINDOW")
     proc.kill()
@@ -72,7 +72,7 @@ if proc.poll() is not None:
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 print("hwnd=" + str(hwnd))
 
 HDC = wintypes.HDC

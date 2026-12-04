@@ -116,7 +116,7 @@ def main():
         print("首页就崩了 code=%d" % proc.returncode)
         return 1
 
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(6):
         print("没有窗口")
         return 2
@@ -164,7 +164,7 @@ def main():
     time.sleep(0.5)
 
     rect = win.BoundingRectangle
-    cx, cy, cw, ch = client_rect_of("KG笔记")
+    cx, cy, cw, ch = client_rect_of("焦点笔记")
     print("客户区 origin=(%d,%d) %dx%d" % (cx, cy, cw, ch))
 
     before = page_label(win)

@@ -150,7 +150,7 @@ def main():
     time.sleep(1.0)
 
     import uiautomation as auto
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(12):
         print("NO WINDOW")
         proc.kill()
@@ -184,7 +184,7 @@ def main():
     found[0].Click()
     time.sleep(6)
 
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     if not hwnd:
         print("NO HWND")
         proc.kill()

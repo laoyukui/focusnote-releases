@@ -119,7 +119,7 @@ def main():
     se_x, se_y = (float(v) for v in px.split(","))
     print("右下角手柄 client=(%.0f,%.0f)" % (se_x, se_y))
 
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     origin = wintypes.POINT(0, 0)
     u.ClientToScreen(hwnd, ctypes.byref(origin))
     sx, sy = origin.x + se_x, origin.y + se_y

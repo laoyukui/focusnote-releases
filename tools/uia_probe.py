@@ -29,7 +29,7 @@ def main():
     win = None
     for _ in range(30):
         time.sleep(1)
-        win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+        win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
         if win.Exists(0, 0):
             break
     if win is None or not win.Exists(0, 0):

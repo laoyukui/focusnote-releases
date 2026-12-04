@@ -62,12 +62,12 @@ time.sleep(2.0)
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     import uiautomation as auto
     for c in auto.GetRootControl().GetChildren():
         if c.ControlTypeName == "WindowControl" and c.Name and (
-                "KG" in c.Name or "笔记" in c.Name or "PROBE" in c.Name):
+                "焦点" in c.Name or "笔记" in c.Name or "PROBE" in c.Name):
             hwnd = c.NativeWindowHandle
             break
 if not hwnd:

@@ -35,7 +35,7 @@ if proc.poll() is not None:
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 u, g = ctypes.windll.user32, ctypes.windll.gdi32
 u.FindWindowW.restype = wintypes.HWND
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     print("NO WINDOW")
     sys.exit(2)

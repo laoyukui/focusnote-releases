@@ -117,7 +117,7 @@ def main():
         proc.kill()
         return 2
 
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     origin = wintypes.POINT(0, 0)
     u.ClientToScreen(hwnd, ctypes.byref(origin))
     u.SetForegroundWindow(hwnd)

@@ -118,7 +118,7 @@ def main():
         return 2
 
     time.sleep(1.5)
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     if hwnd:
         u.SetForegroundWindow(hwnd)
         time.sleep(0.6)

@@ -187,7 +187,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KG笔记 · 工具栏边界预览</title>
+<title>焦点笔记 · 工具栏边界预览</title>
 <style>
   :root{ --accent:#6256E8; --ink:#2B2935; --sub:#84818F; --line:#E9E6F3; }
   *{box-sizing:border-box}

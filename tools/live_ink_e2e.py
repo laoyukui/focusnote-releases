@@ -154,7 +154,7 @@ def main():
 
     hwnd = u.FindWindowW(None, "PROBE LIVE-INK E2E")
     if not hwnd:
-        hwnd = u.FindWindowW(None, "KG笔记")
+        hwnd = u.FindWindowW(None, "焦点笔记")
     if not hwnd:
         print("NO HWND")
         proc.kill()

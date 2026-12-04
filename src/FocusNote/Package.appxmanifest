@@ -18,7 +18,7 @@
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>KG笔记</DisplayName>
+    <DisplayName>焦点笔记</DisplayName>
     <!-- 必须与 Partner Center「发布者显示名称」逐字一致，否则上传时报
          "PublisherDisplayName 不匹配"。该名称注册后不可自助修改。 -->
     <PublisherDisplayName>遗忘时间</PublisherDisplayName>
@@ -41,14 +41,14 @@
                  Executable="FocusNote.exe"
                  EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-          DisplayName="KG笔记"
+          DisplayName="焦点笔记"
           Description="手写笔迹笔记，本地优先，支持多页图层与 PDF 导出"
           BackgroundColor="transparent"
           Square150x150Logo="Assets\Logo.png"
           Square44x44Logo="Assets\SmallLogo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\WideLogo.png"
                           Square310x310Logo="Assets\LargeTile.png"
-                          ShortName="KG笔记" />
+                          ShortName="焦点笔记" />
         <!-- 底色必须等于 SplashScreen.png 的边缘色（#31815C），
              图片只有 620×300、铺不满屏幕，色值不一致会露出紫色边框。 -->
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#31815C" />

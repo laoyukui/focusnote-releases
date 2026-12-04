@@ -108,7 +108,7 @@ import uiautomation as auto
 
 print("exe=" + EXE)
 proc = subprocess.Popen([EXE, "--open-first"])
-win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
 if not win.Exists(20):
     print("NO WINDOW")
     proc.kill()

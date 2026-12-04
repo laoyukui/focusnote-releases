@@ -135,7 +135,7 @@ public sealed partial class MainWindow
             var dlg = new FocusDialog
             {
                 Title = "发现旧版笔记库",
-                Content = "你在「KG笔记」安装版里的笔记库还在本地。要导入到这个 Microsoft Store 版本吗？\n（导入后两个版本相互独立；以后也能在设置里再次导入）",
+                Content = "你在「焦点笔记」安装版里的笔记库还在本地。要导入到这个 Microsoft Store 版本吗？\n（导入后两个版本相互独立；以后也能在设置里再次导入）",
                 PrimaryButtonText = "导入",
                 CloseButtonText = "暂不导入"
             };
@@ -4914,7 +4914,7 @@ public sealed partial class MainWindow
         about.Children.Add(new TextBlock
         {
             // 读 csproj 的 <Version>，改版本号时不用再来改这里
-            Text = "KG笔记  "
+            Text = "焦点笔记  "
                  + (typeof(App).Assembly.GetName().Version is { } v ? v.ToString(3) : ""),
             FontSize = 12.5,
             Foreground = Res("TextPrimary")

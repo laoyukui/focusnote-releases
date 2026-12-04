@@ -1,4 +1,4 @@
-﻿; KG笔记 安装包脚本（Inno Setup）
+﻿; 焦点笔记 安装包脚本（Inno Setup）
 ;
 ; 编译：ISCC.exe 焦点笔记.iss
 ; 用 Inno Setup 6.2.2 的编译器 + 官方简体中文语言包。
@@ -9,7 +9,7 @@
 ; - 用户笔记在 %LOCALAPPDATA%\FocusNote\library，不在安装目录里，
 ;   所以卸载不会碰用户数据（有意为之：卸载不等于删笔记）。
 
-#define AppName "KG笔记"
+#define AppName "焦点笔记"
 #define AppVersion "0.9.130"
 #define AppExe "FocusNote.exe"
 #define SourceDir "..\发布\焦点笔记"
@@ -21,13 +21,13 @@ AppId={{5A3E7C21-9B4D-4F86-A1C3-2D8F4B6E9A70}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=KG笔记
+AppPublisher=焦点笔记
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#ProjectRoot}\发布
-OutputBaseFilename=KG笔记-Setup-{#AppVersion}
+OutputBaseFilename=焦点笔记-Setup-{#AppVersion}
 ; 文件属性里的版本号：不写的话「属性 → 详细信息」的文件版本是空白
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductVersion={#AppVersion}
@@ -194,11 +194,11 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
-; 0.9.37 ：软件改名 KG笔记。只清掉旧名字留下的快捷方式，
+; 软件改名回「焦点笔记」。只清掉旧名字「KG笔记」留下的快捷方式，
 ; 不碰桌面上的其它文件；笔记数据不受影响。老用户升级时凭 AppId 沿用原安装目录。
 [InstallDelete]
-Type: files; Name: "{autodesktop}\焦点笔记.lnk"
-Type: filesandordirs; Name: "{userprograms}\焦点笔记"
+Type: files; Name: "{autodesktop}\KG笔记.lnk"
+Type: filesandordirs; Name: "{userprograms}\KG笔记"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"

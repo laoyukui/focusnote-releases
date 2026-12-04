@@ -17,7 +17,7 @@ public enum LicenseState
 
 /// <summary>
 /// 微软商店买断制授权查询（支持免费试用）。
-/// 核心结论：商店本身就是「账号系统 + 收银台 + 订单记录 + 已购验证」，KG笔记不自建任何账号体系。
+/// 核心结论：商店本身就是「账号系统 + 收银台 + 订单记录 + 已购验证」，焦点笔记不自建任何账号体系。
 ///
 /// 三态判定（全部来自 StoreAppLicense）：
 /// - IsActive &amp;&amp; !IsTrial           → Purchased（全功能）

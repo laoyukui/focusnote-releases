@@ -24,7 +24,7 @@ u.FindWindowW.restype = wintypes.HWND
 
 
 def find():
-    return u.FindWindowW(None, "KG笔记")
+    return u.FindWindowW(None, "焦点笔记")
 
 
 hwnd = find()

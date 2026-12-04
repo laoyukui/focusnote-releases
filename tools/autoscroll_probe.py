@@ -69,7 +69,7 @@ try:
 
     import uiautomation as auto
 
-    win = auto.WindowControl(searchDepth=1, Name="KG笔记")
+    win = auto.WindowControl(searchDepth=1, Name="焦点笔记")
     if not win.Exists(8):
         print("NO WINDOW")
         sys.exit(2)
@@ -103,7 +103,7 @@ try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     u = ctypes.windll.user32
     u.FindWindowW.restype = wintypes.HWND
-    hwnd = u.FindWindowW(None, "KG笔记")
+    hwnd = u.FindWindowW(None, "焦点笔记")
     if not hwnd:
         print("NO WINDOW (editor)")
         sys.exit(2)

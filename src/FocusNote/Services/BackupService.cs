@@ -33,7 +33,7 @@ public sealed class BackupInfo
         : $"{Math.Max(1, Bytes / 1024)} KB";
 
     public string DetailText => Broken
-        ? "这个文件读不出来，可能不是KG笔记的备份"
+        ? "这个文件读不出来，可能不是焦点笔记的备份"
         : $"{NoteCount} 本笔记" + (IncludePdf ? $" · 含 {PdfCount} 个 PDF 原件" : " · 仅笔记数据");
 }
 
@@ -673,13 +673,13 @@ public static class BackupService
 
             var manifestPath = Path.Combine(staging, ManifestName);
             if (!File.Exists(manifestPath))
-                throw new InvalidOperationException("这个文件不是KG笔记的备份包（缺少 manifest.json）。");
+                throw new InvalidOperationException("这个文件不是焦点笔记的备份包（缺少 manifest.json）。");
 
             var manifest = JsonSerializer.Deserialize<Manifest>(File.ReadAllText(manifestPath))
                            ?? throw new InvalidOperationException("备份包的清单读不出来。");
 
             if (manifest.Format > Format)
-                throw new InvalidOperationException("这个备份来自更新版本的KG笔记，请先升级软件。");
+                throw new InvalidOperationException("这个备份来自更新版本的焦点笔记，请先升级软件。");
 
             // ---- 安全副本：还原是不可逆操作，当前库必须先留一份
             // 只带笔记数据（1MB 级）。PDF 原件几百兆，而还原默认也不碰 pdfs 目录；

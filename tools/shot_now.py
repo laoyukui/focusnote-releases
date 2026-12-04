@@ -1,4 +1,4 @@
-# 只截「已经在跑」的KG笔记主窗口（或它的对话框）→ tools/_ui.png，不启动不杀进程。
+# 只截「已经在跑」的焦点笔记主窗口（或它的对话框）→ tools/_ui.png，不启动不杀进程。
 #   python tools/shot_now.py [输出名]
 import ctypes
 import os
@@ -34,7 +34,7 @@ g.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.
                         ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
 g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 g.DeleteDC.argtypes = [wintypes.HDC]
-hwnd = u.FindWindowW(None, "KG笔记")
+hwnd = u.FindWindowW(None, "焦点笔记")
 if not hwnd:
     print("NO WINDOW")
     sys.exit(2)
