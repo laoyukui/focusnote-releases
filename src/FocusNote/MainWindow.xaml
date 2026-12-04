@@ -1,0 +1,2406 @@
+<Window
+    x:Class="FocusNote.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:views="using:FocusNote.Views"
+    Title="KG笔记">
+
+  <Grid x:Name="Root" Background="{ThemeResource CanvasBg}">
+
+    <!--
+      ==================================================================
+      首页：左栏（导航）+ 右侧（笔记卡片网格）
+      参考 StarNote 的结构：左侧固定宽度的导航栏，右侧是卡片流。
+      ==================================================================
+    -->
+    <Grid x:Name="HomeView">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="58" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="258" />
+        <ColumnDefinition Width="*" />
+      </Grid.ColumnDefinitions>
+
+      <!-- 焦点接收器（0.6.1）。窗口一激活，系统就把焦点交给视觉树里第一个可聚焦
+           控件。以前那个正好是左栏搜索框，于是「搜索」前面一直闪着一个光标、
+           底面还被刷白，看着像「搜索框一直是被选中的」。这里放一个 1×1 全透明的
+           按钮顶上，焦点落在它身上，界面上什么也看不见；用户点搜索框照常能输入。
+           注意不能用 SearchBox.Focus(FocusState.Unfocused) 去「取消焦点」——
+           WinUI 3 对这种调用直接抛 E_INVALIDARG，进程当场 0xC000027B。 -->
+      <Button x:Name="FocusSink" Width="1" Height="1" Opacity="0"
+              IsTabStop="True" IsHitTestVisible="False"
+              UseSystemFocusVisuals="False"
+              Background="Transparent" BorderThickness="0" Padding="0"
+              HorizontalAlignment="Left" VerticalAlignment="Top" />
+
+      <!--
+        顶部一整条都是窗口拖拽区。
+        以前只有左栏品牌那一小块能拖，用户按在右侧面包屑旁边的空白处（最像标题栏
+        的地方）怎么都拖不动窗口。整条设为拖拽区后视觉和手感才对得上：
+        空白处交给系统拖窗口，品牌、图标按钮、面包屑这些控件照常响应点击
+        —— 拖拽区里的交互控件优先拿到指针，只有空白才落到窗口拖拽。
+      -->
+      <Grid x:Name="HomeTopBar" Grid.Row="0" Grid.ColumnSpan="2">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="258" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 左段：品牌，底色和左栏连成一片 -->
+        <Grid Grid.Column="0" Background="{ThemeResource SideBg}">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                      Margin="16,0,0,0" Spacing="11">
+            <!-- 软件图标：和 exe / 安装包同一个源图，但**不能直接读 app.ico**。
+                 0.6.0：以前写 ms-appx:///Assets/app.ico，WIC 解码 ICO 会挑第一个条目
+                 （16×16）再放大到 38 DIP，屏幕上就是一团糊——"图标看不清"的真因。
+                 改成从同一份 ico 抽出来的 256×256 PNG（tools/make-brandmark.py），
+                 由系统高质量重采样缩小，200% 缩放下也够像素。 -->
+            <Image Source="ms-appx:///Assets/BrandMark.png" Width="38" Height="38"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <TextBlock Text="KG笔记" FontSize="22" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}"
+                       CharacterSpacing="40"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Grid>
+
+        <!-- 右段：面包屑。右侧留出系统最小化/最大化/关闭按钮的位置 -->
+        <Grid Grid.Column="1" Background="{ThemeResource CanvasBg}" Margin="26,0,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" MinWidth="60" />
+            <ColumnDefinition x:Name="HomeRightInset" Width="160" />
+          </Grid.ColumnDefinitions>
+
+          <!-- 2026-11-23 按用户要求：标题栏的路径面包屑（房子图标 + SectionTitle）整块隐藏。
+               SectionTitle 元素必须保留 —— 代码里还有 10 处给它赋标题文字、主题探针读它的 Foreground。
+               只做 Collapsed，视觉上不再显示，引用全部照常工作。 -->
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="9"
+                      Visibility="Collapsed">
+            <FontIcon Glyph="&#xF481;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconMuted}" />
+            <TextBlock x:Name="SectionTitle" Text="笔记"
+                       FontSize="14.5" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- 右上角不再放「切换视图 / 排序 / 新建」三个图标（2026-10-19 按用户要求删除）；
+               新建入口在左侧导航栏顶部（0.4.18 起合并为单一墨绿入口 + Flyout：NavNewNote） -->
+        </Grid>
+      </Grid>
+
+      <!-- ==================== 左栏 ==================== -->
+      <Grid x:Name="SideBar" Grid.Row="1" Grid.Column="0" Background="{ThemeResource SideBg}">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 左栏和主区之间的一条细线，靠它把两块分开 -->
+        <Border Width="1" HorizontalAlignment="Right" Background="{ThemeResource Divider}"
+                Grid.RowSpan="2" />
+
+        <!-- 导航区 -->
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto"
+                      Padding="10,2,10,8">
+          <StackPanel Spacing="1">
+
+            <!-- 0.5.6：原来这里的「新建笔记 / 导入 PDF」墨绿芯片卡已删除，
+                 新建入口挪到右侧卡片区第一格（虚线卡，Views/NewNoteCard）。
+                 左栏现在只剩导航，顶部给搜索框留 8 的上边距。 -->
+
+            <!-- 搜索：输入标题关键字即时过滤右侧卡片。
+                 0.6.1：外壳换成 Border，聚焦的样子装在自己身上（描边 + 白底）。
+                 以前 TextBox 自己那套聚焦视觉在窗口一激活就亮起来 —— 白底、
+                 系统 accent 下划线、还带闪烁光标，看着像「一直被选中」。 -->
+            <Border x:Name="SearchShell" Background="{ThemeResource HoverBg}"
+                    BorderBrush="Transparent" BorderThickness="1"
+                    CornerRadius="9" Height="38" Margin="4,8,4,12">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Grid.Column="0" Glyph="&#xF690;" FontSize="16"
+                          Foreground="{ThemeResource IconMuted}" FontFamily="{StaticResource IconFont}"
+                          VerticalAlignment="Center" Margin="12,0,6,0" />
+                <!-- Padding 上边留 7：占位文字的 TextBoxView 永远从内容区顶部开始排，
+                     VerticalContentAlignment="Center" 管不到它。压成 0,0,8,0 时
+                     「搜索」比垂直中心高 7.5 DIP（截图实测）。 -->
+                <TextBox x:Name="SearchBox" Grid.Column="1" Height="36"
+                         PlaceholderText="搜索"
+                         TextChanged="SearchBox_TextChanged"
+                         GotFocus="SearchBox_GotFocus"
+                         LostFocus="SearchBox_LostFocus"
+                         AutomationProperties.Name="搜索笔记"
+                         VerticalContentAlignment="Center"
+                         FontSize="14"
+                         UseSystemFocusVisuals="False"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         Padding="0,7,8,0">
+                  <TextBox.Resources>
+                    <!-- 这些全压成透明。BorderThickness 设在 TextBox 上不管用：
+                         Focused 态的 2px accent 底线是模板 VisualState 里硬写的，
+                         只能靠覆盖模板吃的画刷资源压掉。聚焦外观交给外层 Border。 -->
+                    <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                    <SolidColorBrush x:Key="TextControlElevationBorderFocusedBrush" Color="Transparent" />
+                  </TextBox.Resources>
+                </TextBox>
+              </Grid>
+            </Border>
+
+            <!-- 全部笔记 -->
+            <Button x:Name="NavAll" Style="{StaticResource NavItem}" Tag="all"
+                    Click="Nav_Click">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF570;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="全部笔记" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <FontIcon Grid.Column="2" Glyph="&#xF2A4;" FontSize="13"
+                          FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Grid>
+            </Button>
+
+            <!-- 试卷库：独立板块，点了右侧整个换成试卷视图（左栏也跟着换） -->
+            <Button x:Name="NavExams" Style="{StaticResource NavItem}" Click="ExamNav_Click"
+                    AutomationProperties.Name="试卷库">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xE558;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="试卷库" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountExams" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <!-- 试卷分析（0.9.99）：和「试卷库」并列，但只管「导入 → 判分 → 出报告」，
+                 不掺学期 / 考试归类。点了在右侧笔记区之上盖一层分析台，
+                 不换窗口也不重排左栏 —— 回笔记的任何动作都会自动收起它。 -->
+            <Button x:Name="NavAnalysis" Style="{StaticResource NavItem}" Click="AnalysisNav_Click"
+                    AutomationProperties.Name="试卷分析">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon x:Name="NavAnalysisIcon" Glyph="&#xE558;" FontSize="19"
+                          FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock x:Name="NavAnalysisText" Grid.Column="1" Text="试卷分析" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountAnalysis" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <!-- HTML 课件（0.9.126）：和「试卷分析」同一层级的独立板块。
+                 点开是课件库（盖在笔记区之上），点卡片直接进全窗口播放器 ——
+                 播放器里能用手写笔在课件上写字，也能一键全屏（全屏时连播放器
+                 自己的那条工具栏都会收掉，屏幕上只剩课件）。 -->
+            <Button x:Name="NavCourseware" Style="{StaticResource NavItem}" Click="CoursewareNav_Click"
+                    AutomationProperties.Name="HTML 课件">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon x:Name="NavCoursewareIcon" Glyph="&#xF160;" FontSize="19"
+                          FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock x:Name="NavCoursewareText" Grid.Column="1" Text="HTML 课件" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountCourseware" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <!-- 未分类 -->
+            <Button x:Name="NavUnfiled" Style="{StaticResource NavItem}" Tag="unfiled"
+                    Click="Nav_Click">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF419;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="未分类" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountUnfiled" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <!-- 未标签 -->
+            <Button x:Name="NavUntagged" Style="{StaticResource NavItem}" Tag="untagged"
+                    Click="Nav_Click">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF77D;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="未标签" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountUntagged" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <!-- 回收站 -->
+            <Button x:Name="NavTrash" Style="{StaticResource NavItem}" Tag="trash"
+                    Click="Nav_Click">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF34D;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="回收站" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+                <TextBlock x:Name="CountTrash" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </Grid>
+            </Button>
+
+            <Border Height="1" Background="{ThemeResource Divider}" Margin="6,10,6,10" />
+
+            <!-- 文件夹：树形，内容由代码按实际数据生成。
+                 标题行右侧的 + 是「新建顶层文件夹」，触屏上比右键靠得住。 -->
+            <Grid Height="34" Margin="8,0,4,0">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="7">
+                <FontIcon Glyph="&#xF419;" FontSize="16" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+                <TextBlock Text="文件夹" FontSize="13.5" Foreground="{ThemeResource TextSecondary}" />
+              </StackPanel>
+              <Button x:Name="NewFolderButton" Style="{StaticResource SmallIconButton}"
+                      Width="28" Height="28" HorizontalAlignment="Right"
+                      AutomationProperties.Name="新建文件夹"
+                      Click="NewFolder_Click" ToolTipService.ToolTip="新建文件夹">
+                <FontIcon Glyph="&#xF10A;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Button>
+            </Grid>
+
+            <StackPanel x:Name="FolderSection" Spacing="1" Margin="0,2,0,1" />
+
+            <Border Height="1" Background="{ThemeResource Divider}" Margin="6,10,6,10" />
+
+            <!-- 标签 -->
+            <Grid Height="34" Margin="6,0,0,0">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="7">
+                <FontIcon Glyph="&#xF77D;" FontSize="16" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+                <TextBlock Text="标签" FontSize="13.5" Foreground="{ThemeResource TextSecondary}" />
+              </StackPanel>
+              <TextBlock x:Name="TagHint" Text="暂无标签" FontSize="12.5"
+                         Foreground="{ThemeResource TextTertiary}"
+                         HorizontalAlignment="Right" VerticalAlignment="Center"
+                         Margin="0,0,10,0" />
+            </Grid>
+
+            <StackPanel x:Name="TagSection" Spacing="1" />
+
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 底部固定：设置。主题与备份还原都收在里面，笔记再多也永远点得到 -->
+        <Grid Grid.Row="1" Padding="10,0,10,10">
+          <Button x:Name="SettingsNavButton" Style="{StaticResource NavItem}"
+                  Click="SettingsNav_Click"
+                  AutomationProperties.Name="设置"
+                  ToolTipService.ToolTip="外观主题、备份与还原">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="27" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <FontIcon Glyph="&#xF6AA;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+              <TextBlock Grid.Column="1" Text="设置" FontSize="15"
+                         Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+              <FontIcon Grid.Column="2" Glyph="&#xF2B1;" FontSize="13"
+                        FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconMuted}" />
+            </Grid>
+          </Button>
+        </Grid>
+      </Grid>
+
+      <!-- ==================== 侧栏拖拽手柄（0.4.19）：拖动调整导航栏宽度 ==================== -->
+      <Border x:Name="SidebarResize"
+              Grid.Row="0" Grid.RowSpan="2" Grid.Column="0"
+              Width="6" HorizontalAlignment="Right" VerticalAlignment="Stretch"
+              Background="Transparent"
+              ToolTipService.ToolTip="拖动调整导航栏宽度">
+        <Rectangle x:Name="SidebarResizeLine" Width="1" HorizontalAlignment="Center"
+                   Fill="{ThemeResource Divider}" />
+      </Border>
+
+      <!-- ==================== 右侧主区 ==================== -->
+      <Grid x:Name="HomeMain" Grid.Row="1" Grid.Column="1" Background="{ThemeResource CanvasBg}">
+
+        <!-- 分类 Tab + 卡片（面包屑已经上移到 HomeTopBar，整条顶栏都能拖窗口） -->
+        <ScrollViewer x:Name="HomeScroller" VerticalScrollBarVisibility="Auto"
+                      Padding="26,0,22,24">
+          <StackPanel>
+            <!-- 分类 Tab（左）+ 视图切换（右，0.7.0）。必须是 Grid：横向 StackPanel
+                 不填满父宽，右侧按钮没地方靠右。 -->
+            <Grid Height="44">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+
+              <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                <RadioButton x:Name="TabAll" GroupName="HomeTab" Content="全部"
+                             Style="{StaticResource TextTab}" IsChecked="True"
+                             IsTabStop="False" Checked="HomeTab_Checked" />
+                <RadioButton x:Name="TabNotes" GroupName="HomeTab" Content="笔记"
+                             Style="{StaticResource TextTab}" IsTabStop="False"
+                             Checked="HomeTab_Checked" />
+                <RadioButton x:Name="TabPdf" GroupName="HomeTab" Content="PDF"
+                             Style="{StaticResource TextTab}" IsTabStop="False"
+                             Checked="HomeTab_Checked" />
+              </StackPanel>
+
+              <!-- 批量操作条（0.9.16）：占的就是分类 Tab 右侧这块空白，右对齐紧贴视图切换。
+                   常态只露「选择」（回收站再多一个「清空回收站」）；
+                   进选择模式后换成「已选 N 项 / 移动 / 删除 / 完成」，
+                   按钮显隐统一由 SyncBatchBar 管，别在 XAML 里写死 Visibility 再去别处改。 -->
+              <StackPanel x:Name="BatchBar" Grid.Column="1"
+                          Orientation="Horizontal" Spacing="6"
+                          HorizontalAlignment="Right" VerticalAlignment="Center"
+                          Margin="0,0,10,0">
+                <TextBlock x:Name="BatchCountText" Text="已选 0 项"
+                           FontSize="12.5" Margin="0,0,4,0"
+                           Foreground="{ThemeResource TextTertiary}"
+                           VerticalAlignment="Center" Visibility="Collapsed" />
+
+                <Button x:Name="EmptyTrashButton" Content="清空回收站"
+                        Style="{StaticResource HomeActionDangerButton}"
+                        Click="EmptyTrash_Click"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="清空回收站"
+                        ToolTipService.ToolTip="把回收站里的笔记全部彻底删除" />
+
+                <!-- 0.9.78：纯图标按钮。字形是 Fluent 的 multiselect（两个勾 + 三条横线，
+                     码位 U+E84B），0.9.78 往子集字体里补进去的，不是系统字体里的图标。
+                     尺寸 32×30 与右侧视图切换按钮一致，一整排图标按钮才对得齐；
+                     文字去掉后语义靠 AutomationProperties.Name + ToolTip 兜住。 -->
+                <Button x:Name="BatchSelectButton"
+                        Style="{StaticResource HomeActionPrimaryButton}"
+                        Width="32" Height="30" Padding="0"
+                        Click="BatchSelect_Click"
+                        AutomationProperties.Name="批量选择"
+                        ToolTipService.ToolTip="选中多本笔记后一起移动或删除">
+                    <FontIcon Glyph="&#xE84B;" FontSize="16"
+                              FontFamily="{StaticResource IconFont}" />
+                </Button>
+
+                <Button x:Name="BatchMoveButton" Content="移动"
+                        Style="{StaticResource HomeActionButton}"
+                        Click="BatchMove_Click"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="移动到文件夹" />
+
+                <Button x:Name="BatchDeleteButton" Content="删除"
+                        Style="{StaticResource HomeActionDangerButton}"
+                        Click="BatchDelete_Click"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="删除所选" />
+
+                <Button x:Name="BatchDoneButton" Content="完成"
+                        Style="{StaticResource HomeActionButton}"
+                        Click="BatchDone_Click"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="退出批量选择" />
+              </StackPanel>
+
+              <!-- 视图切换：封面卡片 ⇄ 紧凑列表。
+                   只切 CardHost / RowHost 的 Visibility，两边的数据都是 RebuildCards
+                   顺手建好的 —— 切换时不会有一次"空一下再填满"的闪烁。
+                   字形走 Tag（0xF463 网格 / 0xF4EE 列表），见 ViewSwitchButton 样式。 -->
+              <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2"
+                          VerticalAlignment="Center">
+                <RadioButton x:Name="ViewCoverButton" GroupName="HomeViewSwitch"
+                             Style="{StaticResource ViewSwitchButton}"
+                             Tag="&#xF463;" IsChecked="True" IsTabStop="False"
+                             Checked="HomeView_Checked"
+                             AutomationProperties.Name="封面视图"
+                             ToolTipService.ToolTip="封面视图" />
+                <RadioButton x:Name="ViewListButton" GroupName="HomeViewSwitch"
+                             Style="{StaticResource ViewSwitchButton}"
+                             Tag="&#xF4EE;" IsTabStop="False"
+                             Checked="HomeView_Checked"
+                             AutomationProperties.Name="列表视图"
+                             ToolTipService.ToolTip="列表视图" />
+              </StackPanel>
+            </Grid>
+
+            <!-- 2026-11-23 按用户要求删除卡片区上方的层级面包屑（← 全部笔记 › …），
+                 返回上一级 / 跳层导航仍可用左栏文件夹树。 -->
+
+            <!-- 卡片区：等宽网格（0.9.49 替代 WrapPanel）。
+                 列数由可用宽度算出 —— 1280 的窗口两列、1920 的屏四列，
+                 卡片把整行分满，右边不再空一大片。 -->
+            <views:CardGridPanel x:Name="CardHost" Margin="0,16,0,0"
+                                 TargetColumnWidth="400" MinColumnWidth="300"
+                                 HorizontalSpacing="14" VerticalSpacing="14" />
+
+            <!-- 空文件夹 / 搜索无结果时的提示。只服务卡片视图（列表视图为空时不显示），
+                 显隐由 RebuildCards 决定。 -->
+            <TextBlock x:Name="EmptyHint" Visibility="Collapsed"
+                       Margin="4,10,0,0"
+                       FontSize="13"
+                       Foreground="{ThemeResource TextTertiary}"
+                       TextWrapping="Wrap" />
+
+            <!-- 列表视图（0.9.49）：和网格视图同一套层级浏览，区别只在文件卡 ——
+                 这里文件也用两列横条卡，不画封面大图。新建入口就是列表里的第一格，
+                 所以不再需要顶上那条「新建笔记」按钮。 -->
+            <StackPanel x:Name="RowHost" Margin="0,16,0,0" Visibility="Collapsed">
+              <views:CardGridPanel x:Name="RowList"
+                                   TargetColumnWidth="400" MinColumnWidth="300"
+                                   HorizontalSpacing="14" VerticalSpacing="14" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+      </Grid>
+
+      <!--
+        ==================== 试卷分析台（0.9.99）====================
+        首页里的独立板块：盖在笔记卡片区之上的一层，左栏原样不动。
+        「回笔记」的所有入口都走 ShowHome()，那里会把这一层收起来，
+        所以不必在每个导航处理里各写一遍。
+      -->
+      <Grid x:Name="AnalysisBoard" Grid.Row="1" Grid.Column="1" Visibility="Collapsed"
+            Background="{ThemeResource CanvasBg}"
+            AllowDrop="True"
+            DragEnter="AnalysisDropZone_DragEnter"
+            DragLeave="AnalysisDropZone_DragLeave"
+            DragOver="AnalysisDropZone_DragOver"
+            Drop="AnalysisDropZone_Drop">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="26,0,22,26">
+          <StackPanel>
+            <Grid Margin="0,18,0,0">
+              <StackPanel VerticalAlignment="Center" Spacing="4">
+                <TextBlock Text="试卷分析" FontSize="19" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextPrimary}" />
+                <TextBlock x:Name="AnalysisSubtitle" Text="" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </StackPanel>
+
+              <StackPanel Orientation="Horizontal" Spacing="8"
+                          HorizontalAlignment="Right" VerticalAlignment="Center">
+                <Button x:Name="AnalysisImportPhotoButton" Content="导入图片"
+                        Click="AnalysisImportPhoto_Click"
+                        AutomationProperties.Name="导入试卷图片"
+                        ToolTipService.ToolTip="拍好的试卷照片，多张按顺序合成一份 PDF" />
+                <Button x:Name="AnalysisImportPdfButton" Style="{StaticResource PrimaryButton}"
+                        Click="AnalysisImportPdf_Click"
+                        AutomationProperties.Name="导入试卷 PDF">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon Glyph="&#xF10A;" FontSize="13" FontFamily="{StaticResource IconFont}"
+                              Foreground="White" />
+                    <TextBlock Text="导入 PDF" FontSize="13" Foreground="White" />
+                  </StackPanel>
+                </Button>
+              </StackPanel>
+            </Grid>
+
+            <!-- 拖放区：没有报告时它是主角，有报告时也只是顶上一块提示 -->
+            <Border Margin="0,16,0,0" Padding="18,14" CornerRadius="12"
+                    Background="{ThemeResource AccentFaint}"
+                    BorderThickness="1.2" BorderBrush="{ThemeResource AccentSoft}">
+              <Grid ColumnSpacing="14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Border Width="42" Height="42" CornerRadius="11"
+                        Background="{ThemeResource AccentSoft}">
+                  <FontIcon Glyph="&#xE558;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                            Foreground="{ThemeResource Accent}" />
+                </Border>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                  <TextBlock Text="把试卷照片或 PDF 拖到这里" FontSize="14" FontWeight="SemiBold"
+                             Foreground="{ThemeResource TextPrimary}" />
+                  <TextBlock Text="照片会自动增强成扫描件并合成一份 PDF；扫描 App 导出的 PDF 直接可用，分析完的报告也能导出 PDF。"
+                             FontSize="12" Foreground="{ThemeResource TextSecondary}"
+                             TextWrapping="Wrap" MaxWidth="700" />
+                </StackPanel>
+
+                <TextBlock Grid.Column="2" VerticalAlignment="Center" FontSize="11.5"
+                           Foreground="{ThemeResource TextTertiary}" Text="jpg / png / heic / pdf" />
+              </Grid>
+            </Border>
+
+            <TextBlock x:Name="AnalysisSectionTitle" Text="我的试卷" FontSize="13.5"
+                       FontWeight="SemiBold" Foreground="{ThemeResource TextSecondary}"
+                       Margin="2,20,0,0" />
+
+            <!-- 一句话反馈（导入了几份、导出去哪了）。4 秒自己消失，不占位 -->
+            <TextBlock x:Name="AnalysisToast" Visibility="Collapsed" FontSize="12.5"
+                       Foreground="{ThemeResource Accent}" TextWrapping="Wrap"
+                       Margin="2,8,0,0" />
+
+            <views:WrapPanel x:Name="AnalysisCardHost" Margin="0,12,0,0"
+                             HorizontalSpacing="14" VerticalSpacing="14" />
+
+            <StackPanel x:Name="AnalysisEmptyHint" Spacing="9" Margin="4,10,0,0"
+                        Visibility="Collapsed">
+              <TextBlock Text="还没有导入试卷" FontSize="14.5"
+                         Foreground="{ThemeResource TextSecondary}" />
+              <TextBlock Text="先导入一份：老师拍的答题卡、学生答卷，或者扫描 App 出的 PDF 都行。导入时只需要起个名字（科目 AI 会自己认），AI 会逐题读题、判分、写解析，报告可以导出成 PDF 存档。"
+                         FontSize="12.5" Foreground="{ThemeResource TextTertiary}"
+                         TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 拖文件进来时的提示层：IsHitTestVisible=False，不能挡住底下的拖放事件 -->
+        <Border x:Name="AnalysisDropHint" Visibility="Collapsed" IsHitTestVisible="False"
+                Background="#B3192430" CornerRadius="12" Margin="12">
+          <Border HorizontalAlignment="Center" VerticalAlignment="Center"
+                  Background="{ThemeResource CanvasBg}" CornerRadius="14"
+                  BorderThickness="2" BorderBrush="{ThemeResource Accent}"
+                  Padding="34,26">
+            <StackPanel Spacing="8" HorizontalAlignment="Center">
+              <FontIcon Glyph="&#xF10A;" FontSize="30" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource Accent}" HorizontalAlignment="Center" />
+              <TextBlock Text="松手开始分析" FontSize="17" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextPrimary}" HorizontalAlignment="Center" />
+              <TextBlock Text="照片会合成扫描版 PDF，导入后自动开始判分"
+                         FontSize="12.5" Foreground="{ThemeResource TextSecondary}"
+                         HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+        </Border>
+      </Grid>
+
+    <!--
+      ==================================================================
+      HTML 课件（0.9.126）
+      和「试卷分析」一样是盖在笔记卡片区之上的一层，左栏、顶栏原样复用；
+      回笔记的所有入口都会把它收起来（ShowHome 里统一收）。
+      ==================================================================
+    -->
+    <Grid x:Name="CoursewareBoard" Grid.Row="1" Grid.Column="1" Visibility="Collapsed"
+          Background="{ThemeResource CanvasBg}"
+          AllowDrop="True"
+          DragEnter="CoursewareDropZone_DragEnter"
+          DragLeave="CoursewareDropZone_DragLeave"
+          DragOver="CoursewareDropZone_DragOver"
+          Drop="CoursewareDropZone_Drop">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="26,0,22,26">
+        <StackPanel>
+          <Grid Margin="0,18,0,0">
+            <StackPanel VerticalAlignment="Center" Spacing="4">
+              <TextBlock Text="HTML 课件" FontSize="19" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextPrimary}" />
+              <TextBlock x:Name="CoursewareSubtitle" Text="" FontSize="12.5"
+                         Foreground="{ThemeResource TextTertiary}" />
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" Spacing="8"
+                        HorizontalAlignment="Right" VerticalAlignment="Center">
+              <Button x:Name="CoursewarePickButton" Style="{StaticResource PrimaryButton}"
+                      Click="CoursewareAdd_Click"
+                      AutomationProperties.Name="添加 HTML 课件"
+                      ToolTipService.ToolTip="选一个或多个 .html 文件加进课件库">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <FontIcon Glyph="&#xF10A;" FontSize="13" FontFamily="{StaticResource IconFont}"
+                            Foreground="White" />
+                  <TextBlock Text="添加课件" FontSize="13" Foreground="White" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </Grid>
+
+          <!-- 用法提示：拖放 / 播放 / 全屏 / 手写 一次讲清，省得再点进帮助 -->
+          <Border Margin="0,16,0,0" Padding="18,14" CornerRadius="12"
+                  Background="{ThemeResource AccentFaint}"
+                  BorderThickness="1.2" BorderBrush="{ThemeResource AccentSoft}">
+            <Grid ColumnSpacing="14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+
+              <Border Width="42" Height="42" CornerRadius="11"
+                      Background="{ThemeResource AccentSoft}">
+                <FontIcon Glyph="&#xF160;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource Accent}" />
+              </Border>
+
+              <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                <TextBlock Text="把 .html 课件拖到这里，点开就能上课" FontSize="14" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextPrimary}" />
+                <TextBlock Text="播放时选「笔」就能直接在课件上写（PPT、动画、视频都不影响）；点「全屏」屏幕只剩课件，工具栏不再占位置。全屏里把笔移到屏幕底部中间，工具条会浮出来。"
+                           FontSize="12" Foreground="{ThemeResource TextSecondary}"
+                           TextWrapping="Wrap" MaxWidth="760" />
+              </StackPanel>
+
+              <TextBlock Grid.Column="2" VerticalAlignment="Center" FontSize="11.5"
+                         Foreground="{ThemeResource TextTertiary}" Text="html / htm" />
+            </Grid>
+          </Border>
+
+          <TextBlock x:Name="CoursewareSectionTitle" Text="我的课件" FontSize="13.5"
+                     FontWeight="SemiBold" Foreground="{ThemeResource TextSecondary}"
+                     Margin="2,20,0,0" />
+
+          <TextBlock x:Name="CoursewareToast" Visibility="Collapsed" FontSize="12.5"
+                     Foreground="{ThemeResource Accent}" TextWrapping="Wrap"
+                     Margin="2,8,0,0" />
+
+          <views:WrapPanel x:Name="CoursewareCardHost" Margin="0,12,0,0"
+                           HorizontalSpacing="14" VerticalSpacing="14" />
+
+          <StackPanel x:Name="CoursewareEmptyHint" Spacing="9" Margin="4,10,0,0"
+                      Visibility="Collapsed">
+            <TextBlock Text="还没有课件" FontSize="14.5"
+                       Foreground="{ThemeResource TextSecondary}" />
+            <TextBlock Text="课件一般是 AI 生成的单文件 .html（也可以是一整个文件夹里的 index.html）：点右上角「添加课件」选文件，或者直接把文件拖进这个窗口。同目录里的图片、脚本、字体都能正常加载。"
+                       FontSize="12.5" Foreground="{ThemeResource TextTertiary}"
+                       TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" />
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+
+      <Border x:Name="CoursewareDropHint" Visibility="Collapsed" IsHitTestVisible="False"
+              Background="#B3192430" CornerRadius="12" Margin="12">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Center"
+                Background="{ThemeResource CanvasBg}" CornerRadius="14"
+                BorderThickness="2" BorderBrush="{ThemeResource Accent}"
+                Padding="34,26">
+          <StackPanel Spacing="8" HorizontalAlignment="Center">
+            <FontIcon Glyph="&#xF10A;" FontSize="30" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource Accent}" HorizontalAlignment="Center" />
+            <TextBlock Text="松手加入课件库" FontSize="17" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}" HorizontalAlignment="Center" />
+            <TextBlock Text="只收 .html / .htm 文件，加进来以后点卡片就能播"
+                       FontSize="12.5" Foreground="{ThemeResource TextSecondary}"
+                       HorizontalAlignment="Center" />
+          </StackPanel>
+        </Border>
+      </Border>
+    </Grid>
+  </Grid>
+
+    <!--
+      ==================================================================
+      试卷库：和「笔记」并列的独立板块
+      左栏是「学期 › 考试」两层树，右栏是按科目筛的试卷卡片。
+      左栏前四项刻意和首页长得一模一样，切板块时视觉不跳。
+      ==================================================================
+    -->
+    <Grid x:Name="ExamView" Visibility="Collapsed" Background="{ThemeResource CanvasBg}"
+          AllowDrop="True"
+          DragEnter="ExamDropZone_DragEnter" DragLeave="ExamDropZone_DragLeave"
+          DragOver="ExamDropZone_DragOver" Drop="ExamDropZone_Drop">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="58" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="258" />
+        <ColumnDefinition Width="*" />
+      </Grid.ColumnDefinitions>
+
+      <Grid x:Name="ExamTopBar" Grid.Row="0" Grid.ColumnSpan="2">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="258" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Grid Grid.Column="0" Background="{ThemeResource SideBg}">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                      Margin="16,0,0,0" Spacing="10">
+            <Image Source="ms-appx:///Assets/BrandMark.png" Width="38" Height="38"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <TextBlock Text="KG笔记" FontSize="22" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Grid>
+
+        <Grid Grid.Column="1" Background="{ThemeResource CanvasBg}" Margin="26,0,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" MinWidth="60" />
+            <ColumnDefinition x:Name="ExamRightInset" Width="160" />
+          </Grid.ColumnDefinitions>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="9">
+            <FontIcon Glyph="&#xE558;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconMuted}" />
+            <TextBlock x:Name="ExamBreadcrumb" Text="试卷库"
+                       FontSize="14.5" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Grid>
+      </Grid>
+
+      <!-- ==================== 左栏 ==================== -->
+      <Grid x:Name="ExamSideBar" Grid.Row="1" Grid.Column="0" Background="{ThemeResource SideBg}">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Border Width="1" HorizontalAlignment="Right" Background="{ThemeResource Divider}"
+                Grid.RowSpan="2" />
+
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="10,2,10,8">
+          <StackPanel Spacing="1">
+
+            <Grid Background="{ThemeResource HoverBg}" CornerRadius="9" Height="38"
+                  Margin="4,0,4,12">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <FontIcon Grid.Column="0" Glyph="&#xF690;" FontSize="16"
+                        Foreground="{ThemeResource IconMuted}" FontFamily="{StaticResource IconFont}"
+                        VerticalAlignment="Center" Margin="12,0,6,0" />
+              <!-- 和首页搜索框同一个坑：文字从内容区顶部排，VerticalContentAlignment
+                   管不到，靠 padding 上边把它推到垂直中心。默认 padding 上 5 时
+                   「搜索试卷」偏上 4.75 DIP（截图实测），所以上边给到 9.75。 -->
+              <TextBox x:Name="ExamSearchBox" Grid.Column="1" Height="38"
+                       PlaceholderText="搜索试卷"
+                       TextChanged="ExamSearchBox_TextChanged"
+                       AutomationProperties.Name="搜索试卷"
+                       VerticalContentAlignment="Center" FontSize="13"
+                       Padding="11,9.75,11,6"
+                       Background="Transparent" BorderThickness="0" />
+            </Grid>
+
+            <Button x:Name="ExamNavNotes" Style="{StaticResource NavItem}" Click="ExamNavNotes_Click"
+                    AutomationProperties.Name="全部笔记">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF570;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="全部笔记" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+              </Grid>
+            </Button>
+
+            <Button x:Name="ExamNavBoard" Style="{StaticResource NavItem}" Click="ExamNavBoard_Click"
+                    AutomationProperties.Name="试卷库">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xE558;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource Accent}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="试卷库" FontSize="15" FontWeight="SemiBold"
+                           Foreground="{ThemeResource Accent}" VerticalAlignment="Center" />
+                <TextBlock x:Name="ExamCountInSide" Grid.Column="2" Text="0" FontSize="12.5"
+                           Foreground="{ThemeResource Accent}" />
+              </Grid>
+            </Button>
+
+            <!-- 试卷分析（0.9.99）：从试卷库也能一步过去，入口和首页那个是同一个 -->
+            <Button x:Name="ExamNavAnalysis" Style="{StaticResource NavItem}" Click="AnalysisNav_Click"
+                    AutomationProperties.Name="试卷分析">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xE558;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="试卷分析" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+              </Grid>
+            </Button>
+
+            <Button x:Name="ExamNavUnfiled" Style="{StaticResource NavItem}" Click="ExamNavUnfiled_Click"
+                    AutomationProperties.Name="未分类">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF419;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="未分类" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+              </Grid>
+            </Button>
+
+            <Button x:Name="ExamNavTrash" Style="{StaticResource NavItem}" Click="ExamNavTrash_Click"
+                    AutomationProperties.Name="回收站">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="27" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xF34D;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+                <TextBlock Grid.Column="1" Text="回收站" FontSize="15"
+                           Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+              </Grid>
+            </Button>
+
+            <Border Height="1" Background="{ThemeResource Divider}" Margin="6,10,6,10" />
+
+            <!-- 学期：点右上角 + 新建；每个学期下面挂着它的各次考试 -->
+            <Grid Height="34" Margin="8,0,4,0">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="7">
+                <FontIcon Glyph="&#xF419;" FontSize="16" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+                <TextBlock Text="学期" FontSize="12.5" Foreground="{ThemeResource TextSecondary}" />
+              </StackPanel>
+              <Button x:Name="NewTermButton" Style="{StaticResource SmallIconButton}"
+                      Width="28" Height="28" HorizontalAlignment="Right"
+                      AutomationProperties.Name="新建学期"
+                      Click="NewTerm_Click" ToolTipService.ToolTip="新建学期">
+                <FontIcon Glyph="&#xF10A;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Button>
+            </Grid>
+
+            <StackPanel x:Name="TermSection" Spacing="1" Margin="0,2,0,1" />
+
+          </StackPanel>
+        </ScrollViewer>
+
+        <Grid Grid.Row="1" Padding="10,0,10,10">
+          <Button x:Name="ExamSettingsButton" Style="{StaticResource NavItem}"
+                  Click="SettingsNav_Click"
+                  AutomationProperties.Name="设置"
+                  ToolTipService.ToolTip="外观主题、备份与还原">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="27" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <FontIcon Glyph="&#xF6AA;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconMuted}" HorizontalAlignment="Left" />
+              <TextBlock Grid.Column="1" Text="设置" FontSize="15"
+                         Foreground="{ThemeResource TextPrimary}" VerticalAlignment="Center" />
+            </Grid>
+          </Button>
+        </Grid>
+      </Grid>
+
+      <!-- ==================== 右侧主区 ==================== -->
+      <Grid Grid.Row="1" Grid.Column="1" Background="{ThemeResource CanvasBg}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="26,0,22,24">
+          <StackPanel>
+            <Grid Margin="0,18,0,0">
+              <StackPanel VerticalAlignment="Center" Spacing="4">
+                <TextBlock x:Name="ExamTitle" Text="试卷库" FontSize="19" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextPrimary}" />
+                <TextBlock x:Name="ExamSubtitle" Text="" FontSize="12.5"
+                           Foreground="{ThemeResource TextTertiary}" />
+              </StackPanel>
+
+              <Button x:Name="ExamImportButton" Style="{StaticResource PrimaryButton}"
+                      HorizontalAlignment="Right" VerticalAlignment="Center"
+                      Click="ExamImport_Click" AutomationProperties.Name="导入试卷">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <FontIcon Glyph="&#xF10A;" FontSize="13" FontFamily="{StaticResource IconFont}"
+                            Foreground="White" />
+                  <TextBlock Text="导入试卷" FontSize="13" Foreground="White" />
+                </StackPanel>
+              </Button>
+            </Grid>
+
+            <StackPanel x:Name="SubjectChips" Orientation="Horizontal" Spacing="7"
+                        Margin="0,16,0,0" />
+
+            <views:WrapPanel x:Name="ExamCardHost" Margin="0,12,0,0" />
+
+            <StackPanel x:Name="ExamEmptyHint" Spacing="9" Margin="0,46,0,0" Visibility="Collapsed">
+              <TextBlock Text="这里还没有试卷" FontSize="14.5"
+                         Foreground="{ThemeResource TextSecondary}" />
+              <TextBlock Text="点右上角「导入试卷」，或直接把照片、PDF 拖进来。多张照片会合成一份扫描版 PDF。"
+                         FontSize="12.5" Foreground="{ThemeResource TextTertiary}"
+                         TextWrapping="Wrap" MaxWidth="420" HorizontalAlignment="Left" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 拖文件进来时的提示层：IsHitTestVisible=False，不能挡住底下的拖放事件 -->
+        <Border x:Name="ExamDropHint" Grid.Row="1" Grid.Column="1"
+                Visibility="Collapsed" IsHitTestVisible="False"
+                Background="#B3192430" CornerRadius="12" Margin="12">
+          <Border HorizontalAlignment="Center" VerticalAlignment="Center"
+                  Background="{ThemeResource CanvasBg}" CornerRadius="14"
+                  BorderThickness="2" BorderBrush="{ThemeResource Accent}"
+                  Padding="34,26">
+            <StackPanel Spacing="8" HorizontalAlignment="Center">
+              <FontIcon Glyph="&#xF10A;" FontSize="30" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource Accent}" HorizontalAlignment="Center" />
+              <TextBlock Text="松手导入试卷" FontSize="17" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextPrimary}" HorizontalAlignment="Center" />
+              <TextBlock Text="照片会自动处理成扫描件，多张合成一份 PDF"
+                         FontSize="12.5" Foreground="{ThemeResource TextSecondary}"
+                         HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+        </Border>
+      </Grid>
+    </Grid>
+
+    <!--
+      ==================================================================
+      编辑页：标签栏 + 文档行 + 画笔行 + 画布
+      ==================================================================
+    -->
+    <Grid x:Name="EditorView" Visibility="Collapsed" Background="{ThemeResource CanvasBg}">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="40" />
+        <RowDefinition Height="56" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+
+      <!-- ==================== 标签栏 ==================== -->
+      <Grid x:Name="EditorTabBar" Grid.Row="0" Background="{ThemeResource TabBarBg}">
+        <Grid.ColumnDefinitions>
+          <!-- 0.5.6：返回首页挪到标题栏最左侧，成为编辑页的第一个可点元素 -->
+          <ColumnDefinition Width="Auto" />
+          <!-- 0.4.21：标签列必须是**受限**宽度，ScrollViewer 才会有可滚动空间。
+               以前是 Auto：标签一多，整条标签栏被内容撑到窗口之外，
+               ScrollableWidth 恒为 0 —— 既滚不动，StartBringIntoView 也白调，
+               表现就是「新打开的笔记在标题栏看不见」。
+               空白拖拽由下层铺满的 EditorDragArea 接管，不会牺牲拖窗口。 -->
+          <ColumnDefinition Width="*" MinWidth="120" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition x:Name="EditorRightInset" Width="150" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 返回首页：0.9.12 定稿 26 号字，字形约 21×20 DIP，和右边的标题字大小相称。
+             按钮 40×40 居中，Margin 左移 5 让图标别贴着窗口左边框；
+             上边补 1.5 DIP —— 字体图标的 ascent 比 descent 大，不补就显偏上。
+             取舍过程：照字面「顶到底贴齐」要 48 号字（字形约 38 DIP），真机又大又挤；
+             18 号偏小；32 号仍然压过标题字。26 号实测上下留白 8~10 DIP，最和谐。
+             ⚠️ 别再往 32 以上调，也别调回 18。 -->
+        <Button Grid.Column="0" Style="{StaticResource IconButton}" Margin="5,0,0,0"
+                Width="40" Height="40" Padding="0"
+                VerticalAlignment="Stretch" HorizontalAlignment="Center"
+                Click="BackHome_Click" ToolTipService.ToolTip="返回首页"
+                AutomationProperties.Name="返回首页">
+          <FontIcon Glyph="&#xF481;" FontSize="26" Margin="0,1.5,0,0"
+                    FontFamily="{StaticResource IconFont}"
+                    Foreground="{ThemeResource IconNormal}" />
+        </Button>
+
+        <!-- 窗口拖拽区：铺满标签列放在下层，标签条右边的空白由它接住。
+             必须写在 ScrollViewer 之前（Z 序更低），标签区才会优先接收点击。 -->
+        <Grid x:Name="EditorDragArea" Grid.Column="1" Background="Transparent"
+              AutomationProperties.AutomationId="EditorDragArea" />
+
+        <ScrollViewer x:Name="TabScroll"
+                      HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                      HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled"
+                      HorizontalAlignment="Left"
+                      Grid.Column="1">
+          <StackPanel x:Name="TabStrip" Orientation="Horizontal" Padding="6,0,0,0" />
+        </ScrollViewer>
+
+        <Button Grid.Column="2" Style="{StaticResource SmallIconButton}"
+                Margin="0,0,8,0" VerticalAlignment="Center"
+                Click="TabList_Click" ToolTipService.ToolTip="所有打开的笔记">
+          <StackPanel Orientation="Horizontal" Spacing="4">
+            <FontIcon Glyph="&#xF78C;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource TabIdleText}" VerticalAlignment="Center" />
+            <TextBlock x:Name="TabCountText" Text="1" FontSize="11.5"
+                       Foreground="{ThemeResource TabIdleText}" VerticalAlignment="Center" />
+            <FontIcon Glyph="&#xF2A4;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource TabIdleText}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+      </Grid>
+
+      <!-- ==================== 工具栏 ====================
+           一行布局（从左到右）：
+             撤销 / 重做 │ 笔·直尺·字体美化·图层 │ 颜色 │ 粗细 ……… 清空 页面预览 点名 计算器 导出
+           返回首页已上移到标题栏最左侧，不再占这一行。
+           窗口变窄时由中间的星号列（第 2 列）先让位。
+           0.6.2：撤掉 0.6.1 的悬浮胶囊与四边停靠，回到占满一行的固定工具条。
+      -->
+      <Grid x:Name="EditorBarInner" Grid.Row="1" Height="56" Background="{ThemeResource BarBg}">
+        <Grid.ColumnDefinitions>
+          <!-- 0：撤销 / 重做（动作区） -->
+          <ColumnDefinition Width="Auto" />
+          <!-- 1：工具 + 颜色 + 粗细 -->
+          <ColumnDefinition Width="Auto" />
+          <!-- 2：左右两组的呼吸间隔。整行布局下用星号：工具栏铺满窗口宽度，
+               左侧动作区和右侧导出贴着两端，中间多余的空间全部由这一列吃掉；
+               MinWidth 保证窗口收窄到极限时两边不会挤在一起。 -->
+          <ColumnDefinition x:Name="BarGapColumn" Width="*" MinWidth="40" />
+          <!-- 3：清空 / 辅助工具 / 导出 -->
+          <ColumnDefinition Width="Auto" />
+          <!-- 给系统的最小化/最大化/关闭按钮让位，否则导出按钮会被压在下面 -->
+          <ColumnDefinition x:Name="EditorBarInset" Width="12" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 撤销 / 重做：0.5.6 起放工具栏最左侧，后面跟一条竖分隔线，
+             和「选工具」区分开——左边是动作，右边是工具。 -->
+        <StackPanel x:Name="BarUndoGroup" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                    Margin="4,0,0,0">
+
+          <Button x:Name="UndoButton" Style="{StaticResource IconButton}" IsEnabled="False"
+                  Click="Undo_Click" ToolTipService.ToolTip="撤销  (Ctrl+Z)">
+            <FontIcon Glyph="&#xF19A;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <Button x:Name="RedoButton" Style="{StaticResource IconButton}" IsEnabled="False"
+                  Click="Redo_Click" ToolTipService.ToolTip="重做  (Ctrl+Y)">
+            <FontIcon Glyph="&#xF16F;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <Border Style="{StaticResource BarSeparator}" Margin="4,0,6,0" />
+        </StackPanel>
+
+        <!-- 工具 / 颜色 / 粗细 -->
+        <StackPanel x:Name="BarToolGroup" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+
+          <!-- 0.9.9 起：11 个工具图标换成彩色透明 PNG（Assets/ToolIcons/，清晰版），
+               统一 30×30 居中显示；原来的字体字形与各自的 Margin 补偿一并去掉。 -->
+
+          <!-- 书法笔（第一位，也是进编辑页的默认工具）：斜切扁笔尖 + 压感，横粗竖细。
+               0.9.25：图标换成用户给的毛笔，笔尖字形让给新回归的钢笔。
+               0.9.29：恢复「加压感/出墨之前」的原始手感 —— 不做任何抬笔后处理，
+               所以它没有笔感设置（点了也不会弹窗，见 PenTool_Click）。 -->
+          <RadioButton x:Name="ToolCalligraphy" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       IsChecked="True" Tag="Calligraphy"
+                       ToolTipService.ToolTip="书法笔 · 横粗竖细  (1)"
+                       Checked="Tool_Checked" Click="PenTool_Click">
+            <!-- 0.9.9：这里改成 Image 位图。⚠️ 历史坑仍记着：工具栏里放 XAML 的 Shapes.Path
+                 （套不套 Viewbox/Canvas、Stretch 怎么设都一样），进编辑页必定 0xC000027B；
+                 位图 Image 不在此列，首页品牌区早已在用。 -->
+            <Grid>
+              <Image x:Name="IconCalligraphy"
+                     Source="ms-appx:///Assets/ToolIcons/calligraphy.png"
+                     Width="30" Height="30" Stretch="Uniform" />
+              <!-- 笔尖处的墨色小圆点：图标本身保持原设计色，颜色只靠这个点表达 -->
+              <Ellipse x:Name="DotCalligraphy" Width="9" Height="9"
+                       HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                       Margin="-3,0,0,-3"
+                       Stroke="{ThemeResource BarBg}" StrokeThickness="1.6" />
+            </Grid>
+          </RadioButton>
+
+          <!-- 0.9.25 钢笔回归（快捷键 2）：用原来书法笔那枚尖笔尖图标，
+               读压感、收笔带笔锋；0.9.29 起「再点一次已选中的图标」= 打开笔感设置。 -->
+          <RadioButton x:Name="ToolPen" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Pen" ToolTipService.ToolTip="钢笔 · 带笔锋；再点一次调笔感  (2)"
+                       Checked="Tool_Checked" Click="PenTool_Click">
+            <Grid>
+              <Image Source="ms-appx:///Assets/ToolIcons/pen.png"
+                     Width="30" Height="30" Stretch="Uniform" />
+              <Ellipse x:Name="DotPen" Width="9" Height="9"
+                       HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                       Margin="-3,0,0,-3"
+                       Stroke="{ThemeResource BarBg}" StrokeThickness="1.6" />
+            </Grid>
+          </RadioButton>
+
+          <!-- 圆珠笔：无压感，粗细恒定。图标是自绘的竖直笔身（0.6.1），
+               造型 = 平顶笔杆 → 锥形收腰 → 实心笔头，和书法笔的笔肚、钢笔的笔尖、
+               荧光笔的宽头在 20px 下互不撞脸。原来借的 Fluent pen_24 是斜握的，
+               四支笔全朝一个斜角，用户要求圆珠笔改成竖直。
+               字形同样由 tools/make-pen-glyph.py 写进图标字体（U+E8D8）。 -->
+          <RadioButton x:Name="ToolBallpoint" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Ballpoint" ToolTipService.ToolTip="圆珠笔 · 无压感  (3)"
+                       Checked="Tool_Checked">
+            <Grid>
+              <Image x:Name="IconBallpoint"
+                     Source="ms-appx:///Assets/ToolIcons/ballpoint.png"
+                     Width="30" Height="30" Stretch="Uniform" />
+              <Ellipse x:Name="DotBallpoint" Width="9" Height="9"
+                       HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                       Margin="-3,0,0,-3"
+                       Stroke="{ThemeResource BarBg}" StrokeThickness="1.6" />
+            </Grid>
+          </RadioButton>
+
+          <!-- 荧光笔 -->
+          <RadioButton x:Name="ToolHighlighter" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Highlighter" ToolTipService.ToolTip="荧光笔  (4)"
+                       Checked="Tool_Checked">
+            <Grid>
+              <Image x:Name="IconHighlighter"
+                     Source="ms-appx:///Assets/ToolIcons/highlighter.png"
+                     Width="30" Height="30" Stretch="Uniform" />
+              <Ellipse x:Name="DotHighlighter" Width="9" Height="9"
+                       HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                       Margin="-3,0,0,-3"
+                       Stroke="{ThemeResource BarBg}" StrokeThickness="1.6" />
+            </Grid>
+          </RadioButton>
+
+          <!-- 激光笔：能写字的临时笔迹，到设定时间整批消失 -->
+          <RadioButton x:Name="ToolLaser" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Laser" ToolTipService.ToolTip="激光笔 · 写完自动消失  (5)"
+                       Checked="Tool_Checked">
+            <Grid>
+              <Image x:Name="IconLaser"
+                     Source="ms-appx:///Assets/ToolIcons/laser.png"
+                     Width="30" Height="30" Stretch="Uniform" />
+              <Ellipse x:Name="DotLaser" Width="9" Height="9"
+                       HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                       Margin="-3,0,0,-3"
+                       Stroke="{ThemeResource BarBg}" StrokeThickness="1.6" />
+            </Grid>
+          </RadioButton>
+
+          <!-- 橡皮 -->
+          <RadioButton x:Name="ToolEraser" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Eraser" ToolTipService.ToolTip="橡皮  (6)"
+                       Checked="Tool_Checked">
+            <Image Source="ms-appx:///Assets/ToolIcons/eraser.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
+          <!-- 套索：圈住一块笔迹，整体拖动或删掉 -->
+          <RadioButton x:Name="ToolLasso" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Lasso" ToolTipService.ToolTip="套索 · 圈选移动删除  (7)"
+                       AutomationProperties.Name="套索"
+                       Checked="Tool_Checked">
+            <Image Source="ms-appx:///Assets/ToolIcons/lasso.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
+          <!-- 胶带（0.9.29）：在纸上拉出一段胶带盖住墨迹，再点一下胶带就掀开、露出底下的字。
+               参照的是其他笔记软件的「胶带」：用来临时遮答案、遮批注，讲完再掀开。
+               和图形工具同一套路 —— 选中后整页摘掉笔输入，笔当普通指针：
+               在空白处拖 = 贴一段新胶带；点在已有胶带上 = 掀开 / 盖回。 -->
+          <RadioButton x:Name="ToolTape" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Tape" ToolTipService.ToolTip="胶带 · 拖出一段盖住墨迹；再点胶带掀开"
+                       AutomationProperties.Name="胶带"
+                       Checked="Tool_Checked">
+            <Image Source="ms-appx:///Assets/ToolIcons/tape.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
+          <!-- 图片：选中插进来的图之后，拖图身移动、拖四角缩放、拖顶部圆点旋转。
+               0.9.12：一个图标两件事，和图形工具、字体美化同一套路 ——
+               第一次点 = 选中图片工具；已经选中时再点 = 直接弹文件选择框插图片。
+               工具栏里原来那个带「插入图片」四个字的按钮已撤掉，不再占位置。 -->
+          <RadioButton x:Name="ToolImage" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Image" ToolTipService.ToolTip="图片 · 点一下选中；再点插入图片  (8)"
+                       AutomationProperties.Name="图片"
+                       Checked="Tool_Checked"
+                       Click="ImageTool_Click">
+            <Image Source="ms-appx:///Assets/ToolIcons/image.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
+          <!-- 图形：画直线 / 矩形 / 圆形。
+               交互和「字体美化」一致：第一次点 = 选中图形工具（画当前形状）；
+               已经选中时再点 = 弹形状面板（直线 / 矩形 / 圆 + 实线 / 虚线）。
+               面板里每一格都是几何示意图，不写汉字 —— 工具栏上原来那排文字按钮
+               （直线 / 矩形 / 圆形 / 虚线）就是这样去掉的，给工具栏腾地方。
+               和图片工具一样摘掉墨迹输入，笔交给程序，按下→拖动→抬起生成墨迹提交进活动层。 -->
+          <RadioButton x:Name="ToolShape" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Shape" ToolTipService.ToolTip="图形 · 点一下选中；再点选择形状  (9)"
+                       AutomationProperties.Name="图形"
+                       Checked="Tool_Checked"
+                       Click="Shape_Click">
+            <Image Source="ms-appx:///Assets/ToolIcons/shape.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
+          <Border Style="{StaticResource BarSeparator}" />
+
+          <!-- 直尺：独立开关，不和那几支笔互斥。打开后纸面上出现一把可旋转的尺子，
+               笔贴着尺边画会自动拉成直线。 -->
+          <ToggleButton x:Name="RulerToggle" Style="{StaticResource ToolToggle}"
+                        ToolTipService.ToolTip="直尺 · 沿尺边画直线  (L)"
+                        AutomationProperties.Name="直尺"
+                        Checked="Ruler_Checked" Unchecked="Ruler_Unchecked">
+            <Image Source="ms-appx:///Assets/ToolIcons/ruler.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </ToggleButton>
+
+          <!-- 字体美化：一个图标两件事。
+               第一次点 = 开启自动美化（图标显示选中底）；
+               已开启时再点 = 弹菜单，里面选字体、或者把这一页的字体字还原成手写。
+               以前是「开关 + 字体按钮 + 还原按钮」三个控件并排，字多的工具栏放不下，
+               而且字体和还原只在开关打开后才出现，位置会跳。 -->
+          <Button x:Name="BeautifyButton" Style="{StaticResource ToolLatchedButton}"
+                  Click="Beautify_Click"
+                  AutomationProperties.Name="自动美化"
+                  ToolTipService.ToolTip="字体美化 · 点一下开启；再点选择字体 / 还原手写">
+            <Image Source="ms-appx:///Assets/ToolIcons/beautify.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </Button>
+
+          <!-- 图层：点开本页的图层列表面板。0.5.6 起紧跟「字体美化」右侧，
+               和美化一样属于"对这一层做什么"的操作，放在工具区里。 -->
+          <Button x:Name="LayerButton" Style="{StaticResource IconButton}"
+                  Click="Layer_Click" ToolTipService.ToolTip="图层"
+                  AutomationProperties.Name="图层">
+            <Image Source="ms-appx:///Assets/ToolIcons/layer.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </Button>
+
+          <!-- 插入空白书写区（0.9.47）：试卷 / 课本题目下面没地方写计算过程时，
+               在纸面上画一条线定位置，再拖这条线把空白撑到想要的高度。
+               0.9.46 的入口是右下角浮岛上的文字按钮 + 点一下插固定高度；
+               用户反馈「要能自己控制插多高」，所以改成工具栏图标 + 画线拖动，
+               旋钮式的交互和左侧边栏拖宽度一个手感。 -->
+          <Button x:Name="ToolBlank" Style="{StaticResource IconButton}"
+                  Click="Blank_Click"
+                  AutomationProperties.Name="插入空白书写区"
+                  ToolTipService.ToolTip="插入空白书写区 · 点一下，在题目下方画一条线，再拖这条线调高度">
+            <Image Source="ms-appx:///Assets/ToolIcons/blank.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </Button>
+
+          <!-- 电路图（初中物理）：点开一个常驻小面板，选元件后在纸上拖一下，
+               松手就是标准符号；导线自动走横平竖直并吸附到元件接线端。
+               画出来的是真笔迹，跟着笔记保存、导出 PDF、撤销。 -->
+          <Button x:Name="ToolCircuit" Style="{StaticResource IconButton}"
+                  Click="Circuit_Click"
+                  AutomationProperties.Name="画电路图"
+                  ToolTipService.ToolTip="画电路图 · 选元件后在纸上拖一下，导线会自动对齐吸附">
+            <Image Source="ms-appx:///Assets/ToolIcons/circuit.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </Button>
+
+          <!-- 激光笔的消失时间。只有选中激光笔时才出现（代码控制），点开选时长 -->          <Button x:Name="LaserTimeButton" Visibility="Collapsed"
+                  Height="34" Padding="9,0" Margin="2,0,0,0"
+                  VerticalAlignment="Center"
+                  Background="Transparent" BorderThickness="0"
+                  CornerRadius="8" UseSystemFocusVisuals="False"
+                  Click="LaserTime_Click"
+                  ToolTipService.ToolTip="笔迹过多久后消失">
+            <StackPanel Orientation="Horizontal" Spacing="5">
+              <FontIcon Glyph="&#xF827;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconNormal}" />
+              <TextBlock x:Name="LaserTimeText" Text="3 秒后消失" FontSize="11.5"
+                         VerticalAlignment="Center"
+                         Foreground="{ThemeResource TextSecondary}" />
+            </StackPanel>
+          </Button>
+
+          <!-- 0.9.29：原来这里有一个「笔感」文字按钮，已撤掉 —— 现在改成「再点一次
+               已选中的钢笔图标」打开笔感设置（见 PenTool_Click）。工具栏不再为它占一格。 -->
+
+          <Border Style="{StaticResource BarSeparator}" />
+
+          <!-- 颜色。默认只摆三支最常用的（墨黑 / 朱红 / 靛蓝），省地方也好点。
+               点一下选中；点已经选中的那个，直接弹出调色盘把这个色位换成任意颜色。
+               0.9.29：原来那个带「调色」两个字的按钮已撤掉，功能并进色点本身。 -->
+          <StackPanel x:Name="ColorBar" Orientation="Horizontal">
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}" IsChecked="True"
+                         Background="#1E1B17" Tag="#1E1B17"
+                         ToolTipService.ToolTip="墨黑 · 再点一次调色"
+                         AutomationProperties.Name="墨黑"
+                         Checked="Color_Checked" />
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}"
+                         Background="#C0392B" Tag="#C0392B"
+                         ToolTipService.ToolTip="朱红 · 再点一次调色"
+                         AutomationProperties.Name="朱红"
+                         Checked="Color_Checked" />
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}"
+                         Background="#2F5876" Tag="#2F5876"
+                         ToolTipService.ToolTip="靛蓝 · 再点一次调色"
+                         AutomationProperties.Name="靛蓝"
+                         Checked="Color_Checked" />
+          </StackPanel>
+
+          <Border Style="{StaticResource BarSeparator}" />
+
+          <!-- 粗细：三个大小不同的实心圆点选档（细 / 中 / 粗）。圆点直径 = 这一档笔迹
+               的粗细，一眼就能比出大小；直径在 SyncWidthUi 里按各档实际值算并封顶，
+               颜色跟随当前笔，选中态由 WidthDot 样式的紫色底表示。
+               0.9.10 起换掉原来的三条波浪线（波浪的 1px/2px 差别在 200% 缩放下不好认）。 -->
+          <StackPanel x:Name="WidthDots" Orientation="Horizontal">
+            <RadioButton x:Name="WidthDot0" GroupName="Width" Style="{StaticResource WidthDot}"
+                         Tag="0" IsChecked="True" Checked="Width_Checked"
+                         AutomationProperties.Name="粗细 细"
+                         ToolTipService.ToolTip="细 · 再点一次调粗细">
+              <Ellipse x:Name="WidthCircle0" Width="7" Height="7"
+                       Fill="{ThemeResource IconNormal}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </RadioButton>
+            <RadioButton x:Name="WidthDot1" GroupName="Width" Style="{StaticResource WidthDot}"
+                         Tag="1" Checked="Width_Checked"
+                         AutomationProperties.Name="粗细 中"
+                         ToolTipService.ToolTip="中 · 再点一次调粗细">
+              <Ellipse x:Name="WidthCircle1" Width="10" Height="10"
+                       Fill="{ThemeResource IconNormal}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </RadioButton>
+            <RadioButton x:Name="WidthDot2" GroupName="Width" Style="{StaticResource WidthDot}"
+                         Tag="2" Checked="Width_Checked"
+                         AutomationProperties.Name="粗细 粗"
+                         ToolTipService.ToolTip="粗 · 再点一次调粗细">
+              <Ellipse x:Name="WidthCircle2" Width="17" Height="17"
+                       Fill="{ThemeResource IconNormal}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </RadioButton>
+          </StackPanel>
+
+          <!-- 0.9.32：原来这一行「− / 数值 / + / 细滑条 / 完成」整条撤掉。
+               细滑条在触屏和手写笔下根本够不准，改成「再点一次已选中的粗细圆点」
+               在图标正下方弹一个小窗；按用户要求只留「− 滑块 +」一行，整体调小。
+               加减支持长按连发，收起即生效（见 ShowWidthDialogAsync）。 -->
+
+        </StackPanel>
+
+        <!-- 清空 / 页面预览 / 辅助工具 / 导出靠右成一组。
+             撤销重做、图层已挪到左侧（动作最左、图层跟字体美化），
+             页码与缩放挪到画布右下角的浮岛（PageHud），工具栏只留高频动作。 -->
+        <StackPanel x:Name="BarRightGroup" Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
+                    Margin="0,0,8,0" Spacing="0">
+
+          <Button x:Name="ClearButton" Style="{StaticResource IconButton}" Click="Clear_Click"
+                  ToolTipService.ToolTip="清空本页">
+            <FontIcon Glyph="&#xF34D;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <!-- PDF 页面预览：网格缩略图浏览所有页，点一张跳过去。
+               空白笔记没有 PDF 内容，这个按钮只在 PDF 会话显示（见 SyncPdfUi）。 -->
+          <Button x:Name="ThumbButton" Style="{StaticResource IconButton}" Click="Thumb_Click"
+                  Visibility="Collapsed"
+                  AutomationProperties.Name="页面预览"
+                  ToolTipService.ToolTip="页面预览 · 查看所有页">
+            <FontIcon Glyph="&#xF463;" FontSize="19" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <Border Style="{StaticResource BarSeparator}" />
+
+          <!-- 点名：课堂随机点名的大转盘（0.5.0）。
+               点一下在画布右下角浮出，可拖动；班级名单存库目录 roster.json，
+               语音走系统 WinRT 合成。放在计算器左侧 —— 都算「辅助工具」，导出才是主要产出。 -->
+          <Button x:Name="RollButton" Style="{StaticResource IconButton}"
+                  Click="RollToggle_Click" Margin="6,0,0,0"
+                  ToolTipService.ToolTip="点名 · 随机抽学生"
+                  AutomationProperties.Name="点名">
+            <FontIcon Glyph="&#xF5A9;" FontSize="20" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <!-- 计算器：编辑页里内置的四则运算小工具（含括号）。
+               点一下在画布右下角浮出，可拖动；非模态，关了就清零、不持久化。
+               图标用子集化 IconFont 的 calculator_24（0xE233）。
+               放在导出左侧：计算器是辅助工具，导出是主要产出动作。 -->
+          <Button x:Name="CalcButton" Style="{StaticResource IconButton}"
+                  Click="CalcToggle_Click" Margin="6,0,0,0"
+                  ToolTipService.ToolTip="计算器"
+                  AutomationProperties.Name="计算器">
+            <FontIcon Glyph="&#xE233;" FontSize="20" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+
+          <!-- 0.9.91：原来是「下载箭头 + 导出」的文字按钮，现在只留图标，点开
+               右侧的「导出与页面」侧栏。合并进来的还有原先每页右上角的「⋯」
+               （加空白 / 插页 / 删页 / 换纸型）——那些操作都作用于「当前页」，
+               侧栏顶部写着第几页，比点纸角那个小点稳。
+               图标用 panel_right_contract（方框 + 指向右侧面板的箭头），语义是
+               「拉出右侧栏」，不再拿下载箭头兼职；展开后代码会换成无箭头的
+               panel_right，一眼能看出是开还是关。
+               0.9.91 改：底色从主色紫改成和旁边图标一样的透明底 —— 它现在是
+               「拉面板」的常驻开关，不是主要产出动作，没必要一身紫。 -->
+          <Button x:Name="ExportButton" Style="{StaticResource IconButton}"
+                  Click="ExportPanel_Click" Margin="2,0,0,0"
+                  ToolTipService.ToolTip="导出 / 本页操作（Ctrl+E 直接导出整本）"
+                  AutomationProperties.Name="导出与页面操作">
+            <FontIcon x:Name="ExportGlyph" Glyph="&#xE8C3;" FontSize="19"
+                      FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource IconNormal}" />
+          </Button>
+        </StackPanel>
+      </Grid>
+
+      <!-- ==================== 画布区 ====================
+           不能用 ScrollViewer：它在 pointer press 时会捕获指针做 pan 判定，
+           页面里的 InkCanvas 会被抢走指针（之前实测过，笔迹会断成一截一截）。
+           改为自己维护一个纵向平移量。
+
+           每一页都是独立的 InkCanvas，按页纵向排在一个 Canvas 里。
+           这样每页的墨迹坐标天然就是「页内坐标」，保存、导出、撤销都不用做跨页换算；
+           滚动只是整体平移，不会打断任何一页正在进行的书写。
+      -->
+      <!-- 0.9.107：从资源管理器直接把图片拖进画布就能插到落点那一页。
+           AllowDrop 必须挂在 Viewport 上（它是这一层唯一铺满又吃命中测试的容器），
+           页面里各层都不声明 AllowDrop，拖放目标解析会一路冒泡到这里。 -->
+      <Grid x:Name="Viewport" Grid.Row="2" Background="Transparent"
+            AllowDrop="True"
+            DragEnter="CanvasDrop_DragEnter"
+            DragLeave="CanvasDrop_DragLeave"
+            DragOver="CanvasDrop_DragOver"
+            Drop="CanvasDrop_Drop">
+        <Grid.Clip>
+          <RectangleGeometry x:Name="ViewportClip" Rect="0,0,4000,4000" />
+        </Grid.Clip>
+
+        <!-- 画布点阵（0.9.73）：预览稿里纸背后那层 22 DIP 一个点的底纹。
+             几何在 MainWindow.CanvasDots.cs 里按视口尺寸重建（窗口拉伸时节流重铺），
+             这里只声明，声明在 PagesHost 之前 = 永远垫在纸下面，不吃指针。 -->
+        <Path x:Name="CanvasDots"
+              IsHitTestVisible="False"
+              Stretch="None"
+              HorizontalAlignment="Left" VerticalAlignment="Top"
+              Fill="{ThemeResource CanvasDot}" />
+
+        <!-- 所有页面挂在这里；会话切换时整块换成另一本笔记的。
+
+             缩放用 ScaleTransform 加在整块画布上，而不是去改每页的 Width/Height：
+             改尺寸的话 InkCanvas 里的墨迹不会跟着放缩，笔迹会和纸错位；
+             整体缩放时墨迹坐标仍是页内坐标，保存 / 导出 / 撤销全都不用动。
+             先 Scale 再 Translate，所以 PageOffset 的单位是屏幕 DIP。 -->
+        <Canvas x:Name="PagesHost" Background="Transparent"
+                HorizontalAlignment="Left" VerticalAlignment="Top">
+          <Canvas.RenderTransform>
+            <TransformGroup>
+              <ScaleTransform x:Name="PageZoom" ScaleX="1" ScaleY="1" />
+              <TranslateTransform x:Name="PageOffset" />
+            </TransformGroup>
+          </Canvas.RenderTransform>
+        </Canvas>
+
+        <!-- 直尺：浮在纸面之上的一把半透明尺子（视口坐标系，不跟着页面缩放）。
+             手指按尺身可以拖、按两端手柄可以转；笔贴着尺边写会被拉成直线。
+             删掉这个工具时连视图带代码一起清，别留半截。 -->
+        <views:InkRuler x:Name="Ruler" Visibility="Collapsed" />
+
+        <!-- 直尺实时直线的预览层（必须排在尺子之后 = 画在尺子上面）：
+             尺面是半透明的，压着尺面写时预览线若在尺子下面会被滤掉八成，
+             看起来就是「画了却看不见」。坐标是视口坐标，不吃指针。 -->
+        <Canvas x:Name="RulerInkLayer" IsHitTestVisible="False" />
+
+        <!-- 图形工具拖动时的实时预览层（视口坐标系，不吃指针）：
+             手指/笔按下后跟着画一个半透明的形状轮廓，抬起时提交成真墨迹并清空这里。 -->
+        <Canvas x:Name="ShapePreview" IsHitTestVisible="False" Canvas.ZIndex="60" />
+
+        <!-- 电路图拖动预览层（视口坐标，不吃指针）：Z 比图形预览高一层，
+             和图形预览不会同时亮着，分开是为了互不干扰各自的清理时机。 -->
+        <Canvas x:Name="CircuitPreview" IsHitTestVisible="False" Canvas.ZIndex="61"
+                Visibility="Collapsed" />
+
+        <!--
+          ==================== 电路图浮层（初中物理）====================
+          非模态、可拖动，和计算器同一套骨架：只在自身范围收点击，
+          OnViewportPressed 里靠 PressInOverlay 早退（IsInOverlay 已登记）。
+          Z=130 > 点名 125、计算器 120：几个浮层同时开着时电路面板在最上面。
+        -->
+        <Grid x:Name="CircuitPanel" Visibility="Collapsed"
+              Canvas.ZIndex="130"
+              Width="248" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Margin="0,0,16,16"
+              PointerMoved="CircuitPanel_Moved" PointerReleased="CircuitPanel_Released">
+          <Grid.RenderTransform>
+            <TranslateTransform x:Name="CircuitOffset" />
+          </Grid.RenderTransform>
+
+          <Grid Background="{ThemeResource Surface}"
+                BorderBrush="{ThemeResource Divider}" BorderThickness="1"
+                CornerRadius="14" Padding="12,10,12,12">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- 标题栏：拖动区 + 关闭 -->
+            <Grid Grid.Row="0" Height="28" Margin="0,0,0,2"
+                  PointerPressed="CircuitHeader_Pressed" Background="Transparent">
+              <TextBlock Text="电路图" FontSize="12.5" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextSecondary}"
+                         VerticalAlignment="Center" Margin="4,0,0,0" />
+              <Button Style="{StaticResource SmallIconButton}" Width="28" Height="28"
+                      HorizontalAlignment="Right" Padding="0"
+                      Click="CircuitClose_Click" ToolTipService.ToolTip="关闭电路图面板">
+                <FontIcon Glyph="&#xF36A;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Button>
+            </Grid>
+
+            <TextBlock Grid.Row="1" Text="选一个元件，在纸上拖一下"
+                       FontSize="12" Foreground="{ThemeResource TextSecondary}"
+                       Margin="4,2,0,8" />
+
+            <!-- 元件按钮：符号由代码按「纸上同一套几何」生成，名称只放在悬停提示里 -->
+            <Grid Grid.Row="2">
+              <Grid.Resources>
+                <Style x:Key="CircuitKey" TargetType="Button">
+                  <Setter Property="Height" Value="34" />
+                  <Setter Property="Margin" Value="2" />
+                  <Setter Property="Padding" Value="0" />
+                  <Setter Property="HorizontalAlignment" Value="Stretch" />
+                  <Setter Property="VerticalAlignment" Value="Stretch" />
+                  <Setter Property="Background" Value="{ThemeResource HoverBg}" />
+                  <Setter Property="Foreground" Value="{ThemeResource TextPrimary}" />
+                  <Setter Property="BorderThickness" Value="0" />
+                  <Setter Property="CornerRadius" Value="7" />
+                </Style>
+              </Grid.Resources>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="34" />
+                <RowDefinition Height="34" />
+                <RowDefinition Height="34" />
+                <RowDefinition Height="34" />
+                <RowDefinition Height="34" />
+              </Grid.RowDefinitions>
+
+              <Button Grid.Row="0" Grid.Column="0" Style="{StaticResource CircuitKey}"
+                      Tag="Wire" Click="CircuitPart_Click" AutomationProperties.Name="导线"
+                      ToolTipService.ToolTip="导线" />
+              <Button Grid.Row="0" Grid.Column="1" Style="{StaticResource CircuitKey}"
+                      Tag="Battery" Click="CircuitPart_Click" AutomationProperties.Name="电池"
+                      ToolTipService.ToolTip="电池" />
+
+              <Button Grid.Row="1" Grid.Column="0" Style="{StaticResource CircuitKey}"
+                      Tag="Switch" Click="CircuitPart_Click" AutomationProperties.Name="开关"
+                      ToolTipService.ToolTip="开关" />
+              <Button Grid.Row="1" Grid.Column="1" Style="{StaticResource CircuitKey}"
+                      Tag="Bulb" Click="CircuitPart_Click" AutomationProperties.Name="灯泡"
+                      ToolTipService.ToolTip="灯泡" />
+
+              <Button Grid.Row="2" Grid.Column="0" Style="{StaticResource CircuitKey}"
+                      Tag="Resistor" Click="CircuitPart_Click" AutomationProperties.Name="电阻"
+                      ToolTipService.ToolTip="电阻" />
+              <Button Grid.Row="2" Grid.Column="1" Style="{StaticResource CircuitKey}"
+                      Tag="Sensitive" Click="CircuitPart_Click" AutomationProperties.Name="敏感电阻"
+                      ToolTipService.ToolTip="敏感电阻（光敏）" />
+
+              <Button Grid.Row="3" Grid.Column="0" Style="{StaticResource CircuitKey}"
+                      Tag="Rheostat" Click="CircuitPart_Click" AutomationProperties.Name="滑动变阻器"
+                      ToolTipService.ToolTip="滑动变阻器" />
+              <Button Grid.Row="3" Grid.Column="1" Style="{StaticResource CircuitKey}"
+                      Tag="Junction" Click="CircuitPart_Click" AutomationProperties.Name="节点"
+                      ToolTipService.ToolTip="节点" />
+
+              <Button Grid.Row="4" Grid.Column="0" Style="{StaticResource CircuitKey}"
+                      Tag="Ammeter" Click="CircuitPart_Click" AutomationProperties.Name="电流表"
+                      ToolTipService.ToolTip="电流表" />
+              <Button Grid.Row="4" Grid.Column="1" Style="{StaticResource CircuitKey}"
+                      Tag="Voltmeter" Click="CircuitPart_Click" AutomationProperties.Name="电压表"
+                      ToolTipService.ToolTip="电压表" />
+            </Grid>
+
+            <TextBlock Grid.Row="3" Text="接线端会自动吸附，线一路走直"
+                       FontSize="11.5" Foreground="{ThemeResource TextTertiary}"
+                       Margin="4,8,0,0" />
+          </Grid>
+        </Grid>
+
+        <!-- 打开文档时的加载提示：点开 PDF 立刻切到编辑页给反馈，
+             文档在后台打开，这里转圈直到第一屏就绪。 -->
+        <StackPanel x:Name="LoadingPanel" Visibility="Collapsed"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10">
+          <ProgressRing x:Name="LoadingRing" IsActive="False" Width="36" Height="36"
+                        Foreground="{ThemeResource Accent}" />
+          <TextBlock x:Name="LoadingText" Text="正在打开…" FontSize="12.5"
+                     Foreground="{ThemeResource TextSecondary}"
+                     HorizontalAlignment="Center" />
+        </StackPanel>
+
+        <!-- 右侧滚动条（0.6.3 起可以拖）：
+             12 宽是**命中区**，看得见的滑块只有 4 宽、居中 —— 鼠标去够 4px 太费劲。
+             滑块平时半透明常显（滚动时变实，1.2 秒后淡回），鼠标移上去变粗一档，
+             按住可以上下拖；点在滑块的上下空白处则直接跳过去，再接着拖。
+             ⚠️ 它是 Viewport 的子元素，而 OnViewportPressed 是用 handledEventsToo 注册的，
+             光设 e.Handled 挡不住画布 —— 必须同时登记到 IsInOverlay() 里早退。 -->
+        <Grid x:Name="ScrollTrack" Width="12" Margin="0,10,4,10"
+              HorizontalAlignment="Right" VerticalAlignment="Stretch"
+              Background="Transparent" Opacity="0"
+              PointerEntered="ScrollTrack_PointerEntered"
+              PointerExited="ScrollTrack_PointerExited"
+              PointerPressed="ScrollTrack_PointerPressed"
+              PointerMoved="ScrollTrack_PointerMoved"
+              PointerReleased="ScrollTrack_PointerReleased"
+              PointerCaptureLost="ScrollTrack_PointerCaptureLost"
+              PointerCanceled="ScrollTrack_PointerCanceled">
+          <Border x:Name="ScrollThumb" Width="4" Height="80" CornerRadius="2"
+                  Background="#59000000" VerticalAlignment="Top"
+                  HorizontalAlignment="Center">
+            <!-- 位置必须用 TranslateTransform：改 Margin 会触发整棵树重新 measure/arrange，
+                 手指拖动/缩放的每一帧都来一次，就是用户感受到的「卡顿」。 -->
+            <Border.RenderTransform>
+              <TranslateTransform x:Name="ScrollThumbShift" />
+            </Border.RenderTransform>
+          </Border>
+        </Grid>
+
+        <!-- 悬浮的「加一页」：滚到底时出现，点一下继续往下写 -->
+        <Button x:Name="AddPageButton" Style="{StaticResource FloatPill}"
+                HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                Margin="0,0,0,18" Visibility="Collapsed"
+                Click="AddPage_Click" ToolTipService.ToolTip="在末尾加一页">
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <FontIcon Glyph="&#xF10D;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource Accent}" />
+            <TextBlock Text="加一页" FontSize="12.5" Foreground="{ThemeResource Accent}" />
+          </StackPanel>
+        </Button>
+
+        <!-- 右下角浮岛：缩放 + 页码。
+             从工具栏挪下来，把整条工具栏让给笔和颜色。
+             白底 + 边框是必需的：纸张放大后会铺到它下面，没有实体边界就分不清。 -->
+        <Border x:Name="PageHud" CornerRadius="18"
+                Background="{ThemeResource Surface}"
+                BorderBrush="{ThemeResource Divider}" BorderThickness="1"
+                HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                Margin="0,0,16,16" Padding="3,2"
+                Visibility="Collapsed">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Button x:Name="ZoomOutButton" Style="{StaticResource ZoomBarButton}"
+                    Click="ZoomOut_Click" ToolTipService.ToolTip="缩小  (Ctrl + 滚轮 / 双指捏合)">
+              <FontIcon Glyph="&#xEBD1;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconNormal}" />
+            </Button>
+
+            <Button x:Name="ZoomValueButton" Style="{StaticResource ZoomBarButton}"
+                    Width="46" Click="ZoomReset_Click" ToolTipService.ToolTip="点一下回到 100%">
+              <TextBlock x:Name="ZoomText" Text="100%" FontSize="11.5" FontFamily="Segoe UI"
+                         Foreground="{ThemeResource TextSecondary}" />
+            </Button>
+
+            <Button x:Name="ZoomInButton" Style="{StaticResource ZoomBarButton}"
+                    Click="ZoomIn_Click" ToolTipService.ToolTip="放大  (Ctrl + 滚轮 / 双指捏合)">
+              <FontIcon Glyph="&#xF10A;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconNormal}" />
+            </Button>
+
+            <Border Style="{StaticResource BarSeparator}" Height="16" Margin="5,0" />
+
+            <TextBlock x:Name="PageLabel" Text="1 / 1" VerticalAlignment="Center"
+                       MinWidth="42" TextAlignment="Center" Margin="0,0,8,0"
+                       FontSize="12" Foreground="{ThemeResource TextTertiary}" />
+
+            <!-- 0.9.47：原来这里有一个「加空白」文字按钮，已撤掉 ——
+                 那个入口挪进工具栏（ToolBlank 图标），并且交互改成
+                 「在纸面上画一条线 → 拖这条线调高度」。浮岛只留缩放和页码。 -->
+          </StackPanel>
+        </Border>
+
+        <!-- ==================== PDF 缩略图预览 ====================
+             网格浏览所有页，点一张跳过去（ScrollToPage）。
+             放在 Viewport 最上层；打开时把 Viewport 的命中测试摘掉，
+             免得浮层上的笔输入被下面的 InkCanvas 抢走变成书写
+             （ShowEditorFlyout 同款规矩）。
+             缩略图懒渲染：GridView 虚拟化，只有划过的页才真正调 PDFium；
+             渲染宽度固定 240px（120 DIP 的 2 倍，高分屏不发虚），
+             并发 2 路、缓存上限 100 张，大 PDF 也不会一下吃满内存。 -->
+        <Grid x:Name="ThumbPanel" Visibility="Collapsed" Background="{ThemeResource Surface}">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="48" />
+            <RowDefinition />
+          </Grid.RowDefinitions>
+
+          <!-- 顶栏：关闭 + 标题 + 总页数 -->
+          <Grid Grid.Row="0" Margin="16,0,16,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button Grid.Column="0" Style="{StaticResource IconButton}" Width="38" Height="38"
+                    Click="ThumbClose_Click"
+                    AutomationProperties.Name="关闭预览"
+                    ToolTipService.ToolTip="关闭预览  (Esc)">
+              <FontIcon Glyph="&#xF36A;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                        Foreground="{ThemeResource IconNormal}" />
+            </Button>
+            <TextBlock Grid.Column="1" x:Name="ThumbTitle" Text="页面预览" FontSize="14"
+                       FontWeight="SemiBold" Foreground="{ThemeResource TextSecondary}"
+                       VerticalAlignment="Center" Margin="4,0,0,0" />
+            <TextBlock Grid.Column="2" x:Name="ThumbCount" FontSize="12"
+                       Foreground="{ThemeResource TextTertiary}" VerticalAlignment="Center" />
+          </Grid>
+          <Border Grid.Row="0" VerticalAlignment="Bottom" Height="1"
+                  Background="{ThemeResource Divider}" HorizontalAlignment="Stretch" />
+
+          <GridView Grid.Row="1" x:Name="ThumbGrid"
+                    Padding="16,14,6,24"
+                    SizeChanged="ThumbGrid_SizeChanged"
+                    SelectionMode="None"
+                    IsItemClickEnabled="True"
+                    ItemClick="ThumbGrid_ItemClick"
+                    ContainerContentChanging="ThumbGrid_ContainerContentChanging"
+                    HorizontalAlignment="Stretch">
+            <GridView.ItemsPanel>
+              <ItemsPanelTemplate>
+                <ItemsWrapGrid Orientation="Horizontal" />
+              </ItemsPanelTemplate>
+            </GridView.ItemsPanel>
+            <GridView.ItemContainerStyle>
+              <Style TargetType="GridViewItem">
+                <Setter Property="Padding" Value="0" />
+                <!-- 只留纵向间距：横向间距由 ItemsWrapGrid.ItemWidth 均分产生，
+                     右边再留一截会让整片缩略图左右不对称（看起来偏左）。 -->
+                <Setter Property="Margin" Value="0,0,0,12" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Top" />
+              </Style>
+            </GridView.ItemContainerStyle>
+            <GridView.ItemTemplate>
+              <DataTemplate>
+                <Grid Width="120" Height="196"
+                      AutomationProperties.Name="{Binding PageNumber}">
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="24" />
+                  </Grid.RowDefinitions>
+                  <!-- 白底 + 边框层：当前页用主色描边高亮 -->
+                  <Border Grid.Row="0" Width="{Binding ImageWidth}" Height="{Binding ImageHeight}"
+                          HorizontalAlignment="Center" Background="White" CornerRadius="6"
+                          BorderBrush="{Binding FrameBrush}" BorderThickness="1.5" />
+                  <!-- 占位灰：缩略图还没渲染出来时的底色，比例与最终图一致 -->
+                  <Border Grid.Row="0" Width="{Binding ImageWidth}" Height="{Binding ImageHeight}"
+                          HorizontalAlignment="Center" Margin="1.5" Background="#F1F1F5"
+                          CornerRadius="5" />
+                  <Image Grid.Row="0" Source="{Binding Source}" Stretch="Fill"
+                         Width="{Binding ImageWidth}" Height="{Binding ImageHeight}"
+                         Margin="3" HorizontalAlignment="Center" />
+                  <TextBlock Grid.Row="1" Text="{Binding PageNumber}" FontSize="11.5"
+                             Foreground="{Binding LabelBrush}"
+                             HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Grid>
+              </DataTemplate>
+            </GridView.ItemTemplate>
+          </GridView>
+        </Grid>
+
+        <!--
+          ==================== 计算器浮层（0.4.14）====================
+          编辑页右下角浮出的四则运算小工具，可拖动，非模态——只在自身范围收点击，
+          不遮罩画布，可以一边看题一边算。
+          Z 必须 > 激光层(Z=15)，否则点数字会被当成激光笔落纸。
+          拖动靠标题栏（CalcHeader_Pressed/Moved/Released）；OnViewportPressed 里有
+          PressInOverlay 守卫，点浮层不会误触发画布平移/书写。
+        -->
+        <Grid x:Name="CalcPanel" Visibility="Collapsed"
+              Canvas.ZIndex="120"
+              Width="252" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Margin="0,0,16,16"
+              PointerMoved="CalcPanel_Moved" PointerReleased="CalcPanel_Released">
+          <Grid.RenderTransform>
+            <TranslateTransform x:Name="CalcOffset" />
+          </Grid.RenderTransform>
+
+          <Grid Background="{ThemeResource Surface}"
+                BorderBrush="{ThemeResource Divider}" BorderThickness="1"
+                CornerRadius="14" Padding="12,10,12,12">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- 标题栏：拖动区 + 关闭。点关闭按钮不触发拖动（见 CalcHeader_Pressed） -->
+            <Grid Grid.Row="0" Height="28" Margin="0,0,0,4"
+                  PointerPressed="CalcHeader_Pressed"
+                  Background="Transparent">
+              <TextBlock Text="计算器" FontSize="12.5" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextSecondary}"
+                         VerticalAlignment="Center" Margin="4,0,0,0" />
+              <Button Style="{StaticResource SmallIconButton}" Width="28" Height="28"
+                      HorizontalAlignment="Right" Padding="0"
+                      Click="CalcClose_Click" ToolTipService.ToolTip="关闭计算器">
+                <FontIcon Glyph="&#xF36A;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Button>
+            </Grid>
+
+            <!-- 显示屏：右对齐，算式/结果都显示在这里 -->
+            <Border Grid.Row="1" Background="{ThemeResource CanvasBg}"
+                    CornerRadius="9" Margin="0,2,0,10" Padding="10,8">
+              <TextBlock x:Name="CalcDisplay" Text="0" FontSize="24" FontWeight="SemiBold"
+                         Foreground="{ThemeResource TextPrimary}" HorizontalAlignment="Right"
+                         VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="224" />
+            </Border>
+
+            <!-- 按键：4 列网格。0 跨两列。运算符=Accent 主色底白字；功能键=浅灰 -->
+            <Grid Grid.Row="2">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="44" />
+                <RowDefinition Height="44" />
+                <RowDefinition Height="44" />
+                <RowDefinition Height="44" />
+                <RowDefinition Height="44" />
+              </Grid.RowDefinitions>
+
+              <!-- 行 1：C  (  )  ÷ -->
+              <Button Grid.Row="0" Grid.Column="0" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource HoverBg}" Foreground="{ThemeResource TextSecondary}"
+                      Tag="C" Content="C" Click="CalcKey_Click" />
+              <Button Grid.Row="0" Grid.Column="1" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource HoverBg}" Foreground="{ThemeResource TextSecondary}"
+                      Tag="(" Content="(" Click="CalcKey_Click" />
+              <Button Grid.Row="0" Grid.Column="2" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource HoverBg}" Foreground="{ThemeResource TextSecondary}"
+                      Tag=")" Content=")" Click="CalcKey_Click" />
+              <Button Grid.Row="0" Grid.Column="3" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource Accent}" Foreground="White"
+                      Tag="÷" Content="÷" Click="CalcKey_Click" />
+
+              <!-- 行 2：7 8 9 × -->
+              <Button Grid.Row="1" Grid.Column="0" Style="{StaticResource CalcKey}" Tag="7" Content="7" Click="CalcKey_Click" />
+              <Button Grid.Row="1" Grid.Column="1" Style="{StaticResource CalcKey}" Tag="8" Content="8" Click="CalcKey_Click" />
+              <Button Grid.Row="1" Grid.Column="2" Style="{StaticResource CalcKey}" Tag="9" Content="9" Click="CalcKey_Click" />
+              <Button Grid.Row="1" Grid.Column="3" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource Accent}" Foreground="White"
+                      Tag="×" Content="×" Click="CalcKey_Click" />
+
+              <!-- 行 3：4 5 6 − -->
+              <Button Grid.Row="2" Grid.Column="0" Style="{StaticResource CalcKey}" Tag="4" Content="4" Click="CalcKey_Click" />
+              <Button Grid.Row="2" Grid.Column="1" Style="{StaticResource CalcKey}" Tag="5" Content="5" Click="CalcKey_Click" />
+              <Button Grid.Row="2" Grid.Column="2" Style="{StaticResource CalcKey}" Tag="6" Content="6" Click="CalcKey_Click" />
+              <Button Grid.Row="2" Grid.Column="3" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource Accent}" Foreground="White"
+                      Tag="−" Content="−" Click="CalcKey_Click" />
+
+              <!-- 行 4：1 2 3 + -->
+              <Button Grid.Row="3" Grid.Column="0" Style="{StaticResource CalcKey}" Tag="1" Content="1" Click="CalcKey_Click" />
+              <Button Grid.Row="3" Grid.Column="1" Style="{StaticResource CalcKey}" Tag="2" Content="2" Click="CalcKey_Click" />
+              <Button Grid.Row="3" Grid.Column="2" Style="{StaticResource CalcKey}" Tag="3" Content="3" Click="CalcKey_Click" />
+              <Button Grid.Row="3" Grid.Column="3" Style="{StaticResource CalcKey}"
+                      Background="{ThemeResource Accent}" Foreground="White"
+                      Tag="+" Content="+" Click="CalcKey_Click" />
+
+              <!-- 行 5：0(跨两列) . = -->
+              <Button Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="2" Style="{StaticResource CalcKey}"
+                      Tag="0" Content="0" Click="CalcKey_Click" />
+              <Button Grid.Row="4" Grid.Column="2" Style="{StaticResource CalcKey}" Tag="." Content="." Click="CalcKey_Click" />
+                <Button Grid.Row="4" Grid.Column="3" Style="{StaticResource CalcKey}"
+                        Background="{ThemeResource Accent}" Foreground="White"
+                        Tag="=" Content="=" Click="CalcKey_Click" />
+            </Grid>
+          </Grid>
+        </Grid>
+
+        <!--
+          ==================== 点名转盘浮层（0.5.0）====================
+          和计算器同一套骨架：非模态、可拖动、只在自身范围收点击，Z 高于激光层。
+
+          Z=125 > 计算器 120：两个都开着时点名在上（课堂上要看的是它）。
+          转盘扇区画在 Canvas 里整体旋转；指针和中央按钮在 Canvas 之外，不跟着转 ——
+          这是「指针不动、盘在转」的关键，把指针塞进 Canvas 就成指针跟着转了。
+
+          ⚠️ 面板上的点击靠 PressInOverlay 挡。它遍历的是浮层集合，漏登记这里的话，
+             点按钮会变成平移画布（0.4.15 计算器的老坑，同一份代码第二次踩）。
+        -->
+        <Grid x:Name="RollPanel" Visibility="Collapsed"
+              Canvas.ZIndex="125"
+              Width="360" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Margin="0,0,16,16"
+              PointerMoved="RollPanel_Moved" PointerReleased="RollPanel_Released">
+          <Grid.RenderTransform>
+            <TranslateTransform x:Name="RollOffset" />
+          </Grid.RenderTransform>
+
+          <Grid x:Name="RollPanelCard" Background="{ThemeResource Surface}"
+                BorderBrush="{ThemeResource Divider}" BorderThickness="1"
+                CornerRadius="14" Padding="14,10,14,14">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- 标题栏：整条可拖；班级名点开切班 -->
+            <Grid Grid.Row="0" Height="28" Margin="0,0,0,4"
+                  PointerPressed="RollHeader_Pressed" Background="Transparent">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+
+              <Button Grid.Column="0" x:Name="RollClassButton" Height="28" Padding="6,0"
+                      Background="Transparent" BorderThickness="0" CornerRadius="7"
+                      UseSystemFocusVisuals="False"
+                      Click="RollClass_Click"
+                      ToolTipService.ToolTip="切换班级">
+                <StackPanel Orientation="Horizontal" Spacing="3" x:Name="RollClassHost">
+                  <!-- 两条都是「重影」的坑，别再踩：
+                       ① 字重必须写 Bold，不能写 SemiBold —— 微软雅黑没有 SemiBold 这一档，
+                          DirectWrite 合成粗体是**偏移复制**（同一个字画两遍），笔画密的字最明显；
+                       ② 文字只能用 Text 属性，**不要用 Inlines.Clear()+Add(Run)** ——
+                          同文字/同字号/同字重并排对照过，Inlines 那份首字必然是双层轮廓，
+                          Text 那份干净。上一版为了「清缓存」改成 Inlines，反而造出了重影。 -->
+                  <TextBlock x:Name="RollClassName" Text="未选班级" FontSize="16"
+                             FontWeight="Bold" VerticalAlignment="Center"
+                             Foreground="{ThemeResource TextPrimary}" />
+                  <FontIcon Glyph="&#xF2A4;" FontSize="10" FontFamily="{StaticResource IconFont}"
+                            VerticalAlignment="Center" Foreground="{ThemeResource IconMuted}" />
+                </StackPanel>
+              </Button>
+
+              <TextBlock Grid.Column="1" x:Name="RollCountText" Text="" FontSize="11"
+                         Foreground="{ThemeResource TextTertiary}"
+                         VerticalAlignment="Center" Margin="4,0,0,0"
+                         TextTrimming="CharacterEllipsis" />
+
+              <Button Grid.Column="2" Height="28" Padding="6,0" Margin="0,0,2,0"
+                      Background="Transparent" BorderThickness="0" CornerRadius="7"
+                      UseSystemFocusVisuals="False" Click="RollRoster_Click"
+                      ToolTipService.ToolTip="名单管理 · 导入 / 编辑学生">
+                <TextBlock Text="名单" FontSize="11.5" Foreground="{ThemeResource TextSecondary}" />
+              </Button>
+
+              <!-- 语音开关：不做成 ToggleButton —— 用普通按钮 + 图标明暗切，
+                   少一层 Checked/Unchecked 的初始化时序（IsChecked 在 XAML 里置真时
+                   会在 InitializeComponent 期间就触发事件，那时字段还是 null）。 -->
+              <!-- ⚠️ Grid.Column="3" 不能省：少了它默认落在第 0 列，和班级名按钮叠在一起，
+                   语音图标正好压在班级名的第一个字上，看起来就是「第一个字有重影」（0.9.50 修）-->
+              <Button x:Name="RollVoiceButton" Grid.Column="3"
+                      Width="28" Height="28" Padding="0" Margin="0,0,2,0"
+                      Background="Transparent" BorderThickness="0" CornerRadius="7"
+                      UseSystemFocusVisuals="False"
+                      Click="RollVoice_Click"
+                      ToolTipService.ToolTip="语音播报开关">
+                <FontIcon x:Name="RollVoiceIcon" Glyph="&#xEB43;" FontSize="13"
+                          FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconNormal}" />
+              </Button>
+
+              <Button Grid.Column="4" Style="{StaticResource SmallIconButton}" Width="28" Height="28"
+                      Padding="0" Click="RollClose_Click" ToolTipService.ToolTip="关闭点名">
+                <FontIcon Glyph="&#xF36A;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                          Foreground="{ThemeResource IconMuted}" />
+              </Button>
+            </Grid>
+
+            <!-- 抽中的名字放在转盘上方、字号放大（0.6.1 用户要求）。
+                 原来它塞在盘心的圆按钮里，最多 8 个字、字号还被按钮直径限制，
+                 投影上看不清是抽到谁。这一行固定 46 高占位，抽中时不会让面板跳一下。 -->
+            <Grid Grid.Row="1" x:Name="RollResultHost" Height="46" Margin="0,0,0,2">
+              <TextBlock x:Name="RollResultName" Text="准备好了吗" FontSize="14"
+                         FontWeight="Normal" Opacity="0.45"
+                         Foreground="{ThemeResource TextPrimary}"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                         TextAlignment="Center" MaxLines="1" RenderTransformOrigin="0.5,0.5"
+                         TextTrimming="CharacterEllipsis">
+                <TextBlock.RenderTransform>
+                  <ScaleTransform x:Name="RollResultScale" />
+                </TextBlock.RenderTransform>
+              </TextBlock>
+            </Grid>
+
+            <!-- 转盘：Canvas 只装扇区并整体旋转；指针和按钮在 Canvas 之外，不跟着转 -->
+            <Grid x:Name="RollWheelHost" Grid.Row="2" Height="300" HorizontalAlignment="Center"
+                  Margin="0,0,0,4">
+              <Canvas x:Name="RollWheel" Width="300" Height="300">
+                <Canvas.RenderTransform>
+                  <RotateTransform x:Name="RollSpin" CenterX="150" CenterY="150" />
+                </Canvas.RenderTransform>
+              </Canvas>
+
+              <Ellipse x:Name="RollWheelRing" Width="300" Height="300" Stroke="{ThemeResource Divider}"
+                       StrokeThickness="1" IsHitTestVisible="False" />
+
+              <!-- 指针从盘心指向 12 点（0.6.1）：原来是贴在盘外的倒三角，看不出到底指哪一片。
+                   尺寸随转盘缩放（SetWheelSize 里改 Width/Height），所以必须 Stretch=Fill：
+                   Stretch=None 时改尺寸不会缩放图形，全屏后只剩一个小红点。
+                   针在 Canvas 之外，盘转针不转 —— 指针塞进 Canvas 就成指针跟着转了。 -->
+
+              <!-- 轴心底座：几十个扇区尖角都汇在圆心，不加这层白圆的话中间是一团碎三角，
+                   指针插在碎三角里显得脏 -->
+              <Ellipse x:Name="RollPivot" Width="46" Height="46"
+                       Fill="{ThemeResource Surface}" Stroke="{ThemeResource Divider}"
+                       StrokeThickness="1"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       IsHitTestVisible="False" />
+              <Path x:Name="RollPointer" Data="M10,0 L17,60 L3,60 Z"
+                    Width="14" Height="60" Stretch="Fill"
+                    Fill="{ThemeResource DangerText}" Opacity="1"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Margin="0,-60,0,0" IsHitTestVisible="False" />
+              <!-- 针脚：一个实心小圆盖住针的底端，看起来才是「插在轴心上」而不是浮着 -->
+              <Ellipse x:Name="RollPivotDot" Width="14" Height="14" Fill="{ThemeResource DangerText}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       IsHitTestVisible="False" />
+            </Grid>
+
+            <!-- 开始按钮从盘心挪到盘下：盘心让给指针，按钮改成横向胶囊，全屏时也更好点 -->
+            <Button x:Name="RollSpinButton" Grid.Row="3" Height="38" Padding="26,0"
+                    Margin="0,2,0,4"
+                    CornerRadius="19" BorderThickness="0"
+                    Background="{ThemeResource Accent}"
+                    HorizontalAlignment="Center"
+                    UseSystemFocusVisuals="False"
+                    Click="RollSpin_Click"
+                    ToolTipService.ToolTip="开始 / 再抽一次">
+              <TextBlock x:Name="RollCenterText" Text="开始" FontSize="14" FontWeight="Bold"
+                         Foreground="White" TextAlignment="Center" MaxLines="1" />
+            </Button>
+
+            <TextBlock Grid.Row="4" x:Name="RollStatusText" Text="点下面的按钮开始"
+                       FontSize="11.5" Foreground="{ThemeResource TextTertiary}"
+                       HorizontalAlignment="Center" Margin="0,0,0,8"
+                       TextTrimming="CharacterEllipsis" />
+
+            <!-- 底部三键：重播 / 重置本轮 / 放大全屏 -->
+            <Grid Grid.Row="5">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+
+              <Button x:Name="RollReplayButton" Grid.Column="0" Height="34" Margin="0,0,3,0" CornerRadius="8"
+                      Background="{ThemeResource HoverBg}" BorderThickness="0"
+                      UseSystemFocusVisuals="False" HorizontalContentAlignment="Center"
+                      Click="RollReplay_Click" ToolTipService.ToolTip="再播一次刚才的名字">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <FontIcon x:Name="RollReplayIcon" Glyph="&#xEB43;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                            Foreground="{ThemeResource IconNormal}" />
+                  <TextBlock x:Name="RollReplayText" Text="重播" FontSize="11.5" VerticalAlignment="Center"
+                             Foreground="{ThemeResource TextSecondary}" />
+                </StackPanel>
+              </Button>
+
+              <Button x:Name="RollResetButton" Grid.Column="1" Height="34" Margin="0,0,3,0" CornerRadius="8"
+                      Background="{ThemeResource HoverBg}" BorderThickness="0"
+                      UseSystemFocusVisuals="False" HorizontalContentAlignment="Center"
+                      Click="RollReset_Click" ToolTipService.ToolTip="清空本轮已点记录">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <FontIcon x:Name="RollResetIcon" Glyph="&#xF140;" FontSize="12" FontFamily="{StaticResource IconFont}"
+                            Foreground="{ThemeResource IconNormal}" />
+                  <TextBlock x:Name="RollResetText" Text="重置" FontSize="11.5" VerticalAlignment="Center"
+                             Foreground="{ThemeResource TextSecondary}" />
+                </StackPanel>
+              </Button>
+
+              <Button x:Name="RollFullButton" Grid.Column="2" Height="34" CornerRadius="8"
+                      Background="{ThemeResource HoverBg}" BorderThickness="0"
+                      UseSystemFocusVisuals="False" HorizontalContentAlignment="Center"
+                      Click="RollFull_Click" ToolTipService.ToolTip="放大到整个画布（投屏用）">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <FontIcon x:Name="RollFullIcon" Glyph="&#xF160;" FontSize="12"
+                            FontFamily="{StaticResource IconFont}"
+                            Foreground="{ThemeResource IconNormal}" />
+                  <TextBlock x:Name="RollFullText" Text="放大" FontSize="11.5"
+                             VerticalAlignment="Center"
+                             Foreground="{ThemeResource TextSecondary}" />
+                </StackPanel>
+              </Button>
+            </Grid>
+          </Grid>
+        </Grid>
+
+        <!-- 拖图片进来的落点提示（0.9.107）：跟着指针走的胶囊，松手前就知道会插到第几页。
+             IsHitTestVisible=False —— 提示层自己绝不能吃掉拖放事件。 -->
+        <Border x:Name="ImageDropHint" Visibility="Collapsed" IsHitTestVisible="False"
+                Canvas.ZIndex="200"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
+                Background="{ThemeResource Surface}" CornerRadius="10"
+                BorderThickness="1.5" BorderBrush="{ThemeResource Accent}"
+                Padding="12,7">
+          <Border.RenderTransform>
+            <TranslateTransform x:Name="ImageDropHintShift" />
+          </Border.RenderTransform>
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <FontIcon Glyph="&#xF10A;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource Accent}" />
+            <TextBlock x:Name="ImageDropHintText" Text="松手插入图片" FontSize="12.5"
+                       VerticalAlignment="Center" Foreground="{ThemeResource TextPrimary}" />
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <!-- 0.9.10：工具栏与画布的分界，用户在预览里选的方案①「细线 + 淡阴影」。
+           必须是 EditorView 的最后一个子元素（Z 序最高），投影才盖得住画布；
+           Grid.Row=2 的顶边正好是工具栏下沿（标签栏 40 + 工具栏 56 = 96 DIP）。
+           IsHitTestVisible=False：只是装饰，绝不能吃掉笔和鼠标。
+           ⚠️ 别把这层挪进 EditorBarInner —— 那样会被后面定义的 Viewport 盖住。 -->
+      <Grid x:Name="EditorBarEdge" Grid.Row="2" VerticalAlignment="Top" Height="10"
+            IsHitTestVisible="False">
+        <Border Height="1" VerticalAlignment="Top"
+                Background="{ThemeResource BarBorder}" />
+        <Border Height="9" VerticalAlignment="Top" Margin="0,1,0,0"
+                Background="{ThemeResource BarEdgeShadow}" />
+      </Grid>
+    </Grid>
+
+    <!--
+      ==================================================================
+      HTML 课件播放器（0.9.126）
+      整窗最上层的独立一层：标签栏、工具栏、画布全在它下面，播放时看不见。
+      全屏 = 把上面那条播放条也收掉（行高归零）+ 窗口切全屏，屏幕上只剩课件；
+      笔迹不是 XAML 叠层，而是注进网页的全屏 canvas（见 Services/CoursewareInk），
+      所以缩放、全屏、翻页都不会和课件错位。
+      ==================================================================
+    -->
+    <Grid x:Name="CoursewarePlayer" Visibility="Collapsed" Background="#0E1110"
+          KeyDown="CoursewarePlayer_KeyDown">
+      <Grid.Resources>
+        <!-- 圆形色点 / 粗细点：选中时外面一圈紫环，和编辑页色点同一套观感 -->
+        <Style x:Key="CwDot" TargetType="RadioButton">
+          <Setter Property="Width" Value="26" />
+          <Setter Property="Height" Value="32" />
+          <Setter Property="Padding" Value="0" />
+          <Setter Property="MinWidth" Value="0" />
+          <Setter Property="MinHeight" Value="0" />
+          <Setter Property="UseSystemFocusVisuals" Value="False" />
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="RadioButton">
+                <Grid Background="Transparent">
+                  <VisualStateManager.VisualStateGroups>
+                    <VisualStateGroup x:Name="CheckStates">
+                      <VisualState x:Name="Checked">
+                        <VisualState.Setters>
+                          <Setter Target="Ring.BorderBrush" Value="{ThemeResource Accent}" />
+                          <Setter Target="Ring.Opacity" Value="1" />
+                        </VisualState.Setters>
+                      </VisualState>
+                      <VisualState x:Name="Unchecked" />
+                      <VisualState x:Name="Indeterminate" />
+                    </VisualStateGroup>
+                  </VisualStateManager.VisualStateGroups>
+                  <Border x:Name="Ring" Width="23" Height="23" CornerRadius="12"
+                          BorderThickness="1.6" BorderBrush="Transparent" Opacity="0.55" />
+                  <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Grid>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Style>
+
+        <!-- 笔 / 橡皮 / 手：分段按钮 -->
+        <Style x:Key="CwPill" TargetType="RadioButton">
+          <Setter Property="Height" Value="32" />
+          <Setter Property="Padding" Value="11,0" />
+          <Setter Property="MinWidth" Value="0" />
+          <Setter Property="MinHeight" Value="0" />
+          <Setter Property="UseSystemFocusVisuals" Value="False" />
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="RadioButton">
+                <Grid Background="Transparent">
+                  <VisualStateManager.VisualStateGroups>
+                    <VisualStateGroup x:Name="CheckStates">
+                      <VisualState x:Name="Checked">
+                        <VisualState.Setters>
+                          <Setter Target="Pill.Background" Value="{ThemeResource AccentSoft}" />
+                        </VisualState.Setters>
+                      </VisualState>
+                      <VisualState x:Name="Unchecked" />
+                      <VisualState x:Name="Indeterminate" />
+                    </VisualStateGroup>
+                  </VisualStateManager.VisualStateGroups>
+                  <Border x:Name="Pill" CornerRadius="8" Background="Transparent"
+                          Padding="{TemplateBinding Padding}">
+                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Border>
+                </Grid>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Style>
+      </Grid.Resources>
+
+      <Grid.RowDefinitions>
+        <RowDefinition x:Name="CoursewareBarRow" Height="54" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+
+      <!-- ==================== 播放条 ==================== -->
+      <Grid x:Name="CoursewareBar" Background="{ThemeResource BarBg}">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition x:Name="CoursewareRightInset" Width="12" />
+        </Grid.ColumnDefinitions>
+
+        <Button x:Name="CoursewareBackButton" Grid.Column="0" Height="34" Margin="12,0,4,0"
+                Padding="11,0" CornerRadius="9" BorderThickness="0"
+                Background="{ThemeResource HoverBg}"
+                UseSystemFocusVisuals="False"
+                Click="CoursewareBack_Click"
+                AutomationProperties.Name="返回课件库"
+                ToolTipService.ToolTip="返回课件库（Esc 也行）">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <TextBlock Text="&#x2190;" FontSize="14" Foreground="{ThemeResource IconNormal}"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="返回" FontSize="13" Foreground="{ThemeResource TextPrimary}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <!-- 标题这一格同时是窗口拖拽区：播放器盖住了首页顶栏，不能再拖窗口就太难受了 -->
+        <Grid x:Name="CoursewareDragArea" Grid.Column="1" Background="Transparent"
+              Margin="6,0,8,0">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <ProgressRing x:Name="CoursewareLoadingRing" Width="14" Height="14"
+                          IsActive="False" Visibility="Collapsed"
+                          Foreground="{ThemeResource Accent}" />
+            <TextBlock x:Name="CoursewareTitle" Text="" FontSize="13.5" FontWeight="SemiBold"
+                       Foreground="{ThemeResource TextPrimary}"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            <TextBlock x:Name="CoursewareStatus" Text="" FontSize="11.5"
+                       Foreground="{ThemeResource TextTertiary}"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+          </StackPanel>
+        </Grid>
+
+        <!-- 书写工具 -->
+        <StackPanel x:Name="CoursewareTools" Grid.Column="2" Orientation="Horizontal"
+                    VerticalAlignment="Center" Spacing="1">
+          <RadioButton x:Name="CwToolPen" GroupName="CwTool" Style="{StaticResource CwPill}"
+                       IsChecked="True" Checked="CoursewareTool_Checked"
+                       AutomationProperties.Name="笔">
+            <TextBlock Text="笔" FontSize="13" Foreground="{ThemeResource TextPrimary}" />
+          </RadioButton>
+          <RadioButton x:Name="CwToolEraser" GroupName="CwTool" Style="{StaticResource CwPill}"
+                       Checked="CoursewareTool_Checked"
+                       AutomationProperties.Name="橡皮">
+            <TextBlock Text="橡皮" FontSize="13" Foreground="{ThemeResource TextPrimary}" />
+          </RadioButton>
+          <RadioButton x:Name="CwToolHand" GroupName="CwTool" Style="{StaticResource CwPill}"
+                       Checked="CoursewareTool_Checked"
+                       AutomationProperties.Name="手（操作课件）"
+                       ToolTipService.ToolTip="手：指针交给课件，点按钮、拖进度、选中文字">
+            <TextBlock Text="手" FontSize="13" Foreground="{ThemeResource TextPrimary}" />
+          </RadioButton>
+
+          <Border Width="1" Height="20" Margin="5,0" Background="{ThemeResource Divider}" />
+
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <RadioButton x:Name="CwColorRed" GroupName="CwColor" Style="{StaticResource CwDot}"
+                         Tag="#E23B3B" IsChecked="True" Checked="CoursewareColor_Checked"
+                         AutomationProperties.Name="红色">
+              <Ellipse Width="15" Height="15" Fill="#E23B3B" />
+            </RadioButton>
+            <RadioButton x:Name="CwColorBlack" GroupName="CwColor" Style="{StaticResource CwDot}"
+                         Tag="#1E1B17" Checked="CoursewareColor_Checked"
+                         AutomationProperties.Name="黑色">
+              <Ellipse Width="15" Height="15" Fill="#1E1B17" />
+            </RadioButton>
+            <RadioButton x:Name="CwColorBlue" GroupName="CwColor" Style="{StaticResource CwDot}"
+                         Tag="#2F5876" Checked="CoursewareColor_Checked"
+                         AutomationProperties.Name="蓝色">
+              <Ellipse Width="15" Height="15" Fill="#2F5876" />
+            </RadioButton>
+            <RadioButton x:Name="CwColorOrange" GroupName="CwColor" Style="{StaticResource CwDot}"
+                         Tag="#E8A33D" Checked="CoursewareColor_Checked"
+                         AutomationProperties.Name="橙色">
+              <Ellipse Width="15" Height="15" Fill="#E8A33D" />
+            </RadioButton>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="2,0,0,0">
+            <RadioButton x:Name="CwWidthThin" GroupName="CwWidth" Style="{StaticResource CwDot}"
+                         Tag="2.2" Checked="CoursewareWidth_Checked"
+                         AutomationProperties.Name="细笔">
+              <Ellipse Width="5" Height="5" Fill="{ThemeResource TextPrimary}" />
+            </RadioButton>
+            <RadioButton x:Name="CwWidthMid" GroupName="CwWidth" Style="{StaticResource CwDot}"
+                         Tag="3.6" IsChecked="True" Checked="CoursewareWidth_Checked"
+                         AutomationProperties.Name="中笔">
+              <Ellipse Width="8" Height="8" Fill="{ThemeResource TextPrimary}" />
+            </RadioButton>
+            <RadioButton x:Name="CwWidthThick" GroupName="CwWidth" Style="{StaticResource CwDot}"
+                         Tag="6.5" Checked="CoursewareWidth_Checked"
+                         AutomationProperties.Name="粗笔">
+              <Ellipse Width="12" Height="12" Fill="{ThemeResource TextPrimary}" />
+            </RadioButton>
+          </StackPanel>
+
+          <Border Width="1" Height="20" Margin="5,0" Background="{ThemeResource Divider}" />
+
+          <Button x:Name="CwUndoButton" Height="32" MinWidth="0" Padding="9,0"
+                  CornerRadius="8" BorderThickness="0" Background="Transparent"
+                  UseSystemFocusVisuals="False" Click="CoursewareUndo_Click"
+                  ToolTipService.ToolTip="撤销（全屏里也能用底部工具条）">
+            <TextBlock Text="撤销" FontSize="12.5" Foreground="{ThemeResource TextSecondary}" />
+          </Button>
+          <Button x:Name="CwClearButton" Height="32" MinWidth="0" Padding="9,0"
+                  CornerRadius="8" BorderThickness="0" Background="Transparent"
+                  UseSystemFocusVisuals="False" Click="CoursewareClear_Click"
+                  ToolTipService.ToolTip="一笔不留地清空">
+            <TextBlock Text="清空" FontSize="12.5" Foreground="{ThemeResource TextSecondary}" />
+          </Button>
+        </StackPanel>
+
+        <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
+                    Spacing="4" Margin="6,0,0,0">
+          <Button x:Name="CwReloadButton" Height="32" MinWidth="0" Padding="9,0"
+                  CornerRadius="8" BorderThickness="0" Background="Transparent"
+                  UseSystemFocusVisuals="False" Click="CoursewareReload_Click"
+                  ToolTipService.ToolTip="课件改了以后重新加载">
+            <TextBlock Text="刷新" FontSize="12.5" Foreground="{ThemeResource TextSecondary}" />
+          </Button>
+          <Button x:Name="CwFullButton" Height="34" MinWidth="0" Padding="14,0"
+                  CornerRadius="9" BorderThickness="0"
+                  Background="{ThemeResource AccentSoft}"
+                  UseSystemFocusVisuals="False" Click="CoursewareFull_Click"
+                  AutomationProperties.Name="全屏播放"
+                  ToolTipService.ToolTip="全屏播放（F11 也能切，Esc 退出）">
+            <TextBlock Text="全屏" FontSize="13" FontWeight="SemiBold"
+                       Foreground="{ThemeResource Accent}" />
+          </Button>
+        </StackPanel>
+      </Grid>
+
+      <!-- 课件舞台：WebView2 在代码里加进来（只在播放期间存在） -->
+      <Grid x:Name="CoursewareStage" Grid.Row="1" Background="#FFFFFF" />
+    </Grid>
+  </Grid>
+</Window>

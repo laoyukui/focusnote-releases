@@ -1,0 +1,43 @@
+[
+  {
+    "Id": "d547203a40bb",
+    "Title": "底色自检-cream",
+    "Kind": 0,
+    "PdfFile": null,
+    "ThumbFile": null,
+    "CoverId": -1,
+    "IsExam": false,
+    "Folder": "",
+    "Tags": [],
+    "CreatedAt": "2026-12-04T18:11:57.5008891+08:00",
+    "UpdatedAt": "2026-12-04T18:11:58.9506016+08:00",
+    "PageCount": 1,
+    "LastPage": 0,
+    "Paper": "grid",
+    "PagePapers": [
+      "grid",
+      "grid"
+    ],
+    "Tint": "cream",
+    "Trashed": false
+  },
+  {
+    "Id": "1fb00722aa48",
+    "Title": "我的第一本笔记",
+    "Kind": 0,
+    "PdfFile": null,
+    "ThumbFile": null,
+    "CoverId": -1,
+    "IsExam": false,
+    "Folder": "",
+    "Tags": [],
+    "CreatedAt": "2026-12-04T18:11:52.2124518+08:00",
+    "UpdatedAt": "2026-12-04T18:11:52.2124829+08:00",
+    "PageCount": 1,
+    "LastPage": 0,
+    "Paper": "grid",
+    "PagePapers": null,
+    "Tint": "cream",
+    "Trashed": false
+  }
+]

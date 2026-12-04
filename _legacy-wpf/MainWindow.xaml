@@ -1,0 +1,214 @@
+<Window x:Class="FocusNote.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="焦点笔记"
+        Width="1280" Height="880"
+        MinWidth="900" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource CanvasBg}"
+        FontFamily="{DynamicResource UiFont}"
+        TextOptions.TextFormattingMode="Ideal"
+        WindowStyle="None"
+        ResizeMode="CanResize">
+
+  <shell:WindowChrome.WindowChrome>
+    <shell:WindowChrome CaptionHeight="48"
+                        ResizeBorderThickness="6"
+                        GlassFrameThickness="0"
+                        CornerRadius="0"
+                        UseAeroCaptionButtons="False" />
+  </shell:WindowChrome.WindowChrome>
+
+  <Window.Resources>
+    <!-- 工具图标的统一线条风格 -->
+    <Style x:Key="ToolStroke" TargetType="Path">
+      <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+      <Setter Property="StrokeThickness" Value="1.5" />
+      <Setter Property="StrokeLineJoin" Value="Round" />
+      <Setter Property="StrokeStartLineCap" Value="Round" />
+      <Setter Property="StrokeEndLineCap" Value="Round" />
+      <Setter Property="Fill" Value="Transparent" />
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="48" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <!-- ==================== 顶栏 ==================== -->
+    <Grid Grid.Row="0" Margin="20,0,6,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+
+      <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+        <TextBlock Text="焦点笔记"
+                   FontFamily="{DynamicResource TitleFont}"
+                   FontSize="12"
+                   Foreground="{DynamicResource TextTertiary}"
+                   VerticalAlignment="Center" />
+        <Border Width="1" Height="11" Margin="10,0" Background="{DynamicResource Divider}"
+                VerticalAlignment="Center" />
+        <TextBlock Text="未命名笔记"
+                   FontSize="13"
+                   FontWeight="Medium"
+                   Foreground="{DynamicResource TextPrimary}"
+                   VerticalAlignment="Center" />
+      </StackPanel>
+
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                  shell:WindowChrome.IsHitTestVisibleInChrome="True">
+        <Button Style="{StaticResource CaptionButton}" Content="&#xE921;" Click="Minimize_Click" />
+        <Button x:Name="MaxButton" Style="{StaticResource CaptionButton}" Content="&#xE922;" Click="Maximize_Click" />
+        <Button Style="{StaticResource CloseCaptionButton}" Content="&#xE8BB;" Click="Close_Click" />
+      </StackPanel>
+    </Grid>
+
+    <!-- ==================== 画布区 ==================== -->
+    <Grid Grid.Row="1">
+      <ScrollViewer x:Name="Scroller"
+                    VerticalScrollBarVisibility="Hidden"
+                    HorizontalScrollBarVisibility="Disabled"
+                    PanningMode="VerticalOnly"
+                    Focusable="False">
+        <Grid Margin="0,40,0,160">
+          <!-- 纸张：阴影层与内容层分离，避免 Effect 拖慢墨迹 -->
+          <Grid Width="660" Height="933" HorizontalAlignment="Center">
+            <Border Background="{DynamicResource Paper}" CornerRadius="2">
+              <Border.Effect>
+                <DropShadowEffect BlurRadius="26" ShadowDepth="3" Direction="270"
+                                  Opacity="0.16" Color="#3A322B" />
+              </Border.Effect>
+            </Border>
+
+            <Border Background="{DynamicResource Paper}" CornerRadius="2"
+                    BorderBrush="{DynamicResource PaperEdge}" BorderThickness="1"
+                    ClipToBounds="True">
+              <Grid>
+                <!-- PDF / 纸张纹理层（M3 接入） -->
+                <Image x:Name="PageBackground" Stretch="Fill" />
+
+                <!-- 墨迹层 -->
+                <InkCanvas x:Name="Ink"
+                           Background="Transparent"
+                           EditingMode="Ink"
+                           UseCustomCursor="False" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Grid>
+      </ScrollViewer>
+
+      <!-- ==================== 底部工具栏 ==================== -->
+      <Grid x:Name="ToolBarHost" VerticalAlignment="Bottom" HorizontalAlignment="Center"
+            Margin="0,0,0,26">
+        <Border CornerRadius="27" Background="{DynamicResource BarBg}">
+          <Border.Effect>
+            <DropShadowEffect BlurRadius="34" ShadowDepth="7" Direction="270"
+                              Opacity="0.15" Color="#2E2820" />
+          </Border.Effect>
+        </Border>
+
+        <Border CornerRadius="27" Background="{DynamicResource BarBg}"
+                BorderBrush="{DynamicResource BarBorder}" BorderThickness="1"
+                Padding="7,0">
+          <StackPanel Orientation="Horizontal" Height="56" VerticalAlignment="Center">
+
+            <!-- 工具 -->
+            <RadioButton x:Name="ToolPen" GroupName="Tool" Style="{StaticResource ToolButton}"
+                         IsChecked="True" ToolTip="钢笔  (1)"
+                         Checked="Tool_Checked" Tag="Pen">
+              <Canvas Width="24" Height="24">
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 5 19 L 5.5 15 L 15 5.5 L 18.5 9 L 9 18.5 Z" />
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 13 7.5 L 16.5 11" />
+              </Canvas>
+            </RadioButton>
+
+            <RadioButton x:Name="ToolHighlighter" GroupName="Tool" Style="{StaticResource ToolButton}"
+                         ToolTip="荧光笔  (2)"
+                         Checked="Tool_Checked" Tag="Highlighter">
+              <Canvas Width="24" Height="24">
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 6.5 15 L 13.5 8 L 17 11.5 L 10 18.5 Z" />
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 4 21 L 10 21" StrokeThickness="2.2" />
+              </Canvas>
+            </RadioButton>
+
+            <RadioButton x:Name="ToolEraser" GroupName="Tool" Style="{StaticResource ToolButton}"
+                         ToolTip="橡皮  (3)"
+                         Checked="Tool_Checked" Tag="Eraser">
+              <Canvas Width="24" Height="24">
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 4.5 14.5 L 10.5 8.5 L 17 15 L 11 21 L 7.5 21 Z" />
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 8 11.5 L 14.5 18" />
+              </Canvas>
+            </RadioButton>
+
+            <RadioButton x:Name="ToolLasso" GroupName="Tool" Style="{StaticResource ToolButton}"
+                         ToolTip="套索选择  (4)"
+                         Checked="Tool_Checked" Tag="Lasso">
+              <Canvas Width="24" Height="24">
+                <Path Style="{StaticResource ToolStroke}" StrokeDashArray="2.2 1.8"
+                      Data="M 3.5 9.5 A 8 6.5 0 1 0 19.5 9.5 A 8 6.5 0 1 0 3.5 9.5" />
+                <Path Style="{StaticResource ToolStroke}"
+                      Data="M 19 12 C 20 15.5 18 18.5 15.5 18.5" />
+              </Canvas>
+            </RadioButton>
+
+            <Border Style="{StaticResource BarSeparator}" />
+
+            <!-- 颜色 -->
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}" IsChecked="True"
+                         Background="#23201C" Checked="Color_Checked" Tag="#23201C" ToolTip="墨黑" />
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}"
+                         Background="#B4653C" Checked="Color_Checked" Tag="#B4653C" ToolTip="赭石" />
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}"
+                         Background="#2F5876" Checked="Color_Checked" Tag="#2F5876" ToolTip="靛蓝" />
+            <RadioButton GroupName="Color" Style="{StaticResource ColorDot}"
+                         Background="#3F6B4E" Checked="Color_Checked" Tag="#3F6B4E" ToolTip="松绿" />
+
+            <Border Style="{StaticResource BarSeparator}" />
+
+            <!-- 粗细 -->
+            <RadioButton GroupName="Width" Style="{StaticResource WidthDot}" Tag="2"
+                         Checked="Width_Checked" ToolTip="细">
+              <Border Width="16" Height="2" CornerRadius="1"
+                      Background="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+            </RadioButton>
+            <RadioButton GroupName="Width" Style="{StaticResource WidthDot}" Tag="4" IsChecked="True"
+                         Checked="Width_Checked" ToolTip="中">
+              <Border Width="16" Height="4" CornerRadius="2"
+                      Background="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+            </RadioButton>
+            <RadioButton GroupName="Width" Style="{StaticResource WidthDot}" Tag="8"
+                         Checked="Width_Checked" ToolTip="粗">
+              <Border Width="16" Height="8" CornerRadius="4"
+                      Background="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+            </RadioButton>
+
+            <Border Style="{StaticResource BarSeparator}" />
+
+            <!-- 撤销 / 重做 / 清空 -->
+            <Button x:Name="UndoButton" Style="{StaticResource IconButton}" Content="&#xE7A7;"
+                    ToolTip="撤销  (Ctrl+Z)" Click="Undo_Click" IsEnabled="False" />
+            <Button x:Name="RedoButton" Style="{StaticResource IconButton}" Content="&#xE7A6;"
+                    ToolTip="重做  (Ctrl+Y)" Click="Redo_Click" IsEnabled="False" />
+
+            <Border Style="{StaticResource BarSeparator}" />
+
+            <Button Style="{StaticResource IconButton}" Content="&#xE74D;"
+                    ToolTip="清空本页" Click="Clear_Click" />
+          </StackPanel>
+        </Border>
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>

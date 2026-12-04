@@ -1,0 +1,92 @@
+﻿<UserControl
+    x:Class="FocusNote.Views.NoteRow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+  <!--
+    0.7.0：首页新增「紧凑列表」视图的单行。
+    和 NoteCard 是同一份数据的两种排法 —— 卡片看封面，列表看标题，
+    所以这里只留一张 40×57 的小封面当视觉锚点，其余横向排开。
+
+    高度 68：一屏（约 810 DIP 客户区）能放 11 行以上，
+    比卡片视图（一屏 8 张）密，适合"找某本笔记"的场景。
+    缩略图 38×54（A4 比例）配 68 的行高，上下各留 7 —— 原来 64 高配 57 的图，
+    上下只剩 3.5，相邻两行的小封面几乎贴在一起。
+  -->
+  <Grid x:Name="RowRoot" Height="68" Margin="0,1" Padding="8,0,4,0"
+        Background="Transparent" CornerRadius="8"
+        BorderThickness="1" BorderBrush="Transparent">
+
+    <Grid.ColumnDefinitions>
+      <!-- 0：小封面 -->
+      <ColumnDefinition Width="Auto" />
+      <!-- 1：标题 + 类型页数 -->
+      <ColumnDefinition Width="*" />
+      <!-- 2：更新时间 -->
+      <ColumnDefinition Width="Auto" />
+      <!-- 3：更多 -->
+      <ColumnDefinition Width="Auto" />
+    </Grid.ColumnDefinitions>
+
+    <!-- 小封面：和卡片同一套纯色块（按 Id 自动分配），不再使用图片 / 插画封面。
+         0.9.16：批量选择时在封面左边多出一枚勾选点（收起时不占位，行宽不变）。 -->
+    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+      <Border x:Name="CheckBadge" Width="18" Height="18" CornerRadius="9"
+              Background="#33FFFFFF" BorderBrush="#A6FFFFFF" BorderThickness="1.6"
+              VerticalAlignment="Center" Visibility="Collapsed"
+              IsHitTestVisible="False">
+        <!-- 勾用字符「✓」：图标字体里没有对勾字形（实测渲染成空白） -->
+        <TextBlock x:Name="CheckGlyph" Text="&#x2713;"
+                   FontSize="11" FontWeight="SemiBold"
+                   Opacity="0" Foreground="White"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </Border>
+
+      <Grid x:Name="CoverHost" Width="38" Height="54" VerticalAlignment="Center">
+        <!-- 纯色块或照片都铺在这个带圆角的 Border 上，照片的圆角由它自己裁 -->
+        <Border x:Name="Cover" CornerRadius="3">
+          <Border CornerRadius="3" BorderThickness="1" BorderBrush="#14000000" />
+        </Border>
+      </Grid>
+    </StackPanel>
+
+    <StackPanel Grid.Column="1" Margin="12,0,12,0" VerticalAlignment="Center" Spacing="2">
+      <!-- 中文小字别用 SemiBold：雅黑没这一档，模拟粗体是偏移复制，密笔画会重影 -->
+      <TextBlock x:Name="TitleText"
+                 Text="未命名笔记"
+                 FontSize="14"
+                 FontWeight="Bold"
+                 Foreground="{ThemeResource TextPrimary}"
+                 TextTrimming="CharacterEllipsis"
+                 MaxLines="1" />
+      <TextBlock x:Name="MetaText"
+                 Text="笔记 · 1 页"
+                 FontSize="11.5"
+                 Foreground="{ThemeResource TextTertiary}"
+                 TextTrimming="CharacterEllipsis"
+                 MaxLines="1" />
+    </StackPanel>
+
+    <TextBlock x:Name="DateText" Grid.Column="2"
+               Text="2026/11/02"
+               FontSize="12"
+               MinWidth="72"
+               TextAlignment="Right"
+               Foreground="{ThemeResource TextTertiary}"
+               VerticalAlignment="Center"
+               Margin="0,0,6,0" />
+
+    <Button x:Name="MoreButton" Grid.Column="3"
+            Style="{StaticResource SmallIconButton}"
+            Width="28" Height="28"
+            VerticalAlignment="Center"
+            AutomationProperties.Name="更多操作"
+            ToolTipService.ToolTip="更多操作">
+      <FontIcon Glyph="&#xE825;" FontSize="14" FontFamily="{StaticResource IconFont}"
+                Foreground="{ThemeResource IconMuted}" />
+    </Button>
+  </Grid>
+</UserControl>

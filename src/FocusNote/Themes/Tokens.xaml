@@ -1,0 +1,152 @@
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!--
+    配色分两套，靠 ThemeDictionaries 切换。
+    XAML 里必须用 {ThemeResource ...} 引用（用 StaticResource 会在解析时就固化，
+    切主题不跟着变）；代码里统一走 Res("键名")。
+
+    ⚠️ 纸张（Paper / GridLine）两套都是浅色，故意不跟深色走：
+    PDF 笔记的页面是 PDF 自己渲染的位图，本来就是白的，改不了。
+    纸要是变黑，同一份笔记里「空白页黑、PDF 页白」，笔迹也会在深底上看不见。
+    所以深色只压界面，内容区永远是一张白纸 —— 和 Word / PowerPoint 的深色模式同理。
+  -->
+
+  <ResourceDictionary.ThemeDictionaries>
+
+    <!-- ==================== 浅色（默认） ==================== -->
+    <ResourceDictionary x:Key="Default">
+      <!-- 底面：灰白主色，几乎纯白；中性色去蓝紫、向灰微偏 -->
+      <SolidColorBrush x:Key="CanvasBg"      Color="#FCFCFC" />
+      <!-- 画布点阵（0.9.73）：预览稿里纸面背后那层 22 DIP 网格点，
+           中性灰、不带黄相（米黄已下线），白纸上不抢墨迹 -->
+      <SolidColorBrush x:Key="CanvasDot"     Color="#D9D9D5" />
+      <SolidColorBrush x:Key="Surface"       Color="#FFFFFF" />
+      <SolidColorBrush x:Key="SideBg"        Color="#FCFCFC" />
+      <SolidColorBrush x:Key="Paper"         Color="#FFFFFF" />
+      <SolidColorBrush x:Key="PaperEdge"     Color="#E8EDE9" />
+
+      <!-- 文字 -->
+      <SolidColorBrush x:Key="TextPrimary"   Color="#1C201D" />
+      <SolidColorBrush x:Key="TextSecondary" Color="#5A6168" />
+      <SolidColorBrush x:Key="TextTertiary"  Color="#98A0A6" />
+
+      <!-- 强调色：品牌紫 #6256E8（恢复到最开始的紫色主色）。
+           中性底仍保持明亮白（见上方 CanvasBg #FCFCFC），只把强调色换紫，
+           这样既有紫色主色、又不会回到"太暗"。
+           改色必须同步 make-icon.py 的 ACCENT 和 make-msix-assets.py 的 PURPLE。 -->
+      <SolidColorBrush x:Key="Accent"        Color="#6256E8" />
+      <SolidColorBrush x:Key="AccentDeep"    Color="#4B40D6" />
+      <SolidColorBrush x:Key="AccentSoft"    Color="#EDECFD" />
+      <SolidColorBrush x:Key="AccentFaint"   Color="#F4F3FE" />
+
+      <!-- 新建入口：中性灰（保持与首页新建卡一致，不随主色变紫） -->
+      <SolidColorBrush x:Key="AccentGreen"    Color="#6B727A" />
+      <SolidColorBrush x:Key="NewEntryBg"     Color="#EEF0F2" />
+      <SolidColorBrush x:Key="NewEntryBorder" Color="#D6DADD" />
+      <SolidColorBrush x:Key="AccentGreenDeep" Color="#4A525A" />
+      <SolidColorBrush x:Key="NewEntrySub"    Color="#8A929B" />
+
+      <!-- 分隔与悬停 -->
+      <SolidColorBrush x:Key="Divider"       Color="#ECECEC" />
+      <SolidColorBrush x:Key="HoverBg"       Color="#F1F2F2" />
+      <SolidColorBrush x:Key="PressedBg"     Color="#E9EBEC" />
+      <!-- 图标：中性灰，插在白工具栏上不抢眼 -->
+      <SolidColorBrush x:Key="IconNormal"    Color="#6B727A" />
+      <SolidColorBrush x:Key="IconMuted"     Color="#A6ACB1" />
+
+      <!-- 危险操作（移入回收站、彻底删除）用暗红，和普通项区分开 -->
+      <SolidColorBrush x:Key="DangerText"    Color="#C0392B" />
+
+      <!-- 色点/墨点的轮廓：浅色下压在浅底上，深色下压在深底上，都要看得见边界 -->
+      <SolidColorBrush x:Key="ColorDotEdge"  Color="#22000000" />
+
+      <!-- 卡片标题栏底色（封面色块下方的浅灰栏） -->
+      <SolidColorBrush x:Key="TitleBar"      Color="#F4F5F4" />
+
+      <!-- 编辑页 -->
+      <SolidColorBrush x:Key="BarBg"         Color="#FFFFFF" />
+      <!-- 工具栏下沿细线：把纯白工具栏从近白画布上「揭」开（0.9.10 预览方案①） -->
+      <SolidColorBrush x:Key="BarBorder"     Color="#D5CFEB" />
+      <LinearGradientBrush x:Key="BarEdgeShadow" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#243A3068" Offset="0" />
+        <GradientStop Color="#103A3068" Offset="0.45" />
+        <GradientStop Color="#003A3068" Offset="1" />
+      </LinearGradientBrush>
+      <SolidColorBrush x:Key="TabBarBg"      Color="#EFEEFA" />
+      <SolidColorBrush x:Key="TabHoverBg"    Color="#E4E1F7" />
+      <SolidColorBrush x:Key="TabIdleText"   Color="#7A7A86" />
+      <SolidColorBrush x:Key="GridLine"      Color="#F1F1F5" />
+      <SolidColorBrush x:Key="DashedEdge"    Color="#C8CDD2" />
+
+      <!-- 激光笔 -->
+      <SolidColorBrush x:Key="LaserCore"     Color="#FF5A4A" />
+      <SolidColorBrush x:Key="LaserGlow"     Color="#55FF5A4A" />
+    </ResourceDictionary>
+
+    <!-- ==================== 深色 ==================== -->
+    <ResourceDictionary x:Key="Dark">
+      <!-- 底面：比纯黑亮一点，长时间看不发闷；强调色中性化，和浅色协调 -->
+      <SolidColorBrush x:Key="CanvasBg"      Color="#121513" />
+      <SolidColorBrush x:Key="CanvasDot"     Color="#262A2C" />
+      <SolidColorBrush x:Key="Surface"       Color="#1A1E1B" />
+      <SolidColorBrush x:Key="SideBg"        Color="#151816" />
+      <!-- 纸永远是白的，理由见文件头 -->
+      <SolidColorBrush x:Key="Paper"         Color="#FFFFFF" />
+      <SolidColorBrush x:Key="PaperEdge"     Color="#E8EDE9" />
+
+      <!-- 文字：不用纯白，压到 90% 免得发光 -->
+      <SolidColorBrush x:Key="TextPrimary"   Color="#E8EDE9" />
+      <SolidColorBrush x:Key="TextSecondary" Color="#AAB1B7" />
+      <SolidColorBrush x:Key="TextTertiary"  Color="#7E868C" />
+
+      <!-- 强调色：深底上提亮成紫色 -->
+      <SolidColorBrush x:Key="Accent"        Color="#8C82F5" />
+      <SolidColorBrush x:Key="AccentDeep"    Color="#B0A8FA" />
+      <SolidColorBrush x:Key="AccentSoft"    Color="#2A2740" />
+      <SolidColorBrush x:Key="AccentFaint"   Color="#201E2E" />
+
+      <!-- 新建入口：深底上提亮，免得压不住 -->
+      <SolidColorBrush x:Key="AccentGreen"    Color="#B6BCC2" />
+      <SolidColorBrush x:Key="NewEntryBg"     Color="#1E2228" />
+      <SolidColorBrush x:Key="NewEntryBorder" Color="#3A4048" />
+      <SolidColorBrush x:Key="AccentGreenDeep" Color="#D2D7DC" />
+      <SolidColorBrush x:Key="NewEntrySub"    Color="#9AA0A6" />
+
+      <SolidColorBrush x:Key="Divider"       Color="#2A2F35" />
+      <SolidColorBrush x:Key="HoverBg"       Color="#262B31" />
+      <SolidColorBrush x:Key="PressedBg"     Color="#30363C" />
+      <SolidColorBrush x:Key="IconNormal"    Color="#B6BCC2" />
+      <SolidColorBrush x:Key="IconMuted"     Color="#8A929B" />
+
+      <SolidColorBrush x:Key="DangerText"    Color="#FF7A6A" />
+
+      <SolidColorBrush x:Key="ColorDotEdge"  Color="#55FFFFFF" />
+
+      <!-- 卡片标题栏底色（深色下为深灰） -->
+      <SolidColorBrush x:Key="TitleBar"      Color="#20242A" />
+
+      <SolidColorBrush x:Key="BarBg"         Color="#1A1E1B" />
+      <SolidColorBrush x:Key="BarBorder"     Color="#3E3A52" />
+      <LinearGradientBrush x:Key="BarEdgeShadow" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#50000000" Offset="0" />
+        <GradientStop Color="#20000000" Offset="0.5" />
+        <GradientStop Color="#00000000" Offset="1" />
+      </LinearGradientBrush>
+      <SolidColorBrush x:Key="TabBarBg"      Color="#211F30" />
+      <SolidColorBrush x:Key="TabHoverBg"    Color="#2B2940" />
+      <SolidColorBrush x:Key="TabIdleText"   Color="#A6A6B8" />
+      <!-- 纸上的底纹不跟着变 -->
+      <SolidColorBrush x:Key="GridLine"      Color="#F1F1F5" />
+      <SolidColorBrush x:Key="DashedEdge"    Color="#4A525A" />
+
+      <SolidColorBrush x:Key="LaserCore"     Color="#FF5A4A" />
+      <SolidColorBrush x:Key="LaserGlow"     Color="#55FF5A4A" />
+    </ResourceDictionary>
+
+  </ResourceDictionary.ThemeDictionaries>
+
+  <!-- ============ 字体（与主题无关） ============ -->
+  <FontFamily x:Key="UiFont">Segoe UI Variable Text</FontFamily>
+
+</ResourceDictionary>

@@ -1,0 +1,6 @@
+{
+  "BaseUrl": "https://api.deepseek.com",
+  "Model": "deepseek-flash",
+  "TwoStage": false,
+  "ProModel": "deepseek-v4-pro"
+}

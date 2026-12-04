@@ -1,0 +1,44 @@
+using System.Globalization;
+
+namespace FocusNote.Views;
+
+/// <summary>
+/// 卡片副标题上那几个字的统一写法（笔记卡 NoteCard 和文件夹卡 FolderCard 共用）。
+///
+/// <para>
+/// 日期按「越近越具体」来写：1 小时内给「12 分钟前」，今天给「今天 14:32」，
+/// 昨天给「昨天」，今年内给「09/10」，跨年才给完整年月日。
+/// 一律写死 yyyy/MM/dd 的话，翻十张卡全是 2026/11/02，看不出来哪些是刚改过的。
+/// </para>
+/// </summary>
+internal static class CardText
+{
+    /// <summary>笔记卡的副标题：<c>PDF · 32 页 · 09/10</c>（非 PDF 不带类型前缀）。</summary>
+    public static string Meta(Services.NoteEntry entry)
+    {
+        var pages = $"{entry.PageCount} 页";
+        var date = FriendlyDate(entry.UpdatedAt);
+        return entry.IsPdf ? $"PDF · {pages} · {date}" : $"{pages} · {date}";
+    }
+
+    /// <summary>文件夹卡的副标题：<c>12 个笔记 · 09/10</c>；空文件夹只写「空文件夹」。</summary>
+    public static string FolderMeta(int noteCount, DateTime? latest)
+        => noteCount == 0 || latest is null
+            ? "空文件夹"
+            : $"{noteCount} 个笔记 · {FriendlyDate(latest.Value)}";
+
+    /// <summary>把时间写成人话。未来时间（时钟偏差）当作「刚刚」，别显示成负数分钟。</summary>
+    public static string FriendlyDate(DateTime time)
+    {
+        var now = DateTime.Now;
+        var span = now - time;
+
+        if (span.TotalMinutes < 1) return "刚刚";
+        if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes} 分钟前";
+
+        if (time.Date == now.Date) return "今天 " + time.ToString("HH:mm", CultureInfo.InvariantCulture);
+        if (time.Date == now.Date.AddDays(-1)) return "昨天";
+        if (time.Year == now.Year) return time.ToString("MM/dd", CultureInfo.InvariantCulture);
+        return time.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture);
+    }
+}

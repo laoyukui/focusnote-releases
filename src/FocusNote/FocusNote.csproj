@@ -1,0 +1,125 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>FocusNote</RootNamespace>
+    <AssemblyName>FocusNote</AssemblyName>
+    <!-- win32 清单两种模式都必须内嵌：里面的 dpiAwareness=PerMonitorV2 决定进程 DPI 感知级别。
+         漏掉它，进程会变成 DPI Unaware，在 125%/150%/200% 缩放的机器上整窗被位图拉伸 → 界面发虚。
+         Package.appxmanifest 管的是包身份与能力，不能替代这份清单（实测商店版 0.5.3 就是因此模糊）。 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- exe 图标：由 tools/make-icon.py 生成，安装包和快捷方式也用同一个 -->
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseWinUI>true</UseWinUI>
+    <!-- 默认 None：走 Inno Setup 安装包。传 -p:MsixPackage=true 时切换为 MSIX 商店包（不影响 Inno 流程） -->
+    <WindowsPackageType Condition="'$(MsixPackage)' == 'true'">MSIX</WindowsPackageType>
+    <WindowsPackageType Condition="'$(MsixPackage)' != 'true'">None</WindowsPackageType>
+    <GenerateAppxPackageOnBuild Condition="'$(MsixPackage)' == 'true'">true</GenerateAppxPackageOnBuild>
+    <!-- 商店清单：仅在 MSIX 模式生效（Identity/Publisher 为 Partner Center 权威值）。Inno 流程（None）忽略本文件 -->
+    <AppxPackageManifest Condition="'$(MsixPackage)' == 'true'">Package.appxmanifest</AppxPackageManifest>
+    <!-- 开启单项目 MSIX 工具链：BeforeCommon.props 里为空时默认 false，不开则打包 target 全不被导入 -->
+    <EnableMsixTooling Condition="'$(MsixPackage)' == 'true'">true</EnableMsixTooling>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <!-- 商店包里必须把 .NET 运行时也打进包内（自包含）。
+         框架依赖的 MSIX 在干净机器上找不到 hostfxr 会启动即崩，商店安装不会替你装 .NET 运行时。
+         只影响 MSIX 模式，Inno 流程仍由 build-installer.sh 显式传自包含开关。 -->
+    <SelfContained Condition="'$(MsixPackage)' == 'true'">true</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>0.9.130</Version>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <!-- InkCanvas 目前仅在 Windows App SDK 实验通道可用，锁定版本，不做升级 -->
+    <NoWarn>$(NoWarn);CS8305</NoWarn>
+  </PropertyGroup>
+
+  <!-- 图标字体：由 tools/build-icon-font.py 从 Fluent 图标集裁剪出来，只有几 KB。
+       非打包应用里 ms-appx:///Assets/... 直接按 exe 目录解析，所以必须复制到输出目录。 -->
+  <ItemGroup>
+    <Content Include="Assets\Fonts\*.ttf" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\HWR\*.*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 首页品牌区图标：从 app.ico 抽出的 256px PNG。直接绑 ico 会被 WIC 解成 16px 帧，糊 -->
+    <Content Include="Assets\BrandMark.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 0.9.9 工具栏 11 枚彩色图标（清晰版透明 PNG）。非打包应用里 ms-appx:///Assets/...
+         按 exe 目录解析，所以必须原样复制到输出目录的 Assets\ToolIcons\ 下。 -->
+    <Content Include="Assets\ToolIcons\*.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 0.9.44 首页六组真实照片封面：48 张 504×450 渐进式 JPEG，合计约 1.4MB。
+         由 tools/build-cover-photos.py 从 AI 原图裁水印 + 压缩产出；
+         ms-appx:///Assets/Covers/xx.jpg 在非打包应用里按 exe 目录解析，必须原样复制。 -->
+    <Content Include="Assets\Covers\*.jpg" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 0.9.21 AI 答案的公式渲染：KaTeX 脚本 + 样式 + woff2 字体（共约 600KB）。
+         运行时会被复制到 %TEMP%\focusnote-ai-web 再用虚拟主机映射成网站，
+         原因是字体加载有跨域限制，file:// 页面会被拒（公式全变方框）。 -->
+    <Content Include="Assets\katex\*.*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\katex\fonts\*.woff2" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 商店包图标：仅 MSIX 模式纳入（被 Package.appxmanifest 引用）。Inno 流程忽略 -->
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\StoreLogo.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\Logo.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\SmallLogo.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\WideLogo.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\LargeTile.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\SplashScreen.png" />
+    <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\BadgeLogo.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.4-experimental" />
+    <PackageReference Include="PDFsharp" Version="1.50.5147" />
+    <PackageReference Include="PDFtoImage" Version="5.4.0" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.13" />
+    <!-- ochwpro 轨迹手写识别（StrokeRecognizer）：纯 CPU ONNX 推理，离线，MIT -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <!-- PDFsharp 1.50 的 XFont 走 GDI+ 读字体文件（导出美化文字要用），
+         它的 API 签名里带着 System.Drawing.FontFamily，不引这个包编译不过 -->
+    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+  </ItemGroup>
+
+  <!--
+    MSIX 打包工具链：Windows App SDK 2.x 元包不再附带 MSIX targets（1.x 才自带），
+    缺了它 WindowsPackageType=MSIX 只是设个变量、不会真正打包。
+    仅在商店打包（-p:MsixPackage=true）时引用；Inno 流程零影响。
+  -->
+  <ItemGroup Condition="'$(MsixPackage)' == 'true'">
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools.MSIX" Version="1.7.251221100" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!--
+    WinUI 3 的 XAML 编译产物（.xbf）和资源包（.pri）不会被 dotnet publish 自动带上，
+    导致发布目录里的 exe 一启动就 XamlParseException。这里在发布后补一次复制。
+
+    只对 Inno 流程（WindowsPackageType=None）生效：MSIX 打包时 .pri 会被并进包内
+    并从 OutDir 移走，再复制就报 MSB3030（0.6.0 第一次签名成功后被这个卡住）。
+  -->
+  <Target Name="CopyWinUIResourcesToPublish" AfterTargets="Publish"
+          Condition="'$(MsixPackage)' != 'true'">
+    <ItemGroup>
+      <_WinUiRes Include="$(OutDir)*.xbf" />
+      <_WinUiRes Include="$(OutDir)$(AssemblyName).pri" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WinUiRes)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <!--
+    视口高清补丁（PdfTileRenderer）需要一个「独立实例」的 pdfium：区域渲染必须直接调
+    PDFium 的 C API，而 PDFtoImage 持有的那份 pdfium.dll 我们碰不到它的内部锁——
+    同一个实例里混用两套绑定并发时会原生崩溃（项目里实测过）。
+    把同一份 DLL 拷成另一个文件名，Windows 就会加载两个互不相干的模块实例。
+  -->
+  <Target Name="CopyPdfiumTile" AfterTargets="Build">
+    <Copy SourceFiles="$(OutDir)pdfium.dll"
+          DestinationFiles="$(OutDir)pdfium_tile.dll"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(OutDir)pdfium.dll')" />
+  </Target>
+  <Target Name="CopyPdfiumTileToPublish" AfterTargets="Publish">
+    <Copy SourceFiles="$(PublishDir)pdfium.dll"
+          DestinationFiles="$(PublishDir)pdfium_tile.dll"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(PublishDir)pdfium.dll')" />
+  </Target>
+
+</Project>

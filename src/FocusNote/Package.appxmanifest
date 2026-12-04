@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  商店版 MSIX 清单。Identity/Publisher 为 Partner Center「应用标识」页的权威值，
+  必须与保留的应用完全一致，否则提交会被拒。
+  打包命令：bash tools/build-msix.sh （内部 -p:MsixPackage=true 启用本清单）
+  完全离线上传：本清单已写死身份，可直接上传 Partner Center（微软会重签名）。
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="46B08C83.63325D4E82AB9"
+    Publisher="CN=243886B3-8707-41C1-9A0A-DB10324A61CA"
+    Version="0.9.108.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>KG笔记</DisplayName>
+    <!-- 必须与 Partner Center「发布者显示名称」逐字一致，否则上传时报
+         "PublisherDisplayName 不匹配"。该名称注册后不可自助修改。 -->
+    <PublisherDisplayName>遗忘时间</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop"
+                        MinVersion="10.0.17763.0"
+                        MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-Hans" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="App"
+                 Executable="FocusNote.exe"
+                 EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+          DisplayName="KG笔记"
+          Description="手写笔迹笔记，本地优先，支持多页图层与 PDF 导出"
+          BackgroundColor="transparent"
+          Square150x150Logo="Assets\Logo.png"
+          Square44x44Logo="Assets\SmallLogo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\WideLogo.png"
+                          Square310x310Logo="Assets\LargeTile.png"
+                          ShortName="KG笔记" />
+        <!-- 底色必须等于 SplashScreen.png 的边缘色（#31815C），
+             图片只有 620×300、铺不满屏幕，色值不一致会露出紫色边框。 -->
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#31815C" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- 0.9.20：AI 解题要连 DeepSeek 的接口。非打包的安装版不需要声明，打包版必须给，否则请求直接被系统挡掉。 -->
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+
+</Package>

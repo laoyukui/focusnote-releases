@@ -1,0 +1,40 @@
+# ===== Visual Studio / MSBuild 构建产物 =====
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.sln.docstates
+
+# ===== 发布产物（安装包、解包目录、商店包）=====
+/发布/
+*.exe
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.nupkg
+
+# ===== Python =====
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ===== 手写识别训练：大模型 / 权重 / 数据集 =====
+/hwr-training/wheels/
+/hwr-training/weights/
+/hwr-training/checkpoints/
+/hwr-training/userdata/
+/hwr-training/upstream/
+
+# ===== tools：临时探针截图与历史版本比对副本 =====
+/tools/_probe_*/
+/tools/_*.png
+/tools/compare/
+
+# ===== 系统文件 =====
+Thumbs.db
+desktop.ini
+.DS_Store

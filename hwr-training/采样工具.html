@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>焦点笔记 - 手写采样工具</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --line: #e2e5ea;
+    --text: #1f2329;
+    --muted: #8a9099;
+    --accent: #2b6cff;
+    --accent-soft: #eaf1ff;
+    --danger: #e5484d;
+    --ok: #2f9e44;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+    touch-action: none;
+  }
+  header {
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .hint { font-size: 12px; color: var(--muted); }
+  .toolbar {
+    padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  }
+  .toolbar label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  select, input[type=number], input[type=text] {
+    font: inherit; font-size: 13px; padding: 5px 8px;
+    border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text);
+  }
+  input[type=text] { width: 320px; }
+  button {
+    font: inherit; font-size: 13px; padding: 7px 14px;
+    border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text);
+    cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  button:hover { background: var(--accent-soft); border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .main { flex: 1; display: flex; min-height: 0; }
+  .target-panel {
+    width: 260px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--line);
+    padding: 20px; display: flex; flex-direction: column; align-items: center; gap: 14px;
+  }
+  .target-label { font-size: 13px; color: var(--muted); }
+  #targetChar {
+    font-size: 140px; line-height: 1.25; font-weight: 500;
+    display: flex; align-items: center; justify-content: center;
+    width: 100%; min-height: 190px;
+    background: #fafbfc; border: 1px solid var(--line); border-radius: 12px;
+  }
+  #progress { font-size: 13px; color: var(--muted); text-align: center; line-height: 1.7; }
+  #progress b { color: var(--accent); font-size: 15px; }
+  .target-panel .spacer { flex: 1; }
+  .pad-wrap { flex: 1; position: relative; min-width: 0; display: flex; flex-direction: column; }
+  #pad {
+    flex: 1; width: 100%; background: #fff; display: block; cursor: crosshair;
+    touch-action: none;
+  }
+  .pad-tip {
+    position: absolute; left: 16px; bottom: 14px; font-size: 12px; color: var(--muted);
+    background: rgba(255,255,255,.85); padding: 4px 8px; border-radius: 4px; pointer-events: none;
+  }
+  .actions {
+    padding: 12px 20px; background: var(--panel); border-top: 1px solid var(--line);
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .actions .right { margin-left: auto; display: flex; gap: 10px; }
+  #status { font-size: 12px; color: var(--muted); }
+  #status.ok { color: var(--ok); }
+  #status.err { color: var(--danger); }
+  .note { font-size: 12px; color: var(--muted); line-height: 1.6; }
+  @media (max-width: 760px) {
+    .target-panel { width: 150px; padding: 12px; }
+    #targetChar { font-size: 90px; min-height: 130px; }
+    input[type=text] { width: 180px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>手写采样工具</h1>
+  <span class="hint">请在<b>电脑</b>上用<b>触控笔</b>采样（问题出在电脑端，样本要贴合电脑端笔迹）。采样数据只存本机，不联网。</span>
+</header>
+
+<div class="toolbar">
+  <label>字表
+    <select id="preset">
+      <option value="pain">痛点集：数字+字母+序号</option>
+      <option value="digit">仅数字 0-9</option>
+      <option value="letter">仅字母 A-Z a-z</option>
+      <option value="serial">仅序号 ①②③ / 1. / (1)</option>
+      <option value="cjk">高频汉字 300</option>
+      <option value="custom">自定义（下方输入）</option>
+    </select>
+  </label>
+  <label>每字遍数 <input type="number" id="repeats" value="5" min="1" max="30" style="width:64px"></label>
+  <label><input type="checkbox" id="allowMouse"> 允许鼠标（无触控笔时测试用）</label>
+  <label>自定义字表 <input type="text" id="customChars" placeholder="例如：一二三四五六七八九十0123456789"></label>
+  <button id="applyPreset">应用字表</button>
+</div>
+
+<div class="main">
+  <div class="target-panel">
+    <div class="target-label">请照着写</div>
+    <div id="targetChar">一</div>
+    <div id="progress">准备中</div>
+    <div class="spacer"></div>
+    <div class="note">写完抬笔 → 点「保存并下一个」；写坏可「撤销一笔」或「重写」。</div>
+  </div>
+  <div class="pad-wrap">
+    <canvas id="pad"></canvas>
+    <div class="pad-tip">触控笔书写区 · 手指按压不会落墨</div>
+  </div>
+</div>
+
+<div class="actions">
+  <button id="undo">撤销一笔</button>
+  <button id="rewrite">重写这个字</button>
+  <button id="skip">跳过这个字</button>
+  <button id="save" class="primary">保存并下一个</button>
+  <div class="right">
+    <span id="status"></span>
+    <button id="download">导出 JSON</button>
+    <button id="clear" class="danger">清空全部</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ── 字表 ─────────────────────────────────────────────
+  var PRESETS = {
+    digit: '0123456789',
+    letter: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+    serial: '①②③④⑤⑥⑦⑧⑨⑩ⅠⅡⅢⅣⅤ1.2.3.4.5.(1)(2)(3)(4)(5)1、2、3、4、5、',
+    pain: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz①②③④⑤1.2.3.(1)(2)(3)1、2、3、第1第2第3',
+    cjk: '的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严龙飞'
+  };
+
+  var chars = [];
+  var repeats = 5;
+  var idx = 0;
+  var doneCount = 0;       // 当前字已采遍数
+  var samples = [];        // 导出的样本
+  var strokes = [];        // 当前字笔画 [[[x,y,t],...],...]
+  var current = null;      // 当前正在写的笔画
+  var drawing = false;
+  var STORE_KEY = 'focusnote_ochw_samples_v1';
+
+  var canvas = document.getElementById('pad');
+  var ctx = canvas.getContext('2d');
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ── 画布尺寸 ────────────────────────────────────────
+  function resize() {
+    var r = canvas.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(r.width * dpr));
+    canvas.height = Math.max(1, Math.round(r.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    redraw();
+  }
+  window.addEventListener('resize', resize);
+
+  // ── 绘制 ────────────────────────────────────────────
+  function redraw() {
+    var r = canvas.getBoundingClientRect();
+    ctx.clearRect(0, 0, r.width, r.height);
+    ctx.strokeStyle = '#1f2329';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    function drawOne(pts) {
+      if (!pts || pts.length === 0) return;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      if (pts.length === 1) ctx.lineTo(pts[0][0] + 0.1, pts[0][1] + 0.1);
+      ctx.stroke();
+    }
+    for (var i = 0; i < strokes.length; i++) drawOne(strokes[i]);
+    if (current) drawOne(current);
+  }
+
+  function localPoint(e) {
+    var r = canvas.getBoundingClientRect();
+    var t = performance.now();
+    return [e.clientX - r.left, e.clientY - r.top, Math.round(t)];
+  }
+
+  function deviceOK(e) {
+    var allowMouse = $('allowMouse').checked;
+    if (e.pointerType === 'pen') return true;
+    if (e.pointerType === 'mouse' && allowMouse) return true;
+    return false; // 手指一律拒绝
+  }
+
+  canvas.addEventListener('pointerdown', function (e) {
+    if (!deviceOK(e)) return;
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    drawing = true;
+    var p = localPoint(e);
+    current = [p];
+    redraw();
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (!drawing || !current) return;
+    e.preventDefault();
+    var p = localPoint(e);
+    var last = current[current.length - 1];
+    if (Math.abs(p[0] - last[0]) + Math.abs(p[1] - last[1]) < 0.8) return;
+    current.push(p);
+    redraw();
+  });
+  function finishStroke(e) {
+    if (!drawing || !current) return;
+    e.preventDefault();
+    drawing = false;
+    if (current.length >= 2) strokes.push(current);
+    current = null;
+    redraw();
+  }
+  canvas.addEventListener('pointerup', finishStroke);
+  canvas.addEventListener('pointercancel', finishStroke);
+
+  // ── 状态 ────────────────────────────────────────────
+  function setStatus(msg, cls) {
+    var el = $('status');
+    el.textContent = msg;
+    el.className = cls || '';
+  }
+  function updateTarget() {
+    if (idx >= chars.length) {
+      $('targetChar').textContent = '✓';
+      $('progress').innerHTML = '全部采完<br>请点「导出 JSON」';
+      return;
+    }
+    $('targetChar').textContent = chars[idx];
+    $('progress').innerHTML = '第 <b>' + (idx + 1) + '</b> / ' + chars.length + ' 字<br>本报告 ' + doneCount + ' / ' + repeats + ' 遍';
+  }
+  function resetPad() {
+    strokes = [];
+    current = null;
+    drawing = false;
+    redraw();
+  }
+  function persist() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ samples: samples, idx: idx, doneCount: doneCount })); }
+    catch (err) {}
+  }
+  function restore() {
+    try {
+      var raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      if (o && Array.isArray(o.samples)) { samples = o.samples; idx = o.idx || 0; doneCount = o.doneCount || 0; }
+    } catch (err) {}
+  }
+
+  // ── 动作 ────────────────────────────────────────────
+  $('undo').addEventListener('click', function () {
+    if (current) { current = null; }
+    else if (strokes.length) { strokes.pop(); }
+    redraw();
+  });
+  $('rewrite').addEventListener('click', function () {
+    resetPad(); setStatus('已清空，重写这个字');
+  });
+  $('skip').addEventListener('click', function () {
+    idx++; doneCount = 0; resetPad(); updateTarget(); persist(); setStatus('已跳过');
+  });
+  $('save').addEventListener('click', function () {
+    if (idx >= chars.length) { setStatus('已全部采完', 'ok'); return; }
+    if (strokes.length === 0) { setStatus('先写一个字再保存', 'err'); return; }
+    var t0 = strokes[0][0][2] || 0;
+    samples.push({
+      target: chars[idx],
+      canvas: { w: Math.round(canvas.getBoundingClientRect().width), h: Math.round(canvas.getBoundingClientRect().height) },
+      strokes: strokes.map(function (pts) { return { t0: (pts[0][2] || 0) - t0, pts: pts }; })
+    });
+    doneCount++;
+    if (doneCount >= repeats) { idx++; doneCount = 0; }
+    resetPad(); updateTarget(); persist();
+    setStatus('已保存，共 ' + samples.length + ' 个样本', 'ok');
+  });
+  $('download').addEventListener('click', function () {
+    if (samples.length === 0) { setStatus('还没有样本', 'err'); return; }
+    var data = { format: 'xime-handwriting-capture', samples: samples };
+    var blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    var d = new Date();
+    var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '_' + String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0');
+    a.href = url;
+    a.download = 'userdata_' + stamp + '.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    setStatus('已导出 ' + samples.length + ' 个样本', 'ok');
+  });
+  $('clear').addEventListener('click', function () {
+    if (!window.confirm('确定清空所有已采样本？此操作不可撤销。')) return;
+    samples = []; idx = 0; doneCount = 0;
+    try { localStorage.removeItem(STORE_KEY); } catch (err) {}
+    resetPad(); updateTarget(); setStatus('已清空');
+  });
+
+  $('applyPreset').addEventListener('click', function () {
+    var key = $('preset').value;
+    var list = key === 'custom' ? $('customChars').value : PRESETS[key];
+    chars = Array.from(new Set(Array.from(list).filter(function (c) { return c.trim() !== ''; })));
+    if (!chars.length) { setStatus('字表为空', 'err'); return; }
+    repeats = Math.max(1, Math.min(30, parseInt($('repeats').value, 10) || 5));
+    idx = 0; doneCount = 0; samples = [];
+    try { localStorage.removeItem(STORE_KEY); } catch (err) {}
+    resetPad(); updateTarget();
+    setStatus('字表已应用：' + chars.length + ' 字 × ' + repeats + ' 遍', 'ok');
+  });
+
+  // ── 启动 ────────────────────────────────────────────
+  resize();
+  $('applyPreset').click();
+  restore();
+  updateTarget();
+})();
+</script>
+</body>
+</html>
