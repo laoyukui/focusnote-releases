@@ -113,10 +113,11 @@ public sealed partial class MainWindow
             TermSection.Children.Add(new TextBlock
             {
                 Text = "还没有学期，点右上角 + 新建",
-                FontSize = 11.5,
-                Foreground = Res("TextTertiary"),
+                FontFamily = SidebarFace,
+                FontSize = 12.5,
+                Foreground = Res("HomeSideDim"),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(34, 4, 12, 4)
+                Margin = new Thickness(12, 6, 12, 6)
             });
             return;
         }
@@ -139,16 +140,25 @@ public sealed partial class MainWindow
         var collapsed = _collapsedTerms.Contains(term.Id);
         var selected = _examRoundId.Length == 0 && _examTermId == term.Id;
 
-        var row = new Grid { Height = 38 };
+        var row = new Grid { Height = 36 };
 
         row.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Background = selected ? Res("AccentSoft") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            CornerRadius = new CornerRadius(9),
+            Background = selected ? Res("HomeSideActiveBg") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
         });
+        if (selected)
+        {
+            row.Children.Add(new Border
+            {
+                Width = 3, Height = 16, CornerRadius = new CornerRadius(2),
+                Background = Res("HomeSideAccent"), HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false
+            });
+        }
 
-        var content = new Grid { Padding = new Thickness(0, 0, 8, 0) };
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+        var content = new Grid { Padding = new Thickness(2, 0, 6, 0) };
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -156,20 +166,21 @@ public sealed partial class MainWindow
         // 合成一个动作的话，用户收起学期就会顺带把视图切走
         var caret = new Button
         {
-            Width = 26,
-            Height = 38,
+            Width = 24,
+            Height = 30,
             MinWidth = 0,
             MinHeight = 0,
             Padding = new Thickness(0),
+            Style = (Style)Application.Current.Resources["HomeSideIconButton"],
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
             UseSystemFocusVisuals = false,
             Content = new FontIcon
             {
                 Glyph = collapsed ? "\uF2B1" : "\uF2A4",
-                FontSize = 11,
+                FontSize = 12,
                 FontFamily = IconFace,
-                Foreground = Res("IconMuted")
+                Foreground = Res("HomeSideDim")
             }
         };
         ToolTipService.SetToolTip(caret, collapsed ? "展开" : "收起");
@@ -187,9 +198,10 @@ public sealed partial class MainWindow
         var name = new TextBlock
         {
             Text = term.Name,
-            FontSize = 12.5,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = selected ? Res("AccentDeep") : Res("TextPrimary"),
+            FontFamily = SidebarFace,
+            FontSize = 13.2,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = selected ? Res("HomeSideText") : Res("HomeSideTextSoft"),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -200,7 +212,7 @@ public sealed partial class MainWindow
         {
             Text = ExamStore.CountInTerm(term.Id).ToString(),
             FontSize = 11.5,
-            Foreground = Res("TextTertiary"),
+            Foreground = selected ? Res("HomeSideAccent") : Res("HomeSideDim"),
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(count, 2);
@@ -236,22 +248,24 @@ public sealed partial class MainWindow
     {
         var selected = _examRoundId.Length == 0 && _examTermId == "__orphan";
 
-        var row = new Grid { Height = 38, Margin = new Thickness(0, 2, 0, 0) };
+        var row = new Grid { Height = 36, Margin = new Thickness(0, 2, 0, 0) };
         row.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Background = selected ? Res("AccentSoft") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            CornerRadius = new CornerRadius(9),
+            Background = selected ? Res("HomeSideActiveBg") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
         });
 
-        var content = new Grid { Padding = new Thickness(26, 0, 8, 0) };
+        var content = new Grid { Padding = new Thickness(30, 0, 8, 0) };
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var name = new TextBlock
         {
             Text = "未归类",
-            FontSize = 12.5,
-            Foreground = selected ? Res("AccentDeep") : Res("TextSecondary"),
+            FontFamily = SidebarFace,
+            FontSize = 13.2,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = selected ? Res("HomeSideText") : Res("HomeSideMuted"),
             VerticalAlignment = VerticalAlignment.Center
         };
         content.Children.Add(name);
@@ -260,7 +274,7 @@ public sealed partial class MainWindow
         {
             Text = count.ToString(),
             FontSize = 11.5,
-            Foreground = Res("TextTertiary"),
+            Foreground = selected ? Res("HomeSideAccent") : Res("HomeSideDim"),
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(number, 1);
@@ -284,36 +298,37 @@ public sealed partial class MainWindow
         var selected = _examRoundId == round.Id;
         var count = ExamStore.CountOf(round.Id);
 
-        var row = new Grid { Height = 36 };
+        var row = new Grid { Height = 32 };
 
         row.Children.Add(new Border
         {
             CornerRadius = new CornerRadius(8),
-            Background = selected ? Res("HoverBg") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            Background = selected ? Res("HomeSideActiveBg") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
         });
 
-        var content = new Grid { Padding = new Thickness(26, 0, 6, 0) };
+        var content = new Grid { Padding = new Thickness(30, 0, 4, 0) };
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
 
         content.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
         {
             Width = 5,
             Height = 5,
-            Fill = selected ? Res("Accent") : Res("IconMuted"),
+            Fill = selected ? Res("HomeSideAccent") : Res("HomeSideDim"),
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Opacity = selected ? 1 : 0.55
+            Opacity = selected ? 1 : 0.75
         });
 
         var name = new TextBlock
         {
             Text = round.Name,
-            FontSize = 12.5,
-            Foreground = selected ? Res("AccentDeep") : Res("TextSecondary"),
-            FontWeight = selected ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+            FontFamily = SidebarFace,
+            FontSize = 12.6,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = selected ? Res("HomeSideText") : Res("HomeSideMuted"),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -324,7 +339,7 @@ public sealed partial class MainWindow
         {
             Text = count.ToString(),
             FontSize = 11.5,
-            Foreground = Res("TextTertiary"),
+            Foreground = selected ? Res("HomeSideAccent") : Res("HomeSideDim"),
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 4, 0)
         };
@@ -334,20 +349,21 @@ public sealed partial class MainWindow
         // 行尾的「⋯」：改日期 / 删考试。做成按钮，免得跟整行的 Tapped 抢
         var more = new Button
         {
-            Width = 28,
-            Height = 28,
+            Width = 24,
+            Height = 26,
             MinWidth = 0,
             MinHeight = 0,
             Padding = new Thickness(0),
+            Style = (Style)Application.Current.Resources["HomeSideIconButton"],
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
             UseSystemFocusVisuals = false,
             Content = new FontIcon
             {
                 Glyph = "\uE825",
-                FontSize = 13,
+                FontSize = 14,
                 FontFamily = IconFace,
-                Foreground = Res("IconMuted")
+                Foreground = Res("HomeSideDim")
             }
         };
         ToolTipService.SetToolTip(more, "考试设置");
@@ -672,11 +688,11 @@ public sealed partial class MainWindow
         // 只有一种科目（或者一份都没有）时不占地方，筛选条本身没有意义
         if (used.Count <= 1)
         {
-            SubjectChips.Visibility = Visibility.Collapsed;
+            SubjectChipShell.Visibility = Visibility.Collapsed;
             return;
         }
 
-        SubjectChips.Visibility = Visibility.Visible;
+        SubjectChipShell.Visibility = Visibility.Visible;
 
         var ordered = ExamSubjects.All.Where(used.Contains).ToList();
         ordered.AddRange(used.Where(s => !ExamSubjects.All.Contains(s)));
@@ -693,18 +709,18 @@ public sealed partial class MainWindow
 
         var chip = new Border
         {
-            Height = 28,
-            CornerRadius = new CornerRadius(14),
+            Height = 30,
+            CornerRadius = new CornerRadius(9),
             Padding = new Thickness(13, 0, 13, 0),
-            Background = on ? Res("AccentSoft") : Res("Surface"),
-            BorderThickness = new Thickness(on ? 0 : 1),
-            BorderBrush = Res("Divider"),
+            Background = on ? Res("HomePillActive") : new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(1),
+            BorderBrush = on ? Res("HomeRowBorder") : new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             Child = new TextBlock
             {
                 Text = text,
-                FontSize = 12,
+                FontSize = 12.5,
                 FontWeight = on ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-                Foreground = on ? Res("AccentDeep") : Res("TextSecondary"),
+                Foreground = on ? Res("HomeTextPrimary") : Res("HomeTextSecondary"),
                 VerticalAlignment = VerticalAlignment.Center
             }
         };
@@ -745,10 +761,10 @@ public sealed partial class MainWindow
     /// <summary>一张试卷卡：封面（第一页渲染）+ 科目色点 + 标题 + 日期页数。</summary>
     private FrameworkElement BuildPaperCard(ExamPaper paper)
     {
-        const double cardW = 132;
-        const double coverH = 176;
+        const double cardW = 168;
+        const double coverH = 224;
 
-        var host = new Grid { Width = cardW, Margin = new Thickness(0, 0, 16, 20) };
+        var host = new Grid { Width = cardW, Margin = new Thickness(0, 0, 16, 24) };
         host.RowDefinitions.Add(new RowDefinition { Height = new GridLength(coverH) });
         host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -757,7 +773,7 @@ public sealed partial class MainWindow
         var image = new Image
         {
             Stretch = Stretch.Uniform,
-            Margin = new Thickness(6),
+            Margin = new Thickness(10),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -766,10 +782,10 @@ public sealed partial class MainWindow
         {
             Width = cardW,
             Height = coverH,
-            CornerRadius = new CornerRadius(10),
-            Background = Res("Surface"),
+            CornerRadius = new CornerRadius(14),
+            Background = Res("HomeMatFallback"),
             BorderThickness = new Thickness(1),
-            BorderBrush = Res("Divider"),
+            BorderBrush = Res("HomeCardBorder"),
             Child = image
         };
 
@@ -778,25 +794,25 @@ public sealed partial class MainWindow
 
         var more = new Button
         {
-            Width = 26,
-            Height = 26,
+            Width = 30,
+            Height = 30,
             MinWidth = 0,
             MinHeight = 0,
             Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(13),
+            CornerRadius = new CornerRadius(9),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 7, 7, 0),
-            Background = Res("Surface"),
+            Margin = new Thickness(0, 9, 9, 0),
+            Background = Res("HomeRowHoverBg"),
             BorderThickness = new Thickness(0),
             Opacity = 0.92,
             UseSystemFocusVisuals = false,
             Content = new FontIcon
             {
                 Glyph = "\uE825",
-                FontSize = 12,
+                FontSize = 14,
                 FontFamily = IconFace,
-                Foreground = Res("IconMuted")
+                Foreground = Res("HomeCardTitle")
             }
         };
         ToolTipService.SetToolTip(more, "更多");
@@ -811,7 +827,7 @@ public sealed partial class MainWindow
 
         host.Children.Add(overlay);
 
-        var info = new StackPanel { Margin = new Thickness(2, 8, 0, 0), Spacing = 4 };
+        var info = new StackPanel { Margin = new Thickness(2, 12, 0, 0), Spacing = 5 };
 
         var line = new Grid();
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
@@ -820,8 +836,8 @@ public sealed partial class MainWindow
 
         line.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
         {
-            Width = 6,
-            Height = 6,
+            Width = 5,
+            Height = 5,
             Fill = paper.SubjectBrush,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left
@@ -832,9 +848,10 @@ public sealed partial class MainWindow
         var title = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(paper.Title) ? paper.Subject : paper.Title,
-            FontSize = 12.5,
+            FontSize = 14,
+            LineHeight = 21,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = Res("TextPrimary"),
+            Foreground = Res("HomeCardTitle"),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -844,8 +861,8 @@ public sealed partial class MainWindow
         var pages = new TextBlock
         {
             Text = paper.PagesText,
-            FontSize = 11,
-            Foreground = Res("TextTertiary"),
+            FontSize = 11.5,
+            Foreground = Res("HomeCardMeta"),
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(4, 0, 0, 0)
         };
@@ -863,8 +880,8 @@ public sealed partial class MainWindow
         info.Children.Add(new TextBlock
         {
             Text = string.Join(" · ", meta),
-            FontSize = 11,
-            Foreground = Res("TextTertiary"),
+            FontSize = 11.5,
+            Foreground = Res("HomeCardMeta"),
             TextTrimming = TextTrimming.CharacterEllipsis
         });
 
@@ -878,8 +895,8 @@ public sealed partial class MainWindow
             info.Children.Add(new TextBlock
             {
                 Text = string.Join(" · ", meta2),
-                FontSize = 11,
-                Foreground = Res("TextTertiary"),
+                FontSize = 11.5,
+                Foreground = Res("HomeCardMeta"),
                 TextTrimming = TextTrimming.CharacterEllipsis
             });
 
@@ -1919,7 +1936,7 @@ public sealed partial class MainWindow
                     }
                     else
                     {
-                        await Task.Run(() => File.Copy(item.Paths[0], target, overwrite: true));
+                        await Task.Run(() => PdfSecuritySanitizer.CopySanitized(item.Paths[0], target));
                         pages = await Task.Run(() =>
                         {
                             using var doc = PdfDocument.Open(target);

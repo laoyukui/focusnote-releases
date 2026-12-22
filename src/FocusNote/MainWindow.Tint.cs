@@ -52,9 +52,6 @@ public sealed partial class MainWindow
             var page = session.Pages[0];
             await EnsurePageInkAsync(session, page);
 
-            // 插一条空白：底图会在这里断开，露出来的就是纸底色板
-            await InsertBandAsync(session, page, page.H * 0.45, DefaultBandHeightForView());
-
             await SetNoteTintAsync(session, tint);
 
             // 几笔深色墨迹，用来确认底色没把格线和笔迹一起冲掉

@@ -46,7 +46,10 @@ public sealed class PageInkData
     /// </summary>
     public int SourcePageIndex { get; set; } = -1;
 
-    /// <summary>该页在界面上显示时的尺寸（DIP），墨迹坐标以此为单位。</summary>
+    /// <summary>
+    /// 该页在界面上显示时的尺寸（DIP），墨迹坐标以此为单位。
+    /// 1.1.0 起**含四边留白**（= 原纸 + 左 + 右），所以纸面上的东西一律按这个比例换算。
+    /// </summary>
     public double DisplayWidth { get; set; }
 
     /// <summary>
@@ -55,8 +58,23 @@ public sealed class PageInkData
     /// </summary>
     public double DisplayHeight { get; set; }
 
-    /// <summary>插空白之前（原纸）的显示高度（DIP）。原 PDF 内容就画这么高。</summary>
+    /// <summary>插空白 / 加留白之前（原纸）的显示高度（DIP）。原 PDF 内容就画这么高。</summary>
     public double BaseDisplayHeight { get; set; }
+
+    /// <summary>原纸宽度（DIP，不含四边留白）。原 PDF 内容就画这么宽。</summary>
+    public double BaseDisplayWidth { get; set; }
+
+    /// <summary>左边 / 上边留白（DIP）：原页要按这个偏移贴到新纸上。</summary>
+    public double MarginL { get; set; }
+    public double MarginT { get; set; }
+
+    /// <summary>
+    /// 下边留白（DIP）。1.1.0 加它是为了让「原纸那一块」能算出来：
+    /// 原纸高 = <see cref="DisplayHeight"/> - <see cref="MarginT"/> - <see cref="MarginB"/>
+    /// —— 减去上下留白，剩下的正好是原纸 + 旧空白带。留白区要刷白纸，
+    /// 就得知道这块区域到哪儿为止。
+    /// </summary>
+    public double MarginB { get; set; }
 
     /// <summary>这一页插入的空白书写区（原始坐标 + 高度，DIP）。没有就是空表。</summary>
     public List<PageBand> Bands { get; } = [];
@@ -127,51 +145,70 @@ public static class PdfExporter
         // PDFsharp 1.50 依赖 Windows 代码页，.NET Core 默认没注册
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-        using var output = new PdfSharp.Pdf.PdfDocument();
-
-        for (var i = 0; i < pages.Count; i++)
+        // 老版本库里还留着带所有者密码的 PDF：PDFium 能看，PDFsharp 一读就抛
+        // "Header checksum illegal"。导出前先做一份临时干净副本给 XPdfForm 用，
+        // 不动库里的原件；新导入的 PDF 已经在 NoteLibrary 入口洗过了。
+        var pdfSharpSource = PdfSecuritySanitizer.PrepareForPdfSharp(sourcePath);
+        try
         {
-            var data = pages[i];
+            using var output = new PdfSharp.Pdf.PdfDocument();
+            // 源 PDF 只打开一次：XPdfForm 官方也推荐复用同一实例、按页切换 PageNumber。
+            // 以前每页 FromFile 一次，导出几十页的讲义会反复解析同一份源文件。
+            using var form = XPdfForm.FromFile(pdfSharpSource ?? sourcePath);
 
-            // 选页导出时，输出第 1 页可能来自源文档第 6 页 —— 必须按记住的源页号取。
-            var sourceIndex = data.SourcePageIndex >= 0 ? data.SourcePageIndex : i;
-
-            var form = XPdfForm.FromFile(sourcePath);
-            form.PageNumber = sourceIndex + 1;
-
-            // DIP → pt 的比例。纸被「加空白书写区」拉长之后，这一页会导出成
-            // 一张更长的纸：原 PDF 内容按原始高度画，插进去的那几段是纯白。
-            var scale = data.DisplayWidth > 0 ? form.Width / data.DisplayWidth : 1;
-            var baseH = data.BaseDisplayHeight > 0 ? data.BaseDisplayHeight : data.DisplayHeight;
-
-            var page = output.AddPage();
-            page.Width = XUnit.FromPoint(form.Width);
-            page.Height = XUnit.FromPoint((baseH + PageBand.Total(data.Bands)) * scale);
-
-            var pageW = page.Width.Point;
-            var pageH = page.Height.Point;
-            var basePtH = baseH * scale;
-
-            using var gfx = XGraphics.FromPdfPage(page);
-
-            if (data.Bands.Count == 0)
+            for (var i = 0; i < pages.Count; i++)
             {
-                // 原页内容（矢量，文字仍可选中）
-                gfx.DrawImage(form, 0, 0, pageW, basePtH);
-            }
-            else
-            {
-                DrawSlicedForm(gfx, form, data, pageW, basePtH, scale);
+                var data = pages[i];
+
+                // 选页导出时，输出第 1 页可能来自源文档第 6 页 —— 必须按记住的源页号取。
+                var sourceIndex = data.SourcePageIndex >= 0 ? data.SourcePageIndex : i;
+
+                form.PageNumber = sourceIndex + 1;
+
+                // DIP → pt 的比例。比例只跟**原纸**走（原页的矢量宽度 / 原纸显示宽度）——
+                // 纸被留白撑大或插过空白之后，DisplayWidth 已经比原纸宽了，拿它当分母会缩放错。
+                var baseW = data.BaseDisplayWidth > 0 ? data.BaseDisplayWidth : data.DisplayWidth;
+                var scale = baseW > 0 ? form.Width / baseW : 1;
+                var baseH = data.BaseDisplayHeight > 0 ? data.BaseDisplayHeight : data.DisplayHeight;
+
+                // 新纸 = 原纸 + 留白（+ 旧空白带），原页按 (L, T) 贴上去
+                var page = output.AddPage();
+                page.Width = XUnit.FromPoint(data.DisplayWidth * scale);
+                page.Height = XUnit.FromPoint(data.DisplayHeight * scale);
+
+                var pageW = page.Width.Point;
+                var pageH = page.Height.Point;
+                var basePtH = baseH * scale;
+
+                using var gfx = XGraphics.FromPdfPage(page);
+
+                if (data.Bands.Count == 0)
+                {
+                    // 原页内容（矢量，文字仍可选中）。留白就是「原页在纸上偏了 (L, T)」
+                    gfx.DrawImage(form,
+                        data.MarginL * scale,
+                        data.MarginT * scale,
+                        form.Width,
+                        basePtH);
+                }
+                else
+                {
+                    DrawSlicedForm(gfx, form, data, pageW, basePtH, scale);
+                }
+
+                DrawImages(gfx, pages[i], pageW, pageH);
+                DrawInk(gfx, pages[i], pageW, pageH);
+                DrawTexts(gfx, pages[i], pageW, pageH);
+
+                progress?.Invoke(i + 1, pages.Count);
             }
 
-            DrawImages(gfx, pages[i], pageW, pageH);
-            DrawInk(gfx, pages[i], pageW, pageH);
-            DrawTexts(gfx, pages[i], pageW, pageH);
-
-            progress?.Invoke(i + 1, pages.Count);
+            output.Save(outputPath);
         }
-
-        output.Save(outputPath);
+        finally
+        {
+            PdfSecuritySanitizer.DeleteTemp(pdfSharpSource);
+        }
     }
 
     /// <summary>
@@ -187,6 +224,11 @@ public static class PdfExporter
         var baseH = data.BaseDisplayHeight;
         if (baseH <= 0) return;
 
+        // 1.1.0：原页在纸上不是 (0,0)，而是让出左边 / 上边留白
+        var left = data.MarginL * scale;
+        var offsetTop = data.MarginT * scale;
+        var formW = form.Width;
+
         var at = 0.0;
         foreach (var band in data.Bands)
         {
@@ -194,12 +236,12 @@ public static class PdfExporter
 
             if (stop > at)
             {
-                var topPt = PageBand.ToPageY(data.Bands, at) * scale;
+                var topPt = offsetTop + PageBand.ToPageY(data.Bands, at) * scale;
                 var hPt = (stop - at) * scale;
 
                 var state = gfx.Save();
                 gfx.IntersectClip(new XRect(0, topPt, pageW, hPt));
-                gfx.DrawImage(form, 0, topPt - at * scale, pageW, basePtH);
+                gfx.DrawImage(form, left, topPt - at * scale, formW, basePtH);
                 gfx.Restore(state);
             }
 
@@ -208,12 +250,12 @@ public static class PdfExporter
 
         if (baseH > at)
         {
-            var topPt = PageBand.ToPageY(data.Bands, at) * scale;
+            var topPt = offsetTop + PageBand.ToPageY(data.Bands, at) * scale;
             var hPt = (baseH - at) * scale;
 
             var state = gfx.Save();
             gfx.IntersectClip(new XRect(0, topPt, pageW, hPt));
-            gfx.DrawImage(form, 0, topPt - at * scale, pageW, basePtH);
+            gfx.DrawImage(form, left, topPt - at * scale, formW, basePtH);
             gfx.Restore(state);
         }
     }
@@ -231,15 +273,17 @@ public static class PdfExporter
     /// <paramref name="papers"/> 是**每页各自**的纸型：用户可能把某几页改成横线纸，
     /// 导出时要和屏幕上看到的一致。条目不够的页按末尾那条（或默认网格）处理。
     ///
-    /// <paramref name="tint"/> 是**整本**的纸底色（cream 米黄 / white 纯白，见 PaperTint）：
-    /// 导出必须和屏幕上同一个底色，否则用户为了「投影干净」切成纯白，导出来还是米黄。
+    /// <paramref name="tint"/> 是**整本**的纸底色（cream 米黄 / white 纯白，见 PaperTint）。
+    /// <paramref name="matchScreenPaper"/> 为 true 时按屏幕纸色铺底（首页缩略图用）；
+    /// 默认 false 仍按白纸导出/打印，省墨，老行为不变。
     /// </summary>
     public static void ExportNote(
         string outputPath,
         IReadOnlyList<PageInkData> pages,
         IReadOnlyList<string> papers,
         string tint,
-        Action<int, int>? progress = null)
+        Action<int, int>? progress = null,
+        bool matchScreenPaper = false)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -251,21 +295,23 @@ public static class PdfExporter
         {
             var data = pages[i];
 
-            // 插过空白书写区的页导出一张更长的纸（屏幕上看到的比例）
-            var grow = data.DisplayWidth > 0
-                ? PageBand.Total(data.Bands) * (NotePageWidthPt / data.DisplayWidth)
-                : 0;
-            var pageH = NotePageHeightPt + grow;
+            // 1.1.0：纸按**整页**尺寸出（原纸 + 四边留白 + 旧空白带），
+            // 比例只跟原纸走 —— 屏幕上怎么排，纸上就怎么排。
+            var baseDisplayW = data.BaseDisplayWidth > 0 ? data.BaseDisplayWidth : data.DisplayWidth;
+            var s = baseDisplayW > 0 ? NotePageWidthPt / baseDisplayW : 1;
+
+            var pageW = data.DisplayWidth > 0 ? data.DisplayWidth * s : NotePageWidthPt;
+            var pageH = data.DisplayHeight > 0 ? data.DisplayHeight * s : NotePageHeightPt;
 
             var page = output.AddPage();
-            page.Width = XUnit.FromPoint(NotePageWidthPt);
+            page.Width = XUnit.FromPoint(pageW);
             page.Height = XUnit.FromPoint(pageH);
 
             using var gfx = XGraphics.FromPdfPage(page);
 
             // 纸是白的：PDF 页本身默认透明，不显式填白，打印机会按底色处理，
             // 有些阅读器还会显示成灰底。
-            gfx.DrawRectangle(new XSolidBrush(XColors.White), 0, 0, NotePageWidthPt, pageH);
+            gfx.DrawRectangle(new XSolidBrush(XColors.White), 0, 0, pageW, pageH);
 
             // 纸型也跟着源页号走：只导 4、6 两页时，papers[0] 是第 1 页的纸型，
             // 拿输出下标取会把第 6 页导成第 1 页的方格/横线。
@@ -274,10 +320,10 @@ public static class PdfExporter
                       : papers.Count > 0 ? papers[^1]
                       : PaperKind.Grid;
 
-            DrawPaper(gfx, paper, data, NotePageWidthPt, pageH, tint);
-            DrawImages(gfx, data, NotePageWidthPt, pageH);
-            DrawInk(gfx, data, NotePageWidthPt, pageH);
-            DrawTexts(gfx, data, NotePageWidthPt, pageH);
+            DrawPaper(gfx, paper, data, pageW, pageH, tint, matchScreenPaper);
+            DrawImages(gfx, data, pageW, pageH);
+            DrawInk(gfx, data, pageW, pageH);
+            DrawTexts(gfx, data, pageW, pageH);
 
             progress?.Invoke(i + 1, pages.Count);
         }
@@ -288,29 +334,54 @@ public static class PdfExporter
     /// <summary>按笔记本的纸张样式画底纹，和屏幕上 <c>FillPaperPixels</c> 同一套线色：
     /// 空白不画线 / 横线纸每 32 DIP 一条暖灰横线 / 方格纸 28 DIP 的暖灰网格；
     /// 不再画左侧那条淡红批改线（StarNote 的纸上没有）。
-    /// **纸底恒为纯白**：米黄只在屏幕上显示，导出/打印按白纸走，否则整叠讲义发黄还费墨。</summary>
+    /// <paramref name="matchScreenPaper"/> 为 false 时纸底恒为纯白（导出/打印省墨）；
+    /// 为 true 时按笔记本实际纸色铺底，供首页缩略图使用，避免卡片还是白纸快照。
+    ///
+    /// <para>1.1.0：纸色只铺在**原纸**那一块，四边留白一律白纸（和屏幕上一致 ——
+    /// 屏幕上有留白的页，底板就是纯白，纸纹只盖原纸）。</para></summary>
     private static void DrawPaper(XGraphics gfx, string paper, PageInkData ink, double pageW, double pageH,
-                                  string tint)
+                                  string tint, bool matchScreenPaper)
     {
-        // 纸底先铺：空白纸也要铺，否则「空白笔记里的空白页」导出来是透明的
-        var (tr, tg, tb) = PaperTint.Rgb(PaperTint.White);
-        gfx.DrawRectangle(new XSolidBrush(XColor.FromArgb(tr, tg, tb)), 0, 0, pageW, pageH);
+        var paperTint = matchScreenPaper ? PaperTint.Clean(tint) : PaperTint.White;
+
+        // 整页先铺白：留白区、以及空着的角落都是这张白纸
+        gfx.DrawRectangle(new XSolidBrush(XColors.White), 0, 0, pageW, pageH);
+
+        // 原纸那一块（含旧空白带）在整页里的位置与大小
+        var s = ink.DisplayWidth > 0 ? pageW / ink.DisplayWidth : 1;
+        var baseW = ink.BaseDisplayWidth > 0 ? ink.BaseDisplayWidth : ink.DisplayWidth;
+        var baseH = Math.Max(0, ink.DisplayHeight - ink.MarginT - ink.MarginB);
+        if (baseW <= 0 || baseH <= 0)
+        {
+            baseW = ink.DisplayWidth > 0 ? ink.DisplayWidth : pageW / (s <= 0 ? 1 : s);
+            baseH = ink.DisplayHeight > 0 ? ink.DisplayHeight : pageH / (s <= 0 ? 1 : s);
+        }
+
+        var baseX = ink.MarginL * s;
+        var baseY = ink.MarginT * s;
+        var baseWpt = baseW * s;
+        var baseHpt = baseH * s;
+
+        // 纸底先铺：空白纸也要铺，否则「空白笔记里的空白页」导出来是一个洞
+        var (tr, tg, tb) = matchScreenPaper
+            ? PaperTint.LightScreenRgb(paperTint)
+            : PaperTint.Rgb(paperTint);
+        gfx.DrawRectangle(new XSolidBrush(XColor.FromArgb(tr, tg, tb)), baseX, baseY, baseWpt, baseHpt);
 
         if (paper is PaperKind.Blank) return;
         if (ink.DisplayWidth <= 0) return;
-
-        var s = pageW / ink.DisplayWidth;
 
         // 线宽跟着纸面走（0.5 DIP），导出比原来细一半，和屏幕上的观感一致；
         // 再细就打印不出来，0.3pt 兜底。
         var width = Math.Max(0.3, PaperTint.LineWeightDip * s);
 
         // 纸面四周留白 + 等分格距，和屏幕上 FillPaperPixels 的几何完全一致
+        // （基准是原纸的左上角，不是整页的左上角）
         var inset = PaperTint.PageInset * s;
-        var fx0 = inset;
-        var fy0 = inset;
-        var fx1 = Math.Max(fx0 + 1, pageW - inset);
-        var fy1 = Math.Max(fy0 + 1, pageH - inset);
+        var fx0 = baseX + inset;
+        var fy0 = baseY + inset;
+        var fx1 = Math.Max(fx0 + 1, baseX + baseWpt - inset);
+        var fy1 = Math.Max(fy0 + 1, baseY + baseHpt - inset);
         var innerW = fx1 - fx0;
         var innerH = fy1 - fy0;
 
@@ -322,7 +393,7 @@ public static class PdfExporter
             var rows = Math.Max(1, (int)Math.Round(innerH / baseStep));
             var rowStep = innerH / rows;
 
-            var (lr, lg, lb) = PaperTint.ScreenRuledRgb(dark: false, PaperTint.White);
+            var (lr, lg, lb) = PaperTint.ScreenRuledRgb(dark: false, paperTint);
             var pen = new XPen(XColor.FromArgb(lr, lg, lb), width);
             for (var i = 1; i < rows; i++)
                 gfx.DrawLine(pen, fx0, fy0 + i * rowStep, fx1, fy0 + i * rowStep);
@@ -338,7 +409,7 @@ public static class PdfExporter
         var stepX = innerW / cols;
         var stepY = innerH / rowsG;
 
-        var (gr, gg, gb) = PaperTint.ScreenGridRgb(dark: false, PaperTint.White);
+        var (gr, gg, gb) = PaperTint.ScreenGridRgb(dark: false, paperTint);
         var gridPen = new XPen(XColor.FromArgb(gr, gg, gb), width);
 
         // 首尾两条就是边框（和内部同色同粗），不再单独加深

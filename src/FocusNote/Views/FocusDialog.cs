@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.System;
 using Windows.UI;
@@ -38,9 +39,20 @@ public sealed class FocusDialogResources
         set => _map[key] = value;
     }
 
-    /// <summary>取一个正的数值，取不到就用兜底值。</summary>
-    internal double Number(string key, double fallback) =>
-        _map.TryGetValue(key, out var v) && v is double d && d > 0 ? d : fallback;
+    /// <summary>取一个正的数值，取不到就用兜底值。int / long 也认（写成 780 不会悄悄退回默认宽度）。</summary>
+    internal double Number(string key, double fallback)
+    {
+        if (!_map.TryGetValue(key, out var v) || v is null) return fallback;
+        try
+        {
+            var d = v is double dd ? dd : Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+            return d > 0 ? d : fallback;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
 }
 
 /// <summary>
@@ -166,7 +178,19 @@ public sealed class FocusDialog
 
     public object? Title { get; set; }
     public object? Content { get; set; }
+    /// <summary>标题下方的浅色说明句（弹窗系统 2.0）。留空则不显示。</summary>
+    public string Subtitle { get; set; } = "";
+    /// <summary>底部按钮行左侧的小提示文字，例如「更改即时生效并自动保存」。</summary>
+    public string FooterHint { get; set; } = "";
+    /// <summary>底部操作行左侧的自定义控件（例如 AI 设置里的「测试连接」按钮）。优先级高于 FooterHint。</summary>
+    public FrameworkElement? FooterLeft { get; set; }
+    /// <summary>强制指定标题图标（FluentIcons.ttf 码点字符）。留空按标题/按钮文字自动挑。</summary>
+    public string IconGlyph { get; set; } = "";
+    /// <summary>强制危险语义（红色主按钮 + 红色图标底）。留空自动按「删除 / 清空 / 彻底」判断。</summary>
+    public bool? Danger { get; set; }
     public string PrimaryButtonText { get; set; } = "";
+    /// <summary>主按钮文字前的 Fluent 图标字形（可选）。</summary>
+    public string PrimaryButtonIcon { get; set; } = "";
     public string SecondaryButtonText { get; set; } = "";
     public string CloseButtonText { get; set; } = "";
     public ContentDialogButton DefaultButton { get; set; } = ContentDialogButton.None;
@@ -188,12 +212,32 @@ public sealed class FocusDialog
     /// Classic（主页）不受影响，底部按钮行照旧 —— 用户明确要求主页保持原样。
     /// </summary>
     public bool QuickPanel { get; set; }
+    /// <summary>
+    /// 内容是纯 ASCII 输入（如调色盘的 Hex 框）时置 true：不因 TextBox 回主窗口 Popup，
+    /// 保持编辑页贴图标小窗且不收起墨迹。中文输入类弹窗不要设这个。
+    /// </summary>
+    public bool SkipImeTextInput { get; set; }
+    /// <summary>QuickPanel 小窗标题栏状态胶囊的文字，留空为「实时生效」。</summary>
+    public string CompactBadge { get; set; } = "";
 
     /// <summary>
     /// 单个弹窗想覆盖模式时写 true（强制小窗）/ false（强制原样大窗）。
     /// 留空 = 跟着当前页面自动判（见 <see cref="EditorModeProbe"/>）。
     /// </summary>
     public bool? Compact { get; set; }
+
+    /// <summary>
+    /// 强制用**窗口级 Popup**（<c>ShouldConstrainToRootBounds = false</c>），但仍按
+    /// Classic 居中大卡排 —— 给「编辑页里需要居中大卡、又必须压住手写墨迹」的弹窗用。
+    ///
+    /// <para>为什么需要：Compact 小窗本来就压在墨迹之上（见类注释），但
+    /// <see cref="Compact"/> 写 false 会退回主窗口内的普通 Popup —— 那个层级 **低于**
+    /// InkCanvas 的墨迹合成层，弹窗会被手写横穿（页面留白面板实测：一条笔迹横着划过卡片）。</para>
+    ///
+    /// <para>只给内容里没有输入框的弹窗用：窗口级 Popup 拿不到 IME 上下文，带 TextBox 的
+    /// 面板会打不出中文（那种情况仍走主窗口 Popup + 临时收起墨迹，见 <see cref="InkVisibilityProbe"/>）。</para>
+    /// </summary>
+    public bool OverInk { get; set; }
 
     public event EventHandler? Opened;
     public event EventHandler? Closed;
@@ -387,16 +431,15 @@ public sealed class FocusDialog
         return false;
     }
 
-    // Compact：0.9.32 修订后整体再缩一圈（原来 320 / 240 / 17）
-    private const double DefaultWidth = 250;
-    private const double DefaultMinWidth = 180;
-    private const double CardPadding = 11;
+    // 弹窗系统 2.0：小窗 16px 内边距、大卡 22px 内边距
+    private const double DefaultWidth = 300;
+    private const double DefaultMinWidth = 220;
+    private const double CardPadding = 16;
 
-    // Classic：0.9.31 的老样子，主页弹窗照这个来
-    private const double ClassicWidth = 420;
+    private const double ClassicWidth = 460;
     private const double ClassicMinWidth = 320;
     private const double ClassicMaxWidth = 640;
-    private const double ClassicPadding = 24;
+    private const double ClassicPadding = 22;
 
     public Task<ContentDialogResult> ShowAsync()
     {
@@ -487,9 +530,14 @@ public sealed class FocusDialog
         // AI 输入等所有带 TextBox 的弹窗都打不出中文。这里按内容自动判，一次覆盖全部调用点：
         // 有输入框 → 主窗口内普通 Popup（输入法正常）；没有 → 保持 0.9.35 的两种模式。
         // 代价是普通 Popup 压不住墨迹合成层，所以编辑页要临时收起墨迹（见 InkVisibilityProbe）。
-        _needsTextInput = ContainsTextEditor(Content);
+        _needsTextInput = !SkipImeTextInput && ContainsTextEditor(Content);
         _compact = _needsTextInput ? false : _wasEditorMode;
-        _popup.ShouldConstrainToRootBounds = !_compact || _needsTextInput;
+
+        // OverInk：布局照旧（Classic 居中大卡），但换窗口级 Popup —— 只有窗口级那层
+        // 才压得住 InkCanvas 的墨迹合成层。
+        _popup.ShouldConstrainToRootBounds = _needsTextInput
+            ? true
+            : !OverInk && !_compact;
 
         var root = XamlRoot;
         if (root is null)
@@ -507,17 +555,16 @@ public sealed class FocusDialog
         if (hostW <= 0 || hostH <= 0) { hostW = root.Size.Width; hostH = root.Size.Height; }
         if (hostW <= 0 || hostH <= 0) { hostW = 1280; hostH = 800; }
 
-        // Compact 用透明遮罩：只吃掉弹窗外的点击，四周的手写照旧看得见。
-        // Classic 恢复 0.9.31 的深色遮罩（主页没有墨迹，压暗一层更像原来的对话框）。
+        // 弹窗系统 2.0：大卡用深色遮罩压暗背景，编辑页小窗只轻微压暗、不模糊。
         // 不能给 null，null 的 Border 收不到指针。
         var veil = new Border
         {
             Width = hostW,
-            Height = hostH,
-            Background = new SolidColorBrush(_compact
-                ? Color.FromArgb(0, 0, 0, 0)
-                : Color.FromArgb(0x66, 0x1B, 0x18, 0x2E))
+            Height = hostH
         };
+        Themed(b => veil.Background = b,
+            _compact ? "DialogBackdropSoft" : "DialogBackdrop",
+            _compact ? Color.FromArgb(0x12, 0x17, 0x14, 0x2D) : Color.FromArgb(0x61, 0x17, 0x14, 0x2D));
         veil.RequestedTheme = _requestedTheme != ElementTheme.Default
             ? _requestedTheme
             : ThemeService.IsDark ? ElementTheme.Dark : ElementTheme.Light;
@@ -541,12 +588,11 @@ public sealed class FocusDialog
             IsHitTestVisible = false,
             Visibility = _compact ? Visibility.Visible : Visibility.Collapsed
         };
-        Themed(b => arrow.Background = b, "Surface", Color.FromArgb(255, 0xFA, 0xFA, 0xFC));
-        Themed(b => arrow.BorderBrush = b, "Divider", Color.FromArgb(255, 0xDD, 0xDD, 0xE4));
+        Themed(b => arrow.Background = b, "Surface", Color.FromArgb(255, 0xFF, 0xFF, 0xFF));
+        Themed(b => arrow.BorderBrush = b, "DialogBorder", Color.FromArgb(255, 0xE4, 0xE3, 0xEC));
         _arrow = arrow;
         canvas.Children.Add(arrow);
 
-        var padding = _compact ? CardPadding : ClassicPadding;
         var minWidth = _compact
             ? DefaultMinWidth
             : Resources.Number("ContentDialogMinWidth", ClassicMinWidth);
@@ -555,16 +601,17 @@ public sealed class FocusDialog
         var card = new Border
         {
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(_compact ? 12 : 16),
+            // 编辑页工具栏浮笺：更柔和的 19px 纸面卡片；大对话框维持 22px。
+            CornerRadius = new CornerRadius(_compact ? 19 : 22),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
             MinWidth = minWidth,
-            Padding = new Thickness(padding, _compact ? 10 : 20, padding, _compact ? 10 : 18)
+            Padding = new Thickness(0)
         };
         _card = card;
 
-        Themed(b => card.Background = b, "Surface", Color.FromArgb(255, 0xFA, 0xFA, 0xFC));
-        Themed(b => card.BorderBrush = b, "Divider", Color.FromArgb(255, 0xDD, 0xDD, 0xE4));
+        Themed(b => card.Background = b, "Surface", Color.FromArgb(255, 0xFF, 0xFF, 0xFF));
+        Themed(b => card.BorderBrush = b, "DialogBorder", Color.FromArgb(255, 0xE4, 0xE3, 0xEC));
 
         // Compact：宽度跟着内容走，忽略 0.9.31 那批 ContentDialogMin/MaxWidth
         //（那是给居中大卡写的，留着会把小窗又撑回去）。
@@ -588,63 +635,24 @@ public sealed class FocusDialog
         var body = new Grid();
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Classic 底部按钮行
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 底部操作行
 
-        // 标题行：左边标题，右上角 ✓ / 次要动作 / ✕
-        var header = new Grid();
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        // 弹窗系统 2.0：统一头部（图标色块 + 标题 + 副标题 + 常驻关闭）与底部操作行。
+        var danger = Danger ?? AutoDanger();
+        var glyph = ResolveGlyph(danger);
+        var header = BuildDialogHeader(danger, glyph);
+        var footer = BuildDialogFooter(danger);
 
-        FrameworkElement? titleUi = null;
-        if (Title is not null)
-        {
-            if (Title is FrameworkElement fe)
-            {
-                titleUi = fe;
-            }
-            else
-            {
-                var titleBlock = new TextBlock
-                {
-                    Text = Title.ToString() ?? "",
-                    FontSize = _compact ? 13.5 : 20,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    TextWrapping = TextWrapping.Wrap,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = _compact ? new Thickness(0, 0, 6, 0) : new Thickness(0, 0, 10, 16)
-                };
-                Themed(b => titleBlock.Foreground = b, "TextPrimary",
-                    Color.FromArgb(255, 0x1C, 0x1A, 0x18));
-                titleUi = titleBlock;
-            }
-            Grid.SetColumn(titleUi, 0);
-            header.Children.Add(titleUi);
-        }
-
-        // Compact：普通弹窗右上角 ✓ / ✕；工具栏快捷面板一个按钮都不要。
-        // Classic：底部一整行「确定 / 取消」文字按钮，主页样式保持原样。
-        FrameworkElement? buttons = _compact && !QuickPanel ? BuildButtons() : null;
-        if (buttons is not null)
-        {
-            Grid.SetColumn(buttons, 1);
-            header.Children.Add(buttons);
-        }
-
-        if (titleUi is not null || buttons is not null)
+        if (header is not null)
         {
             Grid.SetRow(header, 0);
             body.Children.Add(header);
         }
 
-        if (!_compact)
+        if (footer is not null)
         {
-            var classicButtons = BuildClassicButtons();
-            if (classicButtons is not null)
-            {
-                Grid.SetRow(classicButtons, 2);
-                classicButtons.Margin = new Thickness(0, 20, 0, 0);
-                body.Children.Add(classicButtons);
-            }
+            Grid.SetRow(footer, 2);
+            body.Children.Add(footer);
         }
 
         if (Content is not null)
@@ -677,8 +685,11 @@ public sealed class FocusDialog
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 VerticalScrollMode = ScrollMode.Auto,
                 HorizontalScrollMode = ScrollMode.Disabled,
-                Margin = new Thickness(0,
-                    titleUi is not null || buttons is not null ? (_compact ? 8 : 12) : 0, 0, 0)
+                Margin = new Thickness(
+                    _compact ? CardPadding : ClassicPadding,
+                    header is not null ? 0 : (_compact ? 14 : 20),
+                    _compact ? CardPadding : ClassicPadding,
+                    footer is not null ? 0 : (_compact ? 14 : 20))
             };
             Grid.SetRow(scroll, 1);
             body.Children.Add(scroll);
@@ -686,15 +697,18 @@ public sealed class FocusDialog
 
         // 0.9.96：标题栏可拖着走，右下角可拖着改大小。
         // 两者都在卡片内部，遮罩「点卡片外面关窗」的矩形判据不用改。
-        header.PointerPressed += CardDrag_Pressed;
-        header.PointerMoved += CardDrag_Moved;
-        header.PointerReleased += CardDrag_Released;
-        header.PointerCanceled += CardDrag_Released;
+        if (header is not null)
+        {
+            header.PointerPressed += CardDrag_Pressed;
+            header.PointerMoved += CardDrag_Moved;
+            header.PointerReleased += CardDrag_Released;
+            header.PointerCanceled += CardDrag_Released;
+        }
 
         var grip = new Border
         {
-            Width = 18,
-            Height = 18,
+            Width = 16,
+            Height = 16,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 2, 2),
@@ -702,7 +716,8 @@ public sealed class FocusDialog
             Child = new TextBlock
             {
                 Text = "◢",
-                FontSize = 12,
+                FontSize = 10,
+                Opacity = 0.7,
                 Tag = "keep",
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
@@ -724,6 +739,15 @@ public sealed class FocusDialog
 
         _popup.XamlRoot = root;
         _popup.Child = veil;
+
+        // 修复「弹窗打开闪一下」：原来先 IsOpen=true（卡片还没设 Canvas.Left/Top，
+        // 停在默认 0,0 左上角），低优先级回合才 PlaceCard() 挪到中间，视觉上就是
+        // 先在左上角闪一下再跳到中间。现在打开时先让遮罩透明，等下面定位完
+        // （那时 ActualHeight 已是真实值，位置一次到位）再显示，全程看不到跳位。
+        // Opacity=0 不影响布局与命中测试，输入框焦点照常设置。
+        _watchedRoot = root;
+        root.Changed += XamlRoot_Changed;
+        veil.Opacity = 0;
         _popup.IsOpen = true;
 
         // 0.9.39：编辑页里带输入框的弹窗现在用主窗口普通 Popup，压不住墨迹合成层。
@@ -743,6 +767,7 @@ public sealed class FocusDialog
         veil.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             PlaceCard();
+            veil.Opacity = 1;   // 定位完成，此时再显示，消除「先闪左上角再跳中间」
 
             try
             {
@@ -803,14 +828,21 @@ public sealed class FocusDialog
         if (inside) return;
 
         e.Handled = true;
-        Hide();
+        // 弹窗系统 2.0：首页/编辑页的大卡弹窗是真正的模态窗，点遮罩不关（避免误触丢失填写内容），
+        // 只能通过右上角 ✕、底部按钮或 Esc 关闭；编辑页贴图标小窗仍保持点外面收起。
+        if (_compact) Hide();
     }
 
     // ==================== 拖动 / 缩放（0.9.96） ====================
 
     private void CardDrag_Pressed(object sender, PointerRoutedEventArgs e)
     {
-        if (_card is null || _veil is null || e.OriginalSource is ButtonBase) return;
+        if (_card is null || _veil is null) return;
+        // 按在按钮（含按钮内部的图标/文字）上时不要触发拖动
+        for (var node = e.OriginalSource as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is ButtonBase) return;
+        }
 
         _dragStart = e.GetCurrentPoint(_veil).Position;
         _dragLeft = Canvas.GetLeft(_card);
@@ -1022,158 +1054,455 @@ public sealed class FocusDialog
         }
     }
 
-    /// <summary>右上角：✓ 主按钮、可选的次要动作、✕ 关闭。底部按钮行不再有。</summary>
-    private StackPanel? BuildButtons()
+    // ==================== 弹窗系统 2.0：头部 / 底部 / 图标 ====================
+
+    private Button? _headerClose;
+
+    private static FontFamily IconFontFamily() =>
+        Application.Current.Resources["IconFont"] as FontFamily
+        ?? new FontFamily("Segoe Fluent Icons");
+
+    /// <summary>主按钮是「删除 / 清空 / 彻底」这类动作时自动按危险语义绘制。</summary>
+    private bool AutoDanger()
     {
-        var hasPrimary = !string.IsNullOrEmpty(PrimaryButtonText);
-        var hasSecondary = !string.IsNullOrEmpty(SecondaryButtonText);
-        // 始终给一枚 ✕：触屏上不能只靠 Esc，也不能让「只有一个确定按钮」的弹窗关不掉。
-        // 注意：LockOpen 时这枚按钮**要留着** —— 它是「取消」，是用户中断长任务的唯一出口；
-        // 拦的是点窗外和 Esc 这两种误触。
-        const bool hasClose = true;
-
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Right
-        };
-
-        // 主按钮文字太长（例如「前往 Microsoft Store 买断」）时，✓ 旁边补一行小字，
-        // 免得用户不知道那个勾到底会做什么；短文字就靠 ToolTip / 无障碍名。
-        if (hasPrimary && PrimaryButtonText.Length > 6)
-        {
-            var label = new TextBlock
-            {
-                Text = PrimaryButtonText,
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                MaxWidth = 110,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Tag = "keep"
-            };
-            Themed(b => label.Foreground = b, "TextSecondary",
-                Color.FromArgb(255, 0x6E, 0x6A, 0x64));
-            row.Children.Add(label);
-        }
-
-        if (hasPrimary)
-        {
-            _primary = MakeRoundButton("✓", PrimaryButtonText);
-            _primary.Click += (_, _) => InvokePrimary();
-            row.Children.Add(_primary);
-        }
-
-        if (hasSecondary)
-        {
-            _secondary = new Button
-            {
-                Content = SecondaryButtonText,
-                Height = 26,
-                Padding = new Thickness(8, 0, 8, 0),
-                FontSize = 10.5,
-                CornerRadius = new CornerRadius(13),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            AutomationProperties.SetName(_secondary, SecondaryButtonText);
-            _secondary.Click += (_, _) => InvokeSecondary();
-            row.Children.Add(_secondary);
-        }
-
-        // 只有一个按钮时也补一枚 ✕，保证随时能收起
-        if (hasClose || !hasPrimary)
-        {
-            _close = MakeRoundButton("✕", CloseButtonText.Length > 0 ? CloseButtonText : "关闭");
-            _close.Click += (_, _) => InvokeClose();
-            row.Children.Add(_close);
-        }
-
-        return row.Children.Count > 0 ? row : null;
+        var p = PrimaryButtonText ?? "";
+        return p.Contains("删除", StringComparison.Ordinal)
+               || p.Contains("清空", StringComparison.Ordinal)
+               || p.Contains("彻底", StringComparison.Ordinal);
     }
 
-    /// <summary>
-    /// Classic（主页）底部按钮行：0.9.31 那套「确定 / 取消」文字按钮，
-    /// 主按钮用品牌紫，尺寸和位置都跟原来的 ContentDialog 一致。
-    /// </summary>
-    private StackPanel? BuildClassicButtons()
+    /// <summary>按标题 / 主按钮文字挑一个 Fluent 图标字形。</summary>
+    private string ResolveGlyph(bool danger)
     {
+        if (!string.IsNullOrEmpty(IconGlyph)) return IconGlyph;
+        var t = (Title?.ToString() ?? "") + " " + (PrimaryButtonText ?? "");
+        if (danger) return "\uF34D";                                   // delete
+        if (t.Contains("新建", StringComparison.Ordinal) || t.Contains("创建", StringComparison.Ordinal))
+            return "\uF56F";                                           // note_add
+        if (t.Contains("重命名", StringComparison.Ordinal) || t.Contains("改校区", StringComparison.Ordinal)
+            || t.Contains("编辑", StringComparison.Ordinal))
+            return "\uF3DE";                                           // edit
+        if (t.Contains("标签", StringComparison.Ordinal)) return "\uF77D";   // tag
+        if (t.Contains("文件夹", StringComparison.Ordinal)) return "\uF419"; // folder
+        if (t.Contains("封面", StringComparison.Ordinal) || t.Contains("图片", StringComparison.Ordinal))
+            return "\uF489";                                           // image
+        if (t.Contains("设置", StringComparison.Ordinal) && !t.Contains("AI", StringComparison.Ordinal))
+            return "\uF6AA";                                           // settings
+        if (t.Contains("备份", StringComparison.Ordinal) || t.Contains("还原", StringComparison.Ordinal)
+            || t.Contains("更新", StringComparison.Ordinal) || t.Contains("下载", StringComparison.Ordinal)
+            || t.Contains("导出", StringComparison.Ordinal) || t.Contains("导入", StringComparison.Ordinal))
+            return "\uF151";                                           // arrow_download
+        if (t.Contains("AI", StringComparison.Ordinal) || t.Contains("解题", StringComparison.Ordinal)
+            || t.Contains("分析", StringComparison.Ordinal) || t.Contains("报告", StringComparison.Ordinal)
+            || t.Contains("讲评", StringComparison.Ordinal))
+            return "\uEE38";                                           // wand
+        if (t.Contains("调色", StringComparison.Ordinal) || t.Contains("笔感", StringComparison.Ordinal)
+            || t.Contains("粗细", StringComparison.Ordinal))
+            return "\uF593";                                           // paint_brush
+        if (t.Contains("留白", StringComparison.Ordinal) || t.Contains("页面", StringComparison.Ordinal))
+            return "\uE8BE";                                           // panel_right
+        if (t.Contains("授权", StringComparison.Ordinal) || t.Contains("试用", StringComparison.Ordinal)
+            || t.Contains("买断", StringComparison.Ordinal))
+            return "\uF28E";                                           // checkbox_checked
+        if (t.Contains("检查更新", StringComparison.Ordinal) || t.Contains("发现新版本", StringComparison.Ordinal))
+            return "\uF151";
+        return "\uE558";                                               // document_text
+    }
+
+    private Border BuildLivePill(string text = "实时生效")
+    {
+        var dot = new Ellipse { Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center };
+        Themed(b => dot.Fill = b, "OkSoftText", Color.FromArgb(255, 0x28, 0x7B, 0x57));
+        var label = new TextBlock
+        {
+            Text = text,
+            FontSize = 10.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Themed(b => label.Foreground = b, "OkSoftText", Color.FromArgb(255, 0x28, 0x7B, 0x57));
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        row.Children.Add(dot);
+        row.Children.Add(label);
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(999),
+            Padding = new Thickness(8, 3, 8, 3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = row
+        };
+        Themed(b => pill.Background = b, "OkSoftBg", Color.FromArgb(255, 0xEA, 0xF6, 0xF0));
+        return pill;
+    }
+
+    private Button MakeIconButton(string name, double size, double glyphSize, double radius)
+    {
+        var glyph = new FontIcon
+        {
+            Glyph = "\uF36A",
+            FontFamily = IconFontFamily(),
+            FontSize = glyphSize
+        };
+        var button = new Button
+        {
+            Width = size,
+            Height = size,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(radius),
+            Content = glyph,
+            BorderThickness = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            UseSystemFocusVisuals = false,
+            Style = ThemeService.Find("DialogActionButton") as Style
+        };
+        void Apply()
+        {
+            button.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            var fg = Brush("TextSecondary", Color.FromArgb(255, 0x58, 0x5D, 0x6B));
+            button.Foreground = fg;
+            glyph.Foreground = fg;
+        }
+        Apply();
+        _themeAppliers.Add(Apply);
+        button.PointerEntered += (_, _) =>
+        {
+            button.Background = Brush("HoverBg", Color.FromArgb(255, 0xF1, 0xF2, 0xF2));
+        };
+        button.PointerExited += (_, _) => Apply();
+        button.PointerCaptureLost += (_, _) => Apply();
+        ToolTipService.SetToolTip(button, name);
+        AutomationProperties.SetName(button, name);
+        return button;
+    }
+
+    /// <summary>统一的弹窗头部：大卡 = 图标色块 + 标题 + 副标题 + 关闭；小窗 = 标题 + 实时生效 + 关闭。</summary>
+    private Grid? BuildDialogHeader(bool danger, string glyph)
+    {
+        if (_compact)
+        {
+            if (Title is null) return null;
+            var compact = new Grid
+            {
+                Margin = new Thickness(CardPadding, 14, 10, 8),
+                ColumnSpacing = 8
+            };
+            compact.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            compact.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            compact.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            FrameworkElement titleUi;
+            if (Title is FrameworkElement fe)
+            {
+                titleUi = fe;
+            }
+            else
+            {
+                var titleBlock = new TextBlock
+                {
+                    Text = Title.ToString() ?? "",
+                    // 「纸间浮笺」标题：紧凑工具栏小窗统一宋体大标题，正文仍用无衬线字体。
+                    FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("SimSun"),
+                    FontSize = 19,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Themed(b => titleBlock.Foreground = b, "TextPrimary", Color.FromArgb(255, 0x1B, 0x1D, 0x24));
+                titleUi = titleBlock;
+            }
+            Grid.SetColumn(titleUi, 0);
+            compact.Children.Add(titleUi);
+
+            if (QuickPanel)
+            {
+                var pill = BuildLivePill(string.IsNullOrEmpty(CompactBadge) ? "实时生效" : CompactBadge);
+                Grid.SetColumn(pill, 1);
+                compact.Children.Add(pill);
+            }
+
+            var close = MakeIconButton("关闭", 28, 12, 8);
+            close.Click += (_, _) => InvokeClose();
+            Grid.SetColumn(close, 2);
+            compact.Children.Add(close);
+            _headerClose = close;
+            _close = close;
+            return compact;
+        }
+
+        if (Title is null && string.IsNullOrEmpty(Subtitle)) return null;
+
+        var header = new Grid
+        {
+            Margin = new Thickness(ClassicPadding, 20, 14, 12),
+            ColumnSpacing = 12
+        };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var tile = new Border
+        {
+            Width = 38,
+            Height = 38,
+            CornerRadius = new CornerRadius(11),
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = new FontIcon
+            {
+                Glyph = glyph,
+                FontFamily = IconFontFamily(),
+                FontSize = 19,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        var icon = (FontIcon)tile.Child;
+        if (danger)
+        {
+            Themed(b => tile.Background = b, "DangerSoftBg", Color.FromArgb(255, 0xFB, 0xED, 0xEA));
+            Themed(b => icon.Foreground = b, "DangerSoftText", Color.FromArgb(255, 0xA9, 0x32, 0x26));
+        }
+        else
+        {
+            Themed(b => tile.Background = b, "AccentSoft", Color.FromArgb(255, 0xEE, 0xEC, 0xFD));
+            Themed(b => icon.Foreground = b, "AccentDeep", Color.FromArgb(255, 0x4B, 0x40, 0xD6));
+        }
+        Grid.SetColumn(tile, 0);
+        header.Children.Add(tile);
+
+        var titles = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 0) };
+        if (Title is FrameworkElement titleFe)
+        {
+            titles.Children.Add(titleFe);
+        }
+        else
+        {
+            var titleBlock = new TextBlock
+            {
+                Text = Title?.ToString() ?? "",
+                FontSize = 17,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 24
+            };
+            Themed(b => titleBlock.Foreground = b, "TextPrimary", Color.FromArgb(255, 0x1B, 0x1D, 0x24));
+            titles.Children.Add(titleBlock);
+        }
+        if (!string.IsNullOrEmpty(Subtitle))
+        {
+            var subtitle = new TextBlock
+            {
+                Text = Subtitle,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 18
+            };
+            Themed(b => subtitle.Foreground = b, "TextTertiary", Color.FromArgb(255, 0x6B, 0x6E, 0x77));
+            titles.Children.Add(subtitle);
+        }
+        Grid.SetColumn(titles, 1);
+        header.Children.Add(titles);
+
+        var closeBtn = MakeIconButton("关闭", 32, 14, 9);
+        closeBtn.VerticalAlignment = VerticalAlignment.Top;
+        closeBtn.Margin = new Thickness(0, -4, 0, 0);
+        closeBtn.Click += (_, _) => InvokeClose();
+        Grid.SetColumn(closeBtn, 2);
+        header.Children.Add(closeBtn);
+        _headerClose = closeBtn;
+        return header;
+    }
+
+    private Button MakeActionButton(string text, string kind, bool danger, double height)
+    {
+        var labelBlock = new TextBlock
+        {
+            Text = text,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        FrameworkElement content = labelBlock;
+        FontIcon? iconBlock = null;
+        if (kind == "primary" && !string.IsNullOrEmpty(PrimaryButtonIcon))
+        {
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 7,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            iconBlock = new FontIcon
+            {
+                Glyph = PrimaryButtonIcon,
+                FontFamily = IconFontFamily(),
+                FontSize = 14,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(iconBlock);
+            row.Children.Add(labelBlock);
+            content = row;
+        }
+        var button = new Button
+        {
+            Content = content,
+            Height = height,
+            MinWidth = kind == "primary" ? 96 : (kind == "secondary" ? 80 : 64),
+            Padding = new Thickness(18, 0, 18, 0),
+            CornerRadius = new CornerRadius(10),
+            FontSize = 13.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            UseSystemFocusVisuals = false,
+            // 用自定义模板挡掉系统默认样式的 PointerOver 灰底覆盖：
+            // 否则白字压在系统灰底上，看着像「按钮变灰、看不清名字」。
+            Style = ThemeService.Find("DialogActionButton") as Style
+        };
+
+        void Apply()
+        {
+            if (kind == "primary")
+            {
+                button.Background = danger
+                    ? Brush("DangerButton", Color.FromArgb(255, 0xC0, 0x39, 0x2B))
+                    : Brush("Accent", Color.FromArgb(255, 0x62, 0x56, 0xE8));
+                button.Foreground = new SolidColorBrush(Microsoft.UI.Colors.White);
+                button.BorderThickness = new Thickness(0);
+            }
+            else if (kind == "secondary")
+            {
+                button.Background = Brush("Surface", Color.FromArgb(255, 0xFF, 0xFF, 0xFF));
+                button.Foreground = Brush("TextPrimary", Color.FromArgb(255, 0x1B, 0x1D, 0x24));
+                button.BorderBrush = Brush("DialogInputBorder", Color.FromArgb(255, 0xD9, 0xD8, 0xE5));
+                button.BorderThickness = new Thickness(1);
+            }
+            else
+            {
+                button.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                button.Foreground = Brush("TextSecondary", Color.FromArgb(255, 0x58, 0x5D, 0x6B));
+                button.BorderThickness = new Thickness(0);
+            }
+            labelBlock.Foreground = button.Foreground;
+            if (iconBlock is not null) iconBlock.Foreground = button.Foreground;
+            button.Opacity = 1;
+        }
+        Apply();
+        _themeAppliers.Add(Apply);
+        button.PointerEntered += (_, _) =>
+        {
+            if (kind == "primary")
+            {
+                if (danger) button.Background = Brush("DangerButtonHover", Color.FromArgb(255, 0xA8, 0x32, 0x26));
+                else button.Opacity = 0.9;
+            }
+            else
+            {
+                button.Background = Brush("HoverBg", Color.FromArgb(255, 0xF1, 0xF2, 0xF2));
+            }
+        };
+        button.PointerExited += (_, _) => Apply();
+        button.PointerCaptureLost += (_, _) => Apply();
+        AutomationProperties.SetName(button, text);
+        return button;
+    }
+
+    /// <summary>统一的底部操作行：左侧可放提示，右侧按主 / 次 / 关闭排按钮。</summary>
+    private Border? BuildDialogFooter(bool danger)
+    {
+        if (_compact && QuickPanel)
+        {
+            if (string.IsNullOrEmpty(FooterHint)) return null;
+            var tip = new TextBlock
+            {
+                Text = FooterHint,
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            Themed(b => tip.Foreground = b, "TextTertiary", Color.FromArgb(255, 0x6B, 0x6E, 0x77));
+            var slim = new Border
+            {
+                Padding = new Thickness(16, 10, 16, 11),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Child = tip
+            };
+            Themed(b => slim.BorderBrush = b, "DialogBorder", Color.FromArgb(255, 0xE4, 0xE3, 0xEC));
+            return slim;
+        }
+
+        var hasPrimary = !string.IsNullOrEmpty(PrimaryButtonText);
+        var hasSecondary = !string.IsNullOrEmpty(SecondaryButtonText);
+        var addClose = !_compact || !string.IsNullOrEmpty(CloseButtonText) || (!hasPrimary && !hasSecondary);
+
+        if (!hasPrimary && !hasSecondary && !addClose) return null;
+
+        var height = _compact ? 36 : 40;
         var row = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 8,
+            Spacing = 10,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        Button Make(string text, bool primary)
+        if (addClose)
         {
-            var b = new Button
-            {
-                Content = text,
-                MinWidth = primary ? 120 : 90,
-                Height = 36,
-                FontSize = 13,
-                CornerRadius = new CornerRadius(8),
-                UseSystemFocusVisuals = false
-            };
-            if (primary)
-            {
-                Themed(brush => b.Background = brush, "Accent", Color.FromArgb(255, 0x62, 0x56, 0xE8));
-                b.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 255, 255));
-                b.BorderThickness = new Thickness(0);
-            }
-            AutomationProperties.SetName(b, text);
-            return b;
+            var closeText = string.IsNullOrEmpty(CloseButtonText) ? "关闭" : CloseButtonText;
+            _close = MakeActionButton(closeText, "ghost", false, height);
+            _close.Click += (_, _) => InvokeClose();
+            row.Children.Add(_close);
         }
 
-        if (!string.IsNullOrEmpty(PrimaryButtonText))
+        if (hasSecondary)
         {
-            _primary = Make(PrimaryButtonText, true);
-            _primary.Click += (_, _) => InvokePrimary();
-            row.Children.Add(_primary);
-        }
-
-        if (!string.IsNullOrEmpty(SecondaryButtonText))
-        {
-            _secondary = Make(SecondaryButtonText, false);
+            _secondary = MakeActionButton(SecondaryButtonText, "secondary", false, height);
             _secondary.Click += (_, _) => InvokeSecondary();
             row.Children.Add(_secondary);
         }
 
-        // 哪怕一个按钮都没写，也给一枚「关闭」，免得弹窗关不掉
-        var closeText = string.IsNullOrEmpty(CloseButtonText) ? "关闭" : CloseButtonText;
-        _close = Make(closeText, false);
-        _close.Click += (_, _) => InvokeClose();
-        row.Children.Add(_close);
-
-        return row;
-    }
-
-    private static Button MakeRoundButton(string glyph, string name)
-    {
-        var button = new Button
+        if (hasPrimary)
         {
-            Content = new TextBlock
+            _primary = MakeActionButton(PrimaryButtonText, "primary", danger, height);
+            _primary.Click += (_, _) => InvokePrimary();
+            row.Children.Add(_primary);
+        }
+
+        var layout = new Grid { ColumnSpacing = 12 };
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        if (FooterLeft is not null)
+        {
+            FooterLeft.HorizontalAlignment = HorizontalAlignment.Left;
+            FooterLeft.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(FooterLeft, 0);
+            layout.Children.Add(FooterLeft);
+        }
+        else if (!string.IsNullOrEmpty(FooterHint))
+        {
+            var hint = new TextBlock
             {
-                Text = glyph,
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                HorizontalAlignment = HorizontalAlignment.Center,
+                Text = FooterHint,
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center,
-                Tag = "keep"
-            },
-            Width = 26,
-            Height = 26,
-            Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(13),
-            HorizontalContentAlignment = HorizontalAlignment.Center,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            UseSystemFocusVisuals = false
+                MaxWidth = _compact ? 180 : 300
+            };
+            Themed(b => hint.Foreground = b, "TextTertiary", Color.FromArgb(255, 0x6B, 0x6E, 0x77));
+            Grid.SetColumn(hint, 0);
+            layout.Children.Add(hint);
+        }
+        Grid.SetColumn(row, 1);
+        layout.Children.Add(row);
+
+        var footer = new Border
+        {
+            Padding = _compact ? new Thickness(16, 10, 16, 10) : new Thickness(22, 14, 22, 14),
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Child = layout
         };
-        ToolTipService.SetToolTip(button, name);
-        AutomationProperties.SetName(button, name);
-        return button;
+        Themed(b => footer.Background = b, "DialogFooterBg", Color.FromArgb(255, 0xF7, 0xF7, 0xFB));
+        Themed(b => footer.BorderBrush = b, "DialogBorder", Color.FromArgb(255, 0xE4, 0xE3, 0xEC));
+        return footer;
     }
 
     /// <summary>

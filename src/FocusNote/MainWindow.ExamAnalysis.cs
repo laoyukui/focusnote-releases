@@ -91,34 +91,16 @@ public sealed partial class MainWindow
         using var cts = new CancellationTokenSource();
 
         // 进度对话框。取消必须真能中断逐页循环，不能只关窗口让它继续烧钱
-        var label = new TextBlock
-        {
-            Text = "正在准备试卷页面…",
-            FontSize = 13,
-            Foreground = Res("TextSecondary"),
-            VerticalAlignment = VerticalAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 320
-        };
-        var ring = new ProgressRing
-        {
-            IsActive = true, Width = 28, Height = 28,
-            Foreground = Res("Accent"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal, Spacing = 14,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        row.Children.Add(ring);
-        row.Children.Add(label);
+        var busyBody = BuildProgressBody("试卷分析中", "正在准备试卷页面…",
+            ["识别试卷内容与题目", "逐题分析知识点与难度", "生成讲评建议与报告"],
+            out var label);
 
         var busy = new FocusDialog
         {
-            Title = "试卷分析中",
-            Content = row,
+            Content = busyBody,
+            FooterHint = "分析进行中请保持窗口打开",
             CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
             XamlRoot = Root.XamlRoot,
             // 0.9.101：一页要几十秒、真花钱。手一滑点到遮盖层就关掉，用户以为分析断了，
             // 实际请求还在后台跑，再点一次就是两份同时烧。

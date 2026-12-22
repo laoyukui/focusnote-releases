@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -38,6 +38,8 @@ public static class StrokeRecognizer
 
 	private static bool _available;
 
+	private static readonly object InitGate = new();
+
 	public static int PerStrokePoints { get; set; } = 8;
 
 	public static bool Available
@@ -51,10 +53,16 @@ public static class StrokeRecognizer
 
 	private static void Ensure()
 	{
-		if (_probed)
+		if (_probed) return;
+		lock (InitGate)
 		{
-			return;
+			if (_probed) return;
+			EnsureCore();
 		}
+	}
+
+	private static void EnsureCore()
+	{
 		_probed = true;
 		try
 		{
@@ -197,188 +205,180 @@ public static class StrokeRecognizer
 		}
 		try
 		{
-			List<InkStroke> list = new List<InkStroke>(strokes.Count);
-			foreach (InkStroke stroke in strokes)
-			{
-				list.Add(stroke);
-			}
-			bool flag = false;
-			if (!keepOrder && list.Count > 1)
-			{
-				List<InkStroke> list2 = list.OrderBy((InkStroke s) => s.Id).ToList();
-				for (int num = 0; num < list2.Count; num++)
-				{
-					if ((object)list2[num] != list[num])
-					{
-						flag = true;
-						break;
-					}
-				}
-				if (flag)
-				{
-					list = list2;
-				}
-			}
-			List<(float, float)[]> list3 = new List<(float, float)[]>(list.Count);
-			foreach (InkStroke item in list)
-			{
-				IReadOnlyList<InkPoint> inkPoints = item.GetInkPoints();
-				if (inkPoints.Count != 0)
-				{
-					(float, float)[] array = new(float, float)[inkPoints.Count];
-					for (int num2 = 0; num2 < inkPoints.Count; num2++)
-					{
-						array[num2] = ((float)inkPoints[num2].Position.X, (float)inkPoints[num2].Position.Y);
-					}
-					list3.Add(array);
-				}
-			}
-			if (list3.Count == 0)
-			{
-				return Array.Empty<(string, double)>();
-			}
-			float[] probs;
-			if (perStrokeOverride.HasValue)
-			{
-				int valueOrDefault = perStrokeOverride.GetValueOrDefault();
-				probs = RunOnce(list3, Math.Clamp(valueOrDefault, 2, 200));
-			}
-			else
-			{
-				float[] array2 = RunOnce(list3, 8);
-				float[] array3 = RunOnce(list3, 10);
-				if (array2 == null || array3 == null)
-				{
-					return Array.Empty<(string, double)>();
-				}
-				for (int num3 = 0; num3 < array2.Length; num3++)
-				{
-					array2[num3] = (array2[num3] + array3[num3]) * 0.5f;
-				}
-				probs = array2;
-			}
-			if (probs == null)
-			{
-				return Array.Empty<(string, double)>();
-			}
-			double num4 = 0.0;
-			double num5 = 0.0;
-			double num6 = 0.0;
-			int num7 = Math.Min(probs.Length, _chars.Length);
-			for (int num8 = 0; num8 < num7; num8++)
-			{
-				float num9 = probs[num8];
-				if (_isHan[num8])
-				{
-					num4 += (double)num9;
-				}
-				else if (_isDigit[num8])
-				{
-					num6 += (double)num9;
-				}
-				else if (_isLatin[num8])
-				{
-					num5 += (double)num9;
-				}
-			}
-			// 0.9.128：数字优先（把数字候选顶到最前）只在「数字真的占优」时才开。
-			// 旧判据是 num6 > 0.0 —— 只要数字有一丁点概率（真机日志里 d 显示 0.00，
-			// 实际 0.004）就会把前 5 个数字全排到最前面，哪怕拉丁字母占 0.78 也照顶：
-			// 这就是「字母被认成数字」的源头（o→0、l→1、s→5、z→2、b→6、q→9）。
-			// 现在两道闸：字母明显占优（l 超过 d 的 1.6 倍）一律按字母出候选；
-			// 其余情况要求数字概率既不低（≥0.08）也不输给字母（≥字母*0.95）。
-			bool letterWins = num5 > num6 * 1.6 + 0.02;
-			bool flag2 = !letterWins && num4 < 0.9 && (digitHint ? (num6 > 0.0) : (num6 >= 0.08 && num6 >= num5 * 0.95));
-			List<(string, double)> list4 = new List<(string, double)>(topK);
-			if (flag2)
-			{
-				int[] array4 = new int[num7];
-				for (int num10 = 0; num10 < num7; num10++)
-				{
-					array4[num10] = num10;
-				}
-				Array.Sort(array4, (int x, int y) => probs[y].CompareTo(probs[x]));
-				int[] array5 = array4;
-				foreach (int num12 in array5)
-				{
-					if (_isDigit[num12])
-					{
-						list4.Add((_chars[num12], probs[num12]));
-						if (list4.Count >= Math.Min(5, topK))
-						{
-							break;
-						}
-					}
-				}
-				int num13 = 0;
-				array5 = array4;
-				foreach (int num14 in array5)
-				{
-					if (num13 >= 3)
-					{
-						break;
-					}
-					if (!_isDigit[num14])
-					{
-						string ch = _chars[num14];
-						if (!list4.Any<(string, double)>(((string Char, double Prob) r) => r.Char == ch))
-						{
-							list4.Add((ch, probs[num14]));
-							num13++;
-						}
-					}
-				}
-			}
-			else
-			{
-				int[] array6 = new int[num7];
-				for (int num15 = 0; num15 < num7; num15++)
-				{
-					array6[num15] = num15;
-				}
-				Array.Sort(array6, (int x, int y) => probs[y].CompareTo(probs[x]));
-				for (int num16 = 0; num16 < Math.Min(topK, num7); num16++)
-				{
-					list4.Add((_chars[array6[num16]], probs[array6[num16]]));
-				}
-				// 0.9.128：自然顺序里一个数字都没进前列时，把概率最高的两个数字补在表尾。
-				// 候选表得同时装得下两种证据：模型说「这是字母」（字母占着前面的位置，
-				// 取字时不会再被顶成数字），几何说「这是数字」（s↔5、z↔2 这类同形字，
-				// 由 DigitGeometry 按笔形从表尾把它们捞回来）。
-				// 注意是补在表尾而不是插到前面：插前面会让「∨ √ ×」这类符号打头的
-				// 字母（v、x）又被顺位取成数字。
-				if (!list4.Any(((string Char, double Prob) r) => r.Char.Length == 1 && r.Char[0] >= '0' && r.Char[0] <= '9'))
-				{
-					int num20 = 0;
-					foreach (int num21 in array6)
-					{
-						if (num20 >= 2 || list4.Count >= topK + 2)
-						{
-							break;
-						}
-						if (!_isDigit[num21])
-						{
-							continue;
-						}
-						string digit = _chars[num21];
-						if (list4.Any(((string Char, double Prob) r) => r.Char == digit))
-						{
-							continue;
-						}
-						list4.Add((digit, probs[num21]));
-						num20++;
-					}
-				}
-			}
-			InkProbe.Log($"OCHW ok{(flag2 ? " DIGIT" : "")} strokes={list3.Count} h={num4:F2}/l={num5:F2}/d={num6:F2}" + (flag ? " order=resorted" : "") + " -> [" + string.Join(",", from r in list4.Take(6)
-				select r.Item1) + "]");
-			return list4;
+			var (points, reordered) = ExtractPoints(strokes, keepOrder);
+			if (points.Count == 0) return Array.Empty<(string, double)>();
+			return RecognizePoints(points, topK, perStrokeOverride, reordered, digitHint);
 		}
 		catch (Exception ex)
 		{
 			InkProbe.Log("OCHW recognize fail " + ex.GetType().Name + " " + ex.Message);
 			return Array.Empty<(string, double)>();
 		}
+	}
+
+	/// <summary>
+	/// 异步识别：InkStroke 必须在调用线程上先抽成点串，ONNX 推理交给线程池，结果回到调用上下文。
+	/// 自动美化走这条路，避免每个字两次推理卡住 UI。
+	/// </summary>
+	public static async Task<IReadOnlyList<(string Char, double Prob)>> RecognizeAsync(
+		IReadOnlyList<InkStroke> strokes, int topK = 8, int? perStrokeOverride = null,
+		bool keepOrder = false, bool digitHint = false)
+	{
+		if (strokes.Count == 0) return Array.Empty<(string, double)>();
+
+		List<(float X, float Y)[]> points;
+		bool reordered;
+		try
+		{
+			(points, reordered) = ExtractPoints(strokes, keepOrder);
+		}
+		catch (Exception ex)
+		{
+			InkProbe.Log("OCHW recognize fail " + ex.GetType().Name + " " + ex.Message);
+			return Array.Empty<(string, double)>();
+		}
+
+		if (points.Count == 0) return Array.Empty<(string, double)>();
+
+		try
+		{
+			return await Task.Run<IReadOnlyList<(string Char, double Prob)>>(() =>
+			{
+				Ensure();
+				if (!_available || _session == null) return Array.Empty<(string, double)>();
+				return RecognizePoints(points, topK, perStrokeOverride, reordered, digitHint);
+			});
+		}
+		catch (Exception ex)
+		{
+			InkProbe.Log("OCHW recognize fail " + ex.GetType().Name + " " + ex.Message);
+			return Array.Empty<(string, double)>();
+		}
+	}
+
+	private static (List<(float X, float Y)[]> Points, bool Reordered) ExtractPoints(
+		IReadOnlyList<InkStroke> strokes, bool keepOrder)
+	{
+		List<InkStroke> list = new List<InkStroke>(strokes.Count);
+		foreach (InkStroke stroke in strokes) list.Add(stroke);
+
+		bool reordered = false;
+		if (!keepOrder && list.Count > 1)
+		{
+			List<InkStroke> sorted = list.OrderBy((InkStroke s) => s.Id).ToList();
+			for (int i = 0; i < sorted.Count; i++)
+			{
+				if ((object)sorted[i] != list[i])
+				{
+					reordered = true;
+					break;
+				}
+			}
+			if (reordered) list = sorted;
+		}
+
+		List<(float X, float Y)[]> points = new List<(float X, float Y)[]>(list.Count);
+		foreach (InkStroke stroke in list)
+		{
+			IReadOnlyList<InkPoint> inkPoints = stroke.GetInkPoints();
+			if (inkPoints.Count == 0) continue;
+
+			(float X, float Y)[] array = new (float X, float Y)[inkPoints.Count];
+			for (int i = 0; i < inkPoints.Count; i++)
+				array[i] = ((float)inkPoints[i].Position.X, (float)inkPoints[i].Position.Y);
+			points.Add(array);
+		}
+		return (points, reordered);
+	}
+
+	private static IReadOnlyList<(string Char, double Prob)> RecognizePoints(
+		List<(float X, float Y)[]> points, int topK, int? perStrokeOverride,
+		bool reordered, bool digitHint)
+	{
+		float[]? probs;
+		if (perStrokeOverride.HasValue)
+		{
+			int per = perStrokeOverride.GetValueOrDefault();
+			probs = RunOnce(points, Math.Clamp(per, 2, 200));
+		}
+		else
+		{
+			float[]? a = RunOnce(points, 8);
+			float[]? b = RunOnce(points, 10);
+			if (a == null || b == null) return Array.Empty<(string, double)>();
+			for (int i = 0; i < a.Length; i++) a[i] = (a[i] + b[i]) * 0.5f;
+			probs = a;
+		}
+		if (probs == null) return Array.Empty<(string, double)>();
+
+		double han = 0.0;
+		double latin = 0.0;
+		double digit = 0.0;
+		int count = Math.Min(probs.Length, _chars.Length);
+		for (int i = 0; i < count; i++)
+		{
+			float p = probs[i];
+			if (_isHan[i]) han += p;
+			else if (_isDigit[i]) digit += p;
+			else if (_isLatin[i]) latin += p;
+		}
+
+		bool letterWins = latin > digit * 1.6 + 0.02;
+		bool digitFirst = !letterWins && han < 0.9 && (digitHint ? digit > 0.0 : digit >= 0.08 && digit >= latin * 0.95);
+		List<(string, double)> result = new List<(string, double)>(topK);
+		if (digitFirst)
+		{
+			int[] order = new int[count];
+			for (int i = 0; i < count; i++) order[i] = i;
+			Array.Sort(order, (x, y) => probs[y].CompareTo(probs[x]));
+			foreach (int index in order)
+			{
+				if (_isDigit[index])
+				{
+					result.Add((_chars[index], probs[index]));
+					if (result.Count >= Math.Min(5, topK)) break;
+				}
+			}
+			int extra = 0;
+			foreach (int index in order)
+			{
+				if (extra >= 3) break;
+				if (!_isDigit[index])
+				{
+					string ch = _chars[index];
+					if (!result.Any(r => r.Item1 == ch))
+					{
+						result.Add((ch, probs[index]));
+						extra++;
+					}
+				}
+			}
+		}
+		else
+		{
+			int[] order = new int[count];
+			for (int i = 0; i < count; i++) order[i] = i;
+			Array.Sort(order, (x, y) => probs[y].CompareTo(probs[x]));
+			for (int i = 0; i < Math.Min(topK, count); i++)
+				result.Add((_chars[order[i]], probs[order[i]]));
+
+			if (!result.Any(r => r.Item1.Length == 1 && r.Item1[0] >= '0' && r.Item1[0] <= '9'))
+			{
+				int extra = 0;
+				foreach (int index in order)
+				{
+					if (extra >= 2 || result.Count >= topK + 2) break;
+					if (!_isDigit[index]) continue;
+					string d = _chars[index];
+					if (result.Any(r => r.Item1 == d)) continue;
+					result.Add((d, probs[index]));
+					extra++;
+				}
+			}
+		}
+
+		InkProbe.Log($"OCHW ok{(digitFirst ? " DIGIT" : "")} strokes={points.Count} h={han:F2}/l={latin:F2}/d={digit:F2}" + (reordered ? " order=resorted" : "") + " -> [" + string.Join(",", result.Take(6).Select(r => r.Item1)) + "]");
+		return result;
 	}
 
 	private static float[]? RunOnce(List<(float X, float Y)[]> src, int per)

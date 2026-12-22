@@ -25,8 +25,12 @@ public sealed partial class FolderCard : UserControl
     public event Action<string>? NewChild;
     public event Action<string>? Rename;
     public event Action<string>? Delete;
+    public event Action<string>? MoveUp;
+    public event Action<string>? MoveDown;
 
     private static MenuFlyout? _openMenu;
+    private bool _canMoveUp = true;
+    private bool _canMoveDown = true;
 
     public FolderCard()
     {
@@ -46,9 +50,12 @@ public sealed partial class FolderCard : UserControl
     /// 绑定一个文件夹。<paramref name="covers"/> 是里面最近更新的最多四本笔记的封面下标，
     /// 按顺序铺进 2×2 的四格；不足四格剩下的留空，一条都没有就显示文件夹图标。
     /// </summary>
-    public void Bind(string path, string name, int noteCount, DateTime? latest, IReadOnlyList<int> covers)
+    public void Bind(string path, string name, int noteCount, DateTime? latest, IReadOnlyList<NoteEntry> samples,
+                     bool canMoveUp = true, bool canMoveDown = true)
     {
         Path = path;
+        _canMoveUp = canMoveUp;
+        _canMoveDown = canMoveDown;
 
         TitleText.Text = name;
         MetaText.Text = CardText.FolderMeta(noteCount, latest);
@@ -60,13 +67,10 @@ public sealed partial class FolderCard : UserControl
 
         for (var i = 0; i < cells.Length; i++)
         {
-            if (i < covers.Count)
+            if (i < samples.Count)
             {
-                var id = covers[i];
-                // 每格只有 20×20，按 60 宽解码够 200% 缩放
-                cells[i].Background = CoverPhotos.IsPhoto(id)
-                    ? CoverPhotos.PhotoBrush(id, 60)
-                    : new SolidColorBrush(CoverPicker.TintAt(id));
+                // 每格只有 22×30，按 72 宽解码够 200% 缩放；真实封面 / 缩略图优先
+                cells[i].Background = HomeTint.TileBrush(samples[i], 72);
                 cells[i].Visibility = Visibility.Visible;
             }
             else
@@ -76,7 +80,7 @@ public sealed partial class FolderCard : UserControl
             }
         }
 
-        EmptyIcon.Visibility = covers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyIcon.Visibility = samples.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnTapped(object sender, TappedRoutedEventArgs e)
@@ -91,6 +95,22 @@ public sealed partial class FolderCard : UserControl
         if (Path.Length == 0) return;
 
         var flyout = new MenuFlyout();
+
+        var up = new MenuFlyoutItem
+        {
+            Text = "上移", MinHeight = 44, Padding = new Thickness(12, 0, 24, 0), IsEnabled = _canMoveUp
+        };
+        up.Click += (_, _) => MoveUp?.Invoke(Path);
+        flyout.Items.Add(up);
+
+        var down = new MenuFlyoutItem
+        {
+            Text = "下移", MinHeight = 44, Padding = new Thickness(12, 0, 24, 0), IsEnabled = _canMoveDown
+        };
+        down.Click += (_, _) => MoveDown?.Invoke(Path);
+        flyout.Items.Add(down);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
 
         var add = new MenuFlyoutItem { Text = "新建子文件夹", MinHeight = 44, Padding = new Thickness(12, 0, 24, 0) };
         add.Click += (_, _) => NewChild?.Invoke(Path);

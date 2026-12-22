@@ -67,12 +67,12 @@ def main():
     item.Click()
     time.sleep(1.2)
 
-    cell = auto.ButtonControl(Name="封面 5")
+    cell = auto.ButtonControl(Name="纯色块 · 纯色 5")
     if not cell.Exists(2):
-        print("FAIL 封面网格里的「封面 5」点不到（AutomationPeer 缺失？）")
+        print("FAIL 封面网格里的「纯色块 · 纯色 5」点不到（AutomationPeer 缺失？）")
         proc.terminate()
         sys.exit(1)
-    print("OK 网格格子可被 UIA 找到，name=封面 5")
+    print("OK 网格格子可被 UIA 找到，name=纯色块 · 纯色 5")
     cell.Click()
     time.sleep(0.6)
 

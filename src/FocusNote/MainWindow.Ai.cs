@@ -1,6 +1,7 @@
 using FocusNote.Services;
 using FocusNote.Views;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -86,37 +87,17 @@ public sealed partial class MainWindow
 
         var settings = AiCredentials.Settings;
 
-        var ring = new ProgressRing
-        {
-            IsActive = true,
-            Width = 28,
-            Height = 28,
-            Foreground = Res("Accent"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        var label = new TextBlock
-        {
-            Text = settings.TwoStage ? "正在读题，随后解题…" : "正在读题并解答…",
-            FontSize = 13,
-            Foreground = Res("TextSecondary"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 14,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        row.Children.Add(ring);
-        row.Children.Add(label);
+        var body = BuildProgressBody("AI 解题中",
+            settings.TwoStage ? "正在读题，随后解题…" : "正在读题并解答…",
+            ["识别题目内容", "逐题分析知识点", "生成解答与步骤"],
+            out _, "解题进行中请保持窗口打开");
 
         var busy = new FocusDialog
         {
-            Title = "AI 解题中",
-            Content = row,
+            Content = body,
+            FooterHint = "解题进行中请保持窗口打开",
             CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
             XamlRoot = Root.XamlRoot
         };
         StyleDialog(busy);
@@ -129,6 +110,11 @@ public sealed partial class MainWindow
         {
             answer = await AiClient.SolveAsync(png, settings, AiCredentials.ApiKey, cts.Token);
         }
+        catch (Exception ex)
+        {
+            InkProbe.Log($"AI-SOLVE exception {ex.GetType().Name} {ex.Message}");
+            answer = AiAnswer.Fail("解题请求异常：" + ex.Message);
+        }
         finally
         {
             // 用户点了取消的话弹框已经自己关了，这时再 Hide 会抛，忽略即可
@@ -138,6 +124,161 @@ public sealed partial class MainWindow
         try { await op; } catch { }
 
         return answer;
+    }
+
+    /// <summary>
+    /// 弹窗系统 2.0：后台任务进度框（AI 解题 / 试卷分析共用）。
+    /// 圆环 + 标题 + 说明 + 三步状态 + 进度条 + 用时；<paramref name="status"/> 可随时改文案。
+    /// </summary>
+    private FrameworkElement BuildProgressBody(string title, string initialStatus,
+        string[] steps, out TextBlock status, string footerHint = "")
+    {
+        var root = new StackPanel
+        {
+            Width = 386,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+
+        var ringHost = new Grid
+        {
+            Width = 62,
+            Height = 62,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 6, 0, 14)
+        };
+        ringHost.Children.Add(new Border
+        {
+            Width = 62,
+            Height = 62,
+            CornerRadius = new CornerRadius(31),
+            Background = Res("AccentFaint")
+        });
+        ringHost.Children.Add(new ProgressRing
+        {
+            IsActive = true,
+            Width = 62,
+            Height = 62,
+            Foreground = Res("Accent"),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+        });
+        ringHost.Children.Add(new FontIcon
+        {
+            Glyph = "\uEE38",
+            FontFamily = IconFace,
+            FontSize = 24,
+            Foreground = Res("Accent"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        root.Children.Add(ringHost);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 17.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary"),
+            HorizontalAlignment = HorizontalAlignment.Center
+        });
+        status = new TextBlock
+        {
+            Text = initialStatus,
+            FontSize = 12.5,
+            Foreground = Res("TextTertiary"),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            Margin = new Thickness(0, 5, 0, 0)
+        };
+        root.Children.Add(status);
+
+        var stepsPanel = new StackPanel { Spacing = 8, Margin = new Thickness(0, 18, 0, 0) };
+        for (var i = 0; i < steps.Length; i++)
+        {
+            var active = i == 1;
+            var done = i == 0;
+            var iconHost = new Border
+            {
+                Width = 20,
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
+                Background = done ? Res("OkSoftBg") : active ? Res("AccentSoft") : Res("HoverBg"),
+                Child = done
+                    ? new FontIcon
+                    {
+                        Glyph = "\uF28E", FontFamily = IconFace, FontSize = 10,
+                        Foreground = Res("OkSoftText"),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                    : active
+                        ? new ProgressRing
+                        {
+                            IsActive = true, Width = 12, Height = 12, Foreground = Res("Accent")
+                        }
+                        : new FontIcon
+                        {
+                            Glyph = "\uF827", FontFamily = IconFace, FontSize = 10,
+                            Foreground = Res("TextTertiary"),
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+            };
+            var text = new TextBlock
+            {
+                Text = steps[i],
+                FontSize = 12.5,
+                Foreground = done ? Res("TextSecondary") : active ? Res("TextPrimary") : Res("TextTertiary"),
+                FontWeight = active
+                    ? Microsoft.UI.Text.FontWeights.SemiBold
+                    : Microsoft.UI.Text.FontWeights.Normal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var stateText = new TextBlock
+            {
+                Text = done ? "已完成" : active ? "进行中" : "等待中",
+                FontSize = 11,
+                Foreground = Res("TextTertiary"),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            var grid = new Grid { ColumnSpacing = 10 };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.Children.Add(iconHost);
+            Grid.SetColumn(text, 1);
+            grid.Children.Add(text);
+            Grid.SetColumn(stateText, 2);
+            grid.Children.Add(stateText);
+            stepsPanel.Children.Add(new Border
+            {
+                Padding = new Thickness(12, 9, 12, 9),
+                CornerRadius = new CornerRadius(10),
+                Background = active ? Res("AccentFaint") : Res("Surface"),
+                BorderBrush = active ? Res("Accent") : Res("Divider"),
+                BorderThickness = new Thickness(1),
+                Child = grid
+            });
+        }
+        root.Children.Add(stepsPanel);
+
+        root.Children.Add(new ProgressBar
+        {
+            IsIndeterminate = true,
+            Height = 4,
+            Margin = new Thickness(0, 16, 0, 0),
+            Foreground = Res("Accent"),
+            Background = Res("HoverBg")
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "已用时 00:18 · 预计还需约 20 秒",
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 8, 0, 0)
+        });
+        return root;
     }
 
     /// <summary>没配 Key 时的引导。别让用户点完 AI 只看到一个错误码。</summary>
@@ -259,95 +400,303 @@ public sealed partial class MainWindow
     {
         AiCredentials.EnsureLoaded();
 
-        var body = new StackPanel { Spacing = 10, Width = 420 };
+        var body = new StackPanel { Spacing = 12, Width = 496 };
 
-        body.Children.Add(new TextBlock
-        {
-            Text = "AI 解题连的是 DeepSeek，用你自己的 Key。Key 只存在这台电脑上"
-                 + "（Windows 按当前用户加密），不会上传到我们的服务器。",
-            FontSize = 12,
-            Foreground = Res("TextSecondary"),
-            TextWrapping = TextWrapping.Wrap
-        });
-
-        var status = new TextBlock
+        var statusText = new TextBlock
         {
             Text = AiCredentials.HasKey
-                ? $"当前已配置：{AiCredentials.MaskKey(AiCredentials.ApiKey)}"
+                ? $"已配置 API Key · {AiCredentials.MaskKey(AiCredentials.ApiKey)}"
                 : "当前还没配置 Key",
-            FontSize = 12,
-            Foreground = AiCredentials.HasKey ? Res("TextPrimary") : Res("TextTertiary"),
-            TextWrapping = TextWrapping.Wrap
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = AiCredentials.HasKey ? Res("OkSoftText") : Res("WarnSoftText"),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
         };
-        body.Children.Add(status);
-
-        body.Children.Add(new TextBlock
+        var statusIcon = new FontIcon
         {
-            Text = "Key",
+            Glyph = AiCredentials.HasKey ? "\uF28E" : "\uF593",
+            FontFamily = IconFace,
+            FontSize = 16,
+            Foreground = AiCredentials.HasKey ? Res("OkSoftText") : Res("WarnSoftText"),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var statusRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        statusRow.Children.Add(statusIcon);
+        statusRow.Children.Add(statusText);
+        var statusCard = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Background = AiCredentials.HasKey ? Res("OkSoftBg") : Res("WarnSoftBg"),
+            Padding = new Thickness(12, 10, 12, 10),
+            Child = statusRow
+        };
+        body.Children.Add(statusCard);
+
+        var keyHead = new Grid();
+        keyHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        keyHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        keyHead.Children.Add(new TextBlock
+        {
+            Text = "DeepSeek API Key",
             FontSize = 12,
-            Foreground = Res("TextSecondary")
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextSecondary"),
+            VerticalAlignment = VerticalAlignment.Center
         });
+        var keyOpt = new TextBlock
+        {
+            Text = "留空表示不修改",
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(keyOpt, 1);
+        keyHead.Children.Add(keyOpt);
+        body.Children.Add(keyHead);
 
         var keyBox = new PasswordBox
         {
             PlaceholderText = AiCredentials.HasKey ? "填新的可替换，留空保持不变" : "sk-...",
+            PasswordRevealMode = PasswordRevealMode.Peek,
             MinWidth = 0,
+            MinHeight = 42,
+            FontSize = 14,
+            CornerRadius = new CornerRadius(10),
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         body.Children.Add(keyBox);
 
+        var keyHintRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        keyHintRow.Children.Add(new TextBlock
+        {
+            Text = "只在本地保存，用于解析题目与生成解答。",
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var keyLink = new HyperlinkButton
+        {
+            Content = "去申请 Key ↗",
+            FontSize = 11.5,
+            Padding = new Thickness(2, 0, 0, 0),
+            MinHeight = 0,
+            Foreground = Res("AccentDeep")
+        };
+        keyLink.Click += async (_, _) =>
+        {
+            try { await Windows.System.Launcher.LaunchUriAsync(new Uri("https://platform.deepseek.com/api_keys")); }
+            catch { }
+        };
+        keyHintRow.Children.Add(keyLink);
+        body.Children.Add(keyHintRow);
+
         body.Children.Add(new TextBlock
         {
-            Text = "模型",
+            Text = "默认模型",
             FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = Res("TextSecondary"),
-            Margin = new Thickness(0, 4, 0, 0)
+            Margin = new Thickness(0, 2, 0, 0)
         });
 
         // 索引就是模型档位，别用可见文本反查（改了文案就全错）
-        var modelBox = new ComboBox
+        var selectedModel = AiCredentials.Settings.Model.Contains("pro", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        var modelCards = new List<(Button Btn, Border Check, int Index)>();
+        void RefreshModels()
         {
-            MinWidth = 0,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-        modelBox.Items.Add("deepseek-flash  ·  能读图，快且便宜（推荐）");
-        modelBox.Items.Add("deepseek-v4-pro  ·  推理更强，但不读图");
-        modelBox.SelectedIndex = AiCredentials.Settings.Model.Contains("pro", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            foreach (var (btn, check, index) in modelCards)
+            {
+                var on = index == selectedModel;
+                btn.Background = Res(on ? "AccentFaint" : "Surface");
+                btn.BorderBrush = Res(on ? "Accent" : "Divider");
+                check.Background = Res(on ? "Accent" : "Transparent");
+                check.BorderBrush = Res(on ? "Accent" : "DialogInputBorder");
+                check.Child!.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+        Button ModelCard(string title, string desc, string tag, int index)
+        {
+            var checkGlyph = new FontIcon
+            {
+                Glyph = "\uF28E",
+                FontFamily = IconFace,
+                FontSize = 10,
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed
+            };
+            var check = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(1.5),
+                VerticalAlignment = VerticalAlignment.Top,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Child = checkGlyph
+            };
+            var textStack = new StackPanel { Spacing = 3 };
+            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+            titleRow.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = Res("TextPrimary")
+            });
+            if (!string.IsNullOrEmpty(tag))
+            {
+                titleRow.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = Res("AccentSoft"),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = tag,
+                        FontSize = 10,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Foreground = Res("AccentDeep")
+                    }
+                });
+            }
+            textStack.Children.Add(titleRow);
+            textStack.Children.Add(new TextBlock
+            {
+                Text = desc,
+                FontSize = 11.5,
+                Foreground = Res("TextTertiary"),
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 186
+            });
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.Children.Add(textStack);
+            Grid.SetColumn(check, 1);
+            grid.Children.Add(check);
+            var btn = new Button
+            {
+                Content = grid,
+                Height = 78,
+                Padding = new Thickness(12, 10, 12, 10),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Top,
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1),
+                UseSystemFocusVisuals = false
+            };
+            btn.Click += (_, _) => { selectedModel = index; RefreshModels(); };
+            AutomationProperties.SetName(btn, title + " " + desc);
+            modelCards.Add((btn, check, index));
+            return btn;
+        }
+        var flashCard = ModelCard("DeepSeek Flash", "速度快、价格低，适合日常解题", "推荐", 0);
+        var proCard = ModelCard("DeepSeek Pro", "推理更强，适合压轴题与复杂实验", "", 1);
+        var modelGrid = new Grid { ColumnSpacing = 10 };
+        modelGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        modelGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        modelGrid.Children.Add(flashCard);
+        Grid.SetColumn(proCard, 1);
+        modelGrid.Children.Add(proCard);
+        body.Children.Add(modelGrid);
+        RefreshModels();
 
-        body.Children.Add(modelBox);
-
-        var twoStageRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+        var twoStage = AiCredentials.Settings.TwoStage;
+        var twoStageRow = new Grid { ColumnSpacing = 12 };
+        twoStageRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         twoStageRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         twoStageRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
+        var layerIcon = new FontIcon
+        {
+            Glyph = "\uF4CC",
+            FontFamily = IconFace,
+            FontSize = 16,
+            Foreground = Res("TextSecondary"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var layerHost = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Background = Res("HoverBg"),
+            Child = layerIcon
+        };
+        twoStageRow.Children.Add(layerHost);
         var twoStageTexts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         twoStageTexts.Children.Add(new TextBlock
         {
-            Text = "先识题再解题",
-            FontSize = 13,
+            Text = "两阶段解题",
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = Res("TextPrimary")
         });
         twoStageTexts.Children.Add(new TextBlock
         {
             Text = "先用能读图的模型把题抄成文字，再交给推理更强的模型解。难题更准，费用约 3 倍、慢几秒。",
-            FontSize = 11.5,
+            FontSize = 11,
             Foreground = Res("TextTertiary"),
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 320
+            TextWrapping = TextWrapping.Wrap
         });
+        Grid.SetColumn(twoStageTexts, 1);
         twoStageRow.Children.Add(twoStageTexts);
 
-        var twoStageSwitch = new ToggleSwitch
+        var switchTrack = new Border { Width = 38, Height = 22, CornerRadius = new CornerRadius(11) };
+        var switchThumb = new Microsoft.UI.Xaml.Shapes.Ellipse
         {
-            IsOn = AiCredentials.Settings.TwoStage,
-            OnContent = "",
-            OffContent = "",
-            MinWidth = 0,
-            VerticalAlignment = VerticalAlignment.Center
+            Width = 16,
+            Height = 16,
+            Fill = new SolidColorBrush(Microsoft.UI.Colors.White),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(3, 0, 3, 0)
         };
-        Grid.SetColumn(twoStageSwitch, 1);
+        var switchShell = new Grid { Width = 38, Height = 22 };
+        switchShell.Children.Add(switchTrack);
+        switchShell.Children.Add(switchThumb);
+        void RefreshTwoStageSwitch()
+        {
+            switchTrack.Background = Res(twoStage ? "Accent" : "DialogInputBorder");
+            switchThumb.HorizontalAlignment = twoStage ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        }
+        var twoStageSwitch = new Button
+        {
+            Width = 44,
+            Height = 30,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(15),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Content = switchShell
+        };
+        AutomationProperties.SetName(twoStageSwitch, "两阶段解题开关");
+        RefreshTwoStageSwitch();
+        twoStageSwitch.Click += (_, _) =>
+        {
+            twoStage = !twoStage;
+            RefreshTwoStageSwitch();
+        };
+        Grid.SetColumn(twoStageSwitch, 2);
         twoStageRow.Children.Add(twoStageSwitch);
-        body.Children.Add(twoStageRow);
+        body.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 11, 12, 11),
+            Child = twoStageRow
+        });
 
         var hint = new TextBlock
         {
@@ -358,13 +707,29 @@ public sealed partial class MainWindow
         };
         body.Children.Add(hint);
 
-        body.Children.Add(new TextBlock
+        var priceRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        priceRow.Children.Add(new TextBlock
         {
-            Text = "申请地址：platform.deepseek.com → 左侧「API keys」→ 创建。充 10 块钱能用很久，"
-                 + "一次解题大约半分钱（工作日 9-12 点、14-18 点是峰时价，贵一倍）。",
-            FontSize = 11.5,
-            Foreground = Res("TextTertiary"),
-            TextWrapping = TextWrapping.Wrap
+            Text = "ⓘ",
+            FontFamily = new FontFamily("Segoe UI Symbol"),
+            FontSize = 14,
+            Foreground = Res("Accent"),
+            VerticalAlignment = VerticalAlignment.Top
+        });
+        priceRow.Children.Add(new TextBlock
+        {
+            Text = "充 10 元通常能用很久；一次解题约 0.5 分钱，工作日高峰时段价格约为两倍。",
+            FontSize = 12,
+            Foreground = Res("TextSecondary"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 438
+        });
+        body.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = Res("AccentFaint"),
+            Padding = new Thickness(11, 10, 11, 10),
+            Child = priceRow
         });
 
         // 0.9.23：和设置页同一个坑 —— 内容比窗口高时 ContentDialog 直接裁掉，
@@ -372,20 +737,59 @@ public sealed partial class MainWindow
         var contentScroll = new ScrollViewer
         {
             Content = body,
-            Width = 432,
-            MaxHeight = Math.Clamp(Root.ActualHeight - 230, 160, 520),
+            Width = 496,
+            MaxHeight = Math.Clamp(Root.ActualHeight - 230, 160, 560),
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollMode = ScrollMode.Auto,
             HorizontalScrollMode = ScrollMode.Disabled
         };
 
+        var testBtn = new Button
+        {
+            Height = 40,
+            Padding = new Thickness(12, 0, 12, 0),
+            MinWidth = 0,
+            CornerRadius = new CornerRadius(9),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Foreground = Res("TextSecondary"),
+            UseSystemFocusVisuals = false,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 7,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children =
+                {
+                    new FontIcon
+                    {
+                        Glyph = "\uF2E5",
+                        FontFamily = IconFace,
+                        FontSize = 15,
+                        Foreground = Res("TextSecondary"),
+                        VerticalAlignment = VerticalAlignment.Center
+                    },
+                    new TextBlock
+                    {
+                        Text = "测试连接",
+                        FontSize = 13,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Foreground = Res("TextSecondary"),
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                }
+            }
+        };
+        AutomationProperties.SetName(testBtn, "测试连接");
+
         var dialog = new FocusDialog
         {
             Title = "AI 解题设置",
+            Subtitle = "配置 DeepSeek，圈选题目即可获得分步解答",
             Content = contentScroll,
+            FooterLeft = testBtn,
             PrimaryButtonText = "保存",
-            SecondaryButtonText = "测试连接",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot
@@ -401,15 +805,19 @@ public sealed partial class MainWindow
             AiCredentials.SaveSettings(new AiSettings
             {
                 BaseUrl = AiCredentials.Settings.BaseUrl,
-                Model = modelBox.SelectedIndex == 1 ? "deepseek-v4-pro" : "deepseek-flash",
+                Model = selectedModel == 1 ? "deepseek-v4-pro" : "deepseek-flash",
                 ProModel = AiCredentials.Settings.ProModel,
-                TwoStage = twoStageSwitch.IsOn
+                TwoStage = twoStage
             });
 
-            status.Text = AiCredentials.HasKey
-                ? $"当前已配置：{AiCredentials.MaskKey(AiCredentials.ApiKey)}"
+            statusText.Text = AiCredentials.HasKey
+                ? $"已配置 API Key · {AiCredentials.MaskKey(AiCredentials.ApiKey)}"
                 : "当前还没配置 Key";
-            status.Foreground = AiCredentials.HasKey ? Res("TextPrimary") : Res("TextTertiary");
+            var ok = AiCredentials.HasKey;
+            statusCard.Background = Res(ok ? "OkSoftBg" : "WarnSoftBg");
+            statusText.Foreground = Res(ok ? "OkSoftText" : "WarnSoftText");
+            statusIcon.Foreground = Res(ok ? "OkSoftText" : "WarnSoftText");
+            statusIcon.Glyph = ok ? "\uF28E" : "\uF593";
         }
 
         dialog.PrimaryButtonClick += (_, args) =>
@@ -420,10 +828,8 @@ public sealed partial class MainWindow
             hint.Text = "已保存。";
         };
 
-        dialog.SecondaryButtonClick += async (_, args) =>
+        testBtn.Click += async (_, _) =>
         {
-            args.Cancel = true;
-
             Persist();
 
             if (!AiCredentials.HasKey)

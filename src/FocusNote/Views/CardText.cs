@@ -18,7 +18,13 @@ internal static class CardText
     {
         var pages = $"{entry.PageCount} 页";
         var date = FriendlyDate(entry.UpdatedAt);
-        return entry.IsPdf ? $"PDF · {pages} · {date}" : $"{pages} · {date}";
+        var meta = entry.IsPdf ? $"PDF · {pages} · {date}" : $"{pages} · {date}";
+        if (entry.Tags.Count == 0) return meta;
+
+        // 列表/横条卡才用 CardText.Meta；封面卡不套这一行，保持封面网格干净。
+        var tags = string.Join(" ", entry.Tags.Take(2).Select(t => "#" + t));
+        if (entry.Tags.Count > 2) tags += $" +{entry.Tags.Count - 2}";
+        return meta + " · " + tags;
     }
 
     /// <summary>文件夹卡的副标题：<c>12 个笔记 · 09/10</c>；空文件夹只写「空文件夹」。</summary>

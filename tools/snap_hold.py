@@ -86,7 +86,20 @@ def main():
         proc.kill()
         return 2
 
-    hwnd = u.FindWindowW(None, "焦点笔记")
+    # 1.2.7：WinUI3 窗口标题跟笔记名走（"一笔成型实测"），FindWindow("焦点笔记")
+    # 永远找不到 —— 探针之前一直对着 hwnd=0 点，自然什么都没画。按进程找。
+    WndProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    found = []
+
+    def visit(h, _):
+        p = wintypes.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == proc.pid and u.IsWindowVisible(h):
+            found.append(h)
+        return True
+
+    u.EnumWindows(WndProc(visit), 0)
+    hwnd = found[0] if found else 0
     origin = wintypes.POINT(0, 0)
     u.ClientToScreen(hwnd, ctypes.byref(origin))
     u.ShowWindow(hwnd, 9)
@@ -94,8 +107,13 @@ def main():
     time.sleep(0.8)
 
     # 画一条略抖的斜线（约 1.2s），然后不抬笔停住 1.2s，再抬笔
-    x0, y0 = origin.x + 1050, origin.y + 850
-    x1, y1 = origin.x + 1500, origin.y + 700
+    # 1.2.7：坐标改成按窗口实际大小取，老写死的 1050/1500 在 1440 屏上
+    # 已经落到纸外，探针会「什么都没画」却报告 FAIL。
+    wr = wintypes.RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(wr))
+    ww, wh = wr.right - wr.left, wr.bottom - wr.top
+    x0, y0 = wr.left + int(ww * 0.34), wr.top + int(wh * 0.62)
+    x1, y1 = wr.left + int(ww * 0.62), wr.top + int(wh * 0.45)
     steps = 36
 
     move_abs(x0, y0)

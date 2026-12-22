@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -87,7 +87,16 @@ internal enum HomeFilter
     Unfiled,
     Untagged,
     Trash,
-    Folder
+    Folder,
+    Tag
+}
+
+/// <summary>首页卡片的排序方式（1.3.0 起可在筛选栏右侧切换）。</summary>
+internal enum HomeSort
+{
+    Recent,
+    Name,
+    Created
 }
 
 public sealed partial class MainWindow : Window
@@ -227,6 +236,42 @@ public sealed partial class MainWindow : Window
 
         public double W { get; set; }
         public double H { get; set; }
+
+        /// <summary>
+        /// 原纸宽度（PDF 页宽 / 纸张宽，DIP），**不含**四边留白。
+        /// 底图、导出时的原页、AI 圈选取图都按这个宽度换算，页面本身则是 W = BaseW + L + R。
+        /// </summary>
+        public double BaseW { get; set; }
+
+        /// <summary>
+        /// 四边留白（1.1.0「页面留白」）。内容（印刷页 + 批注）整体按 (L, T) 偏移。
+        /// 与 <see cref="Bands"/>（旧空白书写区）互不影响，各自的偏移叠加。
+        /// </summary>
+        public PageMargin Margin { get; set; } = PageMargin.None;
+
+        /// <summary>
+        /// 留白区的纸型：空白 / 横线 / 方格。只对 PDF 页有意义 ——
+        /// 空白笔记的整页本来就是纸纹，留白区跟着纸纹长出去就够了。
+        /// </summary>
+        public string MarginPaper { get; set; } = PaperKind.Blank;
+
+        /// <summary>
+        /// 留白区纹样（上 / 下 / 左 / 右各一块，只对「PDF 页 + 留白不为 0 + 纸型不是空白」建）。
+        /// WinUI 的 Clip 只能裁矩形，所以不做「整页挖洞」，直接按四条边切块摆。
+        /// </summary>
+        public List<Image> MarginPatterns { get; } = [];
+
+        /// <summary>这一页有没有 PDF 底图。决定留白区要不要单独铺纹样。</summary>
+        public bool IsDocPage { get; set; }
+
+        public bool HasMargin => !Margin.IsZero;
+
+        /// <summary>按原纸尺寸 + 四边留白 + 旧空白带重算页面尺寸。</summary>
+        public void SyncSize()
+        {
+            W = BaseW + Margin.SumX;
+            H = BaseH + Margin.SumY + PageBand.Total(Bands);
+        }
 
         /// <summary>在长条画布里的纵向起点（DIP）。</summary>
         public double Top { get; set; }
@@ -374,6 +419,16 @@ public sealed partial class MainWindow : Window
         /// <summary>这个图层的存档墨迹是否已装进容器。</summary>
         public bool InkLoaded { get; set; }
 
+        /// <summary>
+        /// 还没落到笔迹上的留白偏移（1.1.0）。
+        ///
+        /// <para>改留白时这一层可能压根没装进画布（远处页的懒加载）。容器里的笔迹
+        /// 挪不动，存档里的 ISF 又是「旧坐标」——直接丢下不管，等滚到那一页时
+        /// 笔迹就会停在原处、和印刷内容错开一整块留白。所以欠着，装层的时候一次补上。</para>
+        /// </summary>
+        public double PendingDx { get; set; }
+        public double PendingDy { get; set; }
+
         public InkContainer? Container => Ink?.InkPresenter.StrokeContainer;
     }
 
@@ -412,6 +467,24 @@ public sealed partial class MainWindow : Window
         public List<List<PageBand>> PageBands { get; set; } = [];
 
         /// <summary>
+        /// 每页的四边留白（1.1.0）。打开时给 PageView 取初始值，落盘时以 PageView.Margin 为准。
+        /// </summary>
+        public List<PageMargin> PageMargins { get; set; } = [];
+
+        /// <summary>每页留白区的纸型（1.1.0）。</summary>
+        public List<string> PageMarginPapers { get; set; } = [];
+
+        /// <summary>
+        /// 新加的页（空白笔记不断追加的那种）用多大的留白。
+        /// 「应用于整本笔记 + 包含新增页面」勾上之后，这份种子会跟着存进 NoteEntry，
+        /// 下次打开、以后再追加页都是同一套留白。
+        /// </summary>
+        public PageMargin MarginSeed { get; set; } = PageMargin.None;
+
+        /// <summary>新页留白区的纸型（跟着 <see cref="MarginSeed"/> 走）。</summary>
+        public string MarginPaperSeed { get; set; } = PaperKind.Blank;
+
+        /// <summary>
         /// 打开时的「每页纸张」快照，只用来给 CreatePageView 取初始值。
         /// 之后每页的真实纸型存在 <see cref="PageView.Paper"/> 上（页序会变，列表容易错位）；
         /// 落盘时再从 Pages 反推回 <see cref="NoteEntry.PagePapers"/>。
@@ -434,6 +507,7 @@ public sealed partial class MainWindow : Window
         public int PageIndex { get; set; }
         public RadioButton? Tab { get; set; }
         public TextBlock? TitleText { get; set; }
+        public Image? TabCloseImage { get; set; }
 
         /// <summary>
         /// 撤销栈必须跟着文档走。混在一起的话，切到另一本笔记后按 Ctrl+Z，
@@ -546,9 +620,6 @@ public sealed partial class MainWindow : Window
     /// <summary>自动备份低频检查定时器（1 分钟一次），挂在已有保存链路之后。</summary>
     private readonly DispatcherTimer _autoBackupTimer;
 
-    /// <summary>备份面板里自动备份那一行状态文字；面板关掉后置 null，状态变化事件就不再碰它。</summary>
-    private TextBlock? _autoStatusText;
-
     // ---- 手写美化（识别 + 字体渲染）----
 
     /// <summary>自动美化开关。关掉时抬笔什么都不做，已美化过的文字保持原样。</summary>
@@ -580,6 +651,13 @@ public sealed partial class MainWindow : Window
 
     /// <summary>一次美化正在进行，别叠加。</summary>
     private bool _beautifying;
+
+    /// <summary>1.8.1：瞬时失败（分析器未就绪/被占用）的自动退避次数。新笔迹到来时清零。</summary>
+    private int _beautifyTransientFailures;
+
+    private const int BeautifyQuietMs = 1600;
+    private const int BeautifyRetryBaseMs = 800;
+    private const int BeautifyRetryMax = 3;
 
     // ---- 页布局 ----
     private const double PageGap = 22;
@@ -800,6 +878,13 @@ public sealed partial class MainWindow : Window
     private readonly List<float> _freePressure = [];
     private readonly List<Line> _freeSegs = [];
 
+    // 阶段 3 接线：统一内核的湿墨预览。用一组复用的圆角 Line 段画中心线+逐点宽度，
+    // 不再用左右轮廓拼多边形（急转会自交成白洞/墨团）。 Stroke 段只在 canvas 里复用。
+    private readonly List<Line> _kernelPreviewSegs = [];
+    private readonly List<float> _freeRawPressure = [];
+    private List<FocusNote.Services.Ink.InkPoint2> _freeKernelCenterline = [];
+    private List<double> _freeKernelWidths = [];
+
     // 0.9.28 实时笔锋：每点的「基础压力」（还没被笔尖收细）、每段的基础线宽、
     // 累积弧长，以及上一帧被收细的起点。笔尖每往前走一点，就把身后那一小段
     // 恢复成正常粗细、再把新的笔尖段收细 —— 所以写字全程笔尖都带着尖。
@@ -808,6 +893,50 @@ public sealed partial class MainWindow : Window
     private readonly List<double> _freeArc = [];
     private int _freeTipFrom;
     private float _freeRaw = 0.5f;
+    // 1.8.1 统一内核：钢笔压力低通状态（每次 first=true 重置），预览/测试共用。
+    private readonly FocusNote.Services.Ink.HandwritingKernel.FountainPressureFilter _freePressureFilter = new();
+    // 1.8.1 性能诊断：每次实时预览几何重建的累计/最大耗时（仅开发日志，不影响绘制）。
+    private long _freeRenderCount;
+    private double _freeRenderTotalMs;
+    private double _freeRenderMaxMs;
+    private int _freeRenderMaxPoints;
+    private int _freeGeometryDirtyFrom = int.MaxValue;
+    // 1.8.1 性能：仅对间隔 <4ms 的超高频报点做尾随合并；常规 120/240Hz 笔仍每个事件立即渲染。
+    private long _freeLastRenderAt;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _freeRenderTimer;
+    // 1.2.8：落笔时锁定笔种。书法笔/圆珠笔也走自绘后，预览宽度、笔锋、提交属性
+    // 都要按笔种分支；写字中途状态漂了也照落笔这套画完，避免前后不一致。
+    private ToolKind _freeToolKind = ToolKind.Pen;
+
+    // 1.2.3 书写性能：自绘引擎一笔只建一个 Path，逐点宽度写进一条变宽填充带。
+    // 老毛病是每个采样点都 new Line + new SolidColorBrush 再塞进 Canvas，
+    // 120Hz 笔一秒几百个 UIElement + 每帧重刷几十段 StrokeThickness —— 那就是延迟。
+    // 现在一笔只有一个 UIElement、一把画笔、每帧一次 Data 赋值。
+    private readonly List<double> _freeWidths = [];
+    private Microsoft.UI.Xaml.Shapes.Path? _freeRibbon;
+    // 1.8.1 手写内核 PoC：圆珠笔用“平滑中心线 + 原生圆角描边”，不再手算偏移多边形。
+    private Polyline? _freePolyline;
+    // 1.8.1 性能：圆珠笔预览按原始采样增量更新两遍 Chaikin/点集，不再每帧全量重算。
+    private FocusNote.Services.Ink.HandwritingKernel.ChaikinIncremental? _freeBallpointStream;
+    // 1.2.4：圆头单独一个 Path。和主墨带放在同一个 PathGeometry 里时，
+    // 重叠区域会被填充规则判成「洞」，起笔/落笔处就透出纸底色（白圈）。
+    private Microsoft.UI.Xaml.Shapes.Path? _freeRibbonCaps;
+    private SolidColorBrush? _freeRibbonBrush;
+    // 几何对象整笔复用：每帧只改 LineSegment.Point，不再 new 几百个 Segment
+    private PathGeometry? _freeRibbonGeo;
+    private PathGeometry? _freeCapGeo;
+    private PathFigure? _freeOutline;
+    private PolyLineSegment? _freePolylineSegment;
+    private PointCollection? _freeOutlinePoints;
+    private PathFigure? _freeStartCap;
+    private PathFigure? _freeEndCap;
+    private readonly List<Windows.Foundation.Point> _freeRibbonLeft = [];
+    private readonly List<Windows.Foundation.Point> _freeRibbonRight = [];
+    // 1.2.9：增量几何。书法笔/圆珠笔是恒定粗细笔，切向用「因果平滑」（只看已写的点），
+    // 老点算完就不再变 —— 新点只往几何末尾插两段，长笔画不再每帧重排整条。
+    // 顺带消掉 1.2.8 逐点差分方向造成的粗细闪跳。
+    private int _freeRibbonBuilt;
+    private readonly List<double> _freeRibbonR = [];
 
     // 0.9.55：整笔只算一次「视口→页面」坐标变换。书写期间纸不动，
     // 逐点调 TransformToVisual（每点遍历一次可视化树）是钢笔发滞的主因。
@@ -849,8 +978,10 @@ public sealed partial class MainWindow : Window
     // ---- 首页筛选状态 ----
     private HomeFilter _filter = HomeFilter.All;
     private string _folderFilter = "";
+    private string _tagFilter = "";
     private NoteKind? _kindFilter;
     private string _searchText = "";
+    private HomeSort _homeSort = HomeSort.Recent;
 
     // ---- 试卷库状态 ----
     /// <summary>当前是否停在试卷库视图（ShowHome / ShowEditor 会清掉）。</summary>
@@ -884,6 +1015,9 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         _uiReady = true;
+
+        // 顶栏搜索居中：宽度随可用空间变化（1.3.0）
+        HomeTopSearchLayer.SizeChanged += (_, _) => SyncHomeSearchWidth();
 
         // 0.9.32：弹窗分两种样子 —— 编辑页贴图标的小窗，首页保持原来的居中大卡
         //（设置、备份、授权这些「主页的设置项」一个字、一个样式都不改）。
@@ -946,6 +1080,11 @@ public sealed partial class MainWindow : Window
         ToolShape.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler(ShapeButton_PointerPressed), true);
 
+        // 橡皮按钮同一个坑：XAML 属性挂的 PointerPressed 会被 RadioButton 吞掉，
+        // 「按下瞬间它是不是已经选中」记不到，再点一次弹粗细面板就全灭。
+        ToolEraser.AddHandler(UIElement.PointerPressedEvent,
+            new PointerEventHandler(EraserTool_PointerPressed), true);
+
         // 图片按钮同一个坑（0.9.12）：已选中时再点一次要弹文件选择框，
         // 也得在按下瞬间记住旧状态。
         ToolImage.AddHandler(UIElement.PointerPressedEvent,
@@ -997,6 +1136,11 @@ public sealed partial class MainWindow : Window
         _widthStep = WidthStepFor(_tool);
         _width = _widthSteps[_widthStep];
 
+        // 橡皮粗细自己一套：不再从 _width 推算，重启后仍用上次选的档
+        _eraserRadius = AppSettings.EraserRadius;
+        _eraserSizeIndex = Array.IndexOf(EraserRadii, _eraserRadius);
+        if (_eraserSizeIndex < 0) _eraserSizeIndex = 1;
+
         ApplyTool();
         UpdateButtons();
         SyncToolUi();
@@ -1013,20 +1157,29 @@ public sealed partial class MainWindow : Window
         // 0.9.18：从 900ms 拉到 1600ms。美化现在是「判定过就不再重认」的，
         // 900ms 太短——用户写到半行停下来想一下，这半行就被判定成「不达标」并记账，
         // 之后接着写完也永远不美化了（要等整行重来）。拉长到 1.6 秒只按「一段写完了」算。
-        _beautifyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
+        _beautifyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(BeautifyQuietMs) };
         _beautifyTimer.Tick += BeautifyTimer_Tick;
 
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _saveTimer.Tick += SaveTimer_Tick;
 
-        // 自动备份：低频检查 + 全量落盘钩子 + 状态刷新 + 关窗兜底。默认关闭，开着才跑。
+        // 备份引擎：低频 tick 同时喂「本机时间线」（去抖 2 分钟）与「备份库」（安静 2 分钟追加）。
         _autoBackupTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-        _autoBackupTimer.Tick += (_, _) => AutoBackupService.Instance.Tick();
-        AutoBackupService.Instance.FlushAll = FlushAllSessionsForAutoBackup;
-        AutoBackupService.Instance.StateChanged += OnAutoBackupStateChanged;
+        _autoBackupTimer.Tick += (_, _) =>
+        {
+            try { TimelineService.Instance.Tick(); }
+            catch (Exception ex) { InkProbe.Log("TIMELINE tick-fail " + ex.Message); }
+            try { BackupRepoService.Instance.Tick(); }
+            catch (Exception ex) { InkProbe.Log("REPO tick-fail " + ex.Message); }
+        };
+        TimelineService.Instance.FlushAll = FlushAllSessionsForAutoBackup;
+        TimelineService.Instance.StateChanged += OnAutoBackupStateChanged;
+        BackupRepoService.Instance.FlushAll = FlushAllSessionsForAutoBackup;
+        BackupRepoService.Instance.StateChanged += OnAutoBackupStateChanged;
+        BackupRepoService.Instance.LoadStateFromDisk();
 
         // 工具栏：0.6.2 起回到固定占一行的形态，不再需要初始化停靠/拖拽
-        this.Closed += OnMainWindowClosed;
+        AppWindow.Closing += OnMainWindowClosing;
         _autoBackupTimer.Start();
 
         _flingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
@@ -1096,6 +1249,10 @@ public sealed partial class MainWindow : Window
                 // 橡皮划到一半被打断：已经擦掉的东西要照样记一步撤销
                 if (_erasing && e.Pointer.PointerId == _erasePointerId) EndErase();
 
+                // 笔被系统收走时别把圈留在纸上；手指/鼠标的 capture 丢失不碰它
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Pen)
+                    HideEraserCursor();
+
                 // 拖图被系统打断（笔离开屏幕、切窗口）：按当前几何收尾，
                 // 否则 _imgDragging 一直为真，下一根指针会被当成还在拖
                 if (_imgDragging && e.Pointer.PointerId == _imgPointerId)
@@ -1109,7 +1266,19 @@ public sealed partial class MainWindow : Window
         // 手势被系统抢走 / 手指滑出窗口时，必须把触摸点表清干净，
         // 否则残留的「幽灵手指」会让下一次单指拖动被当成捏合。
         Viewport.AddHandler(UIElement.PointerCanceledEvent,
-            new PointerEventHandler((_, e) => ForgetPointer(e.Pointer.PointerId)), handledEventsToo: true);
+            new PointerEventHandler((_, e) =>
+            {
+                ForgetPointer(e.Pointer.PointerId);
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Pen)
+                    HideEraserCursor();
+            }), handledEventsToo: true);
+
+        // 笔悬停着离开纸面：圈不该留在原地（正在擦的时候指针有 capture，不走这条）
+        Viewport.PointerExited += (_, e) =>
+        {
+            if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Pen
+                && !_erasing) HideEraserCursor();
+        };
         Viewport.AddHandler(UIElement.PointerCaptureLostEvent,
             new PointerEventHandler((_, e) => ForgetPointer(e.Pointer.PointerId)), handledEventsToo: true);
 
@@ -1134,9 +1303,23 @@ public sealed partial class MainWindow : Window
 
         NoteLibrary.Current.Load();
 
-        // 0.9.73：纸只剩纯白，首页老缩略图（按米黄画的快照）整体作废，卡片出现时按新纸色重画。
-        // 只跑一次，见 NoteLibrary.InvalidateThumbsForWhitePaper。
-        NoteLibrary.Current.InvalidateThumbsForWhitePaper();
+        // 1.2.17：说明书随包发货，首次启动当作一份普通 PDF 笔记导进库。
+        // 之后它就是用户自己的笔记：能删、能改名、能批注，点开走软件内置 PDF 界面。
+        // 一次性标记保证只导一次，用户删了不会又冒回来。
+        try
+        {
+            var manualSrc = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Help",
+                "焦点笔记-图文使用说明书.pdf");
+            NoteLibrary.Current.SeedManualPdf(manualSrc);
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("MANUAL seed entry failed " + ex.Message);
+        }
+
+        // 1.0.0：老缩略图被 PDF 导出通道画成了白纸快照，作废后按笔记实际纸色重画。
+        // 只跑一次，见 NoteLibrary.InvalidateNoteThumbsForPaperTint。
+        NoteLibrary.Current.InvalidateNoteThumbsForPaperTint();
 
         // 商店上架：首启迁移向导 + 付费墙横幅。弹窗需要 XamlRoot 就绪，挂 Root.Loaded。
         Root.Loaded += async (_, _) =>
@@ -1168,11 +1351,12 @@ public sealed partial class MainWindow : Window
             // （双击 PDF 交给本程序打开、--open-first 都走这条路），见 WhenWindowReadyAsync。
             _windowReady.TrySetResult();
 
-            // 0.9.36：窗口真正显示之后再确认一次最大化（构造期那次偶尔会被系统吞掉）
-            if (!IsProbeLaunch()) MaximizeOnLaunch();
+            // 1.0.0：启动后保持 SetupWindow 里设好的普通窗口，不再自动最大化。
             ApplyTitleBarInsets();
             ApplyDragArea();
             ClearStartupFocus();
+            InstallSnapPointerHook();
+            HookInputPointerSource();
         };
 
         // 最大化 / 还原 / 拉窗口都会同时改变让位宽度和拖拽区的位置。
@@ -1194,18 +1378,20 @@ public sealed partial class MainWindow : Window
 
             _openFlyouts.Clear();
             SyncCanvasInput();
+            InstallSnapPointerHook();
         };
     }
 
     // ==================== 侧栏宽度拖拽（0.4.19） ====================
 
-    /// <summary>把首页左栏宽度同时应用到 HomeView 和 HomeTopBar 的第 0 列，两列必须同步，
-    /// 否则顶栏品牌段和下面的侧栏会对不齐。</summary>
+    /// <summary>把首页左栏宽度应用到 HomeView 的第 0 列。新版侧栏贯穿整窗高度，
+    /// 顶部拖拽条已经在右侧主区里，不再需要同步第二条栏宽。</summary>
     private void ApplySidebarWidth(double width)
     {
         var gl = new GridLength(Math.Clamp(width, 200, 380), GridUnitType.Pixel);
         HomeView.ColumnDefinitions[0].Width = gl;
-        HomeTopBar.ColumnDefinitions[0].Width = gl;
+        if (ExamView is not null)
+            ExamView.ColumnDefinitions[0].Width = gl;
     }
 
     /// <summary>给侧栏拖拽手柄接线：按下记录起点并捕获指针，移动时实时改宽，抬起落盘。</summary>
@@ -1252,11 +1438,11 @@ public sealed partial class MainWindow : Window
         };
 
         // 悬停高亮：给个可见的"可拖"反馈
-        SidebarResize.PointerEntered += (_, _) => SidebarResizeLine.Fill = Res("Accent");
+        SidebarResize.PointerEntered += (_, _) => SidebarResizeLine.Fill = Res("HomeSideAccent");
         SidebarResize.PointerExited += (_, _) =>
         {
             if (_sidebarResizing) return;
-            SidebarResizeLine.Fill = Res("Divider");
+            SidebarResizeLine.Fill = Res("HomeSideLine");
         };
     }
 
@@ -1275,15 +1461,15 @@ public sealed partial class MainWindow : Window
             // 以前这里直接 return，上一轮算出来的 150 就一直留着，右上角会多一截空白。
             if (right <= 0)
             {
-                var zero = new GridLength(24);
-                HomeRightInset.Width = zero;
-                ExamRightInset.Width = zero;
+                HomeRightInset.Width = new GridLength(8);
+                ExamRightInset.Width = new GridLength(24);
                 EditorRightInset.Width = new GridLength(12);
                 if (CoursewareRightInset is not null) CoursewareRightInset.Width = new GridLength(12);
                 return;
             }
 
-            HomeRightInset.Width = new GridLength(right + 24);
+            // 1.3.0：顶栏的主题 / 自动备份芯片紧贴窗口按钮左侧，只留 8 DIP 空隙。
+            HomeRightInset.Width = new GridLength(right + 8);
             ExamRightInset.Width = new GridLength(right + 24);
             EditorRightInset.Width = new GridLength(right + 12);
             // 播放器的返回 / 全屏按钮在播放条最右边，同样要让开系统那三颗按钮
@@ -1350,35 +1536,11 @@ public sealed partial class MainWindow : Window
                 // 老系统上没有这个能力就退回系统默认下限
             }
 
-            // 0.9.36：正常双击打开就直接铺满屏幕，省掉每次手动点一下「最大化」。
-            // 上面那次 Resize / Move 留着 —— 它决定的是用户点「还原」之后回到多大的居中窗口。
-            // 这里用最大化而不是 FullScreenPresenter：任务栏、右上角的最小化 / 关闭按钮都在，
-            // 切软件、关程序跟以前一样；拖拽区让位和弹窗重铺也都走已经验过的最大化路径。
-            // 带 -- 参数启动的是自检 / 截图脚本，它们按固定坐标点控件，别动窗口大小。
-            if (!IsProbeLaunch()) MaximizeOnLaunch();
-        }
-    }
-
-    /// <summary>带命令行探针参数启动 = 自动化验证，保持原来的 1200×820 小窗口。</summary>
-    private static bool IsProbeLaunch()
-    {
-        var cli = Environment.GetCommandLineArgs();
-        return cli.Length > 1 && cli[1].StartsWith("--");
-    }
-
-    /// <summary>
-    /// 启动即最大化。窗口显示前设一次状态，Root.Loaded 再兜一次：
-    /// 某些系统上窗口还没显示时发的最大化会被吞掉，重复调是幂等的。
-    /// </summary>
-    private void MaximizeOnLaunch()
-    {
-        try
-        {
-            if (AppWindow.Presenter is OverlappedPresenter p) p.Maximize();
-        }
-        catch (Exception ex)
-        {
-            InkProbe.Log("WINDOW maximize fail " + ex.Message);
+            // 1.2.13：启动即最大化（用户要求，铺满屏幕写笔记更专注）。
+            // Resize / Move 先设好「还原时的窗口尺寸」，再最大化；用户点还原按钮
+            // 会回到上面那个 1200×820 居中的普通窗口，而不是缩成一小块。
+            try { presenter.Maximize(); }
+            catch { /* 老系统没有这个能力就保持普通窗口 */ }
         }
     }
 
@@ -1687,6 +1849,7 @@ public sealed partial class MainWindow : Window
     private async Task OpenEntryAsync(NoteEntry entry)
     {
         if (!_opening.Add(entry.Id)) return;
+        AppSettings.SetLastOpened(entry.Id);
 
         // 从首页或试卷库点开时立刻切到编辑页，但**不弹转圈遮罩**（0.6.1）。
         // 实测端到端只有 ~0.7s，其中 260 页全部建完仅 200ms；遮罩一出现，
@@ -1790,6 +1953,14 @@ public sealed partial class MainWindow : Window
                     PageImages = NormalizeImages(file?.Images, total),
                     PageTapes = NormalizeTapes(file?.Tapes, total),
                     PageBands = NormalizeBands(file?.Bands, total),
+
+                    // 页面留白（1.1.0）：每页四边 + 留白区纸型；老存档没有 → 全 0
+                    PageMargins = NormalizeMargins(file?.Margins, total,
+                        entry.MarginSeed.Clone().Clamped()),
+                    PageMarginPapers = NormalizeMarginPapers(file?.MarginPapers, total,
+                        PaperKind.CleanMargin(entry.MarginPaper)),
+                    MarginSeed = entry.MarginSeed.Clone().Clamped(),
+                    MarginPaperSeed = PaperKind.CleanMargin(entry.MarginPaper),
 
                     // 每页纸型。PDF 页面上没有纸张底纹，这里给什么都不影响显示
                     PaperSeeds = doc is null
@@ -1969,6 +2140,38 @@ public sealed partial class MainWindow : Window
         // 顺手把高度是 0 / 负数的脏数据剔掉，免得算出负数页高
         foreach (var pageBands in list)
             pageBands.RemoveAll(b => !(b.H > 1) || double.IsNaN(b.At) || double.IsNaN(b.H));
+
+        return list;
+    }
+
+    /// <summary>
+    /// 每页留白对齐到页数（1.1.0）。存档里没有的页（空白笔记末尾那页缓冲页、或老存档）
+    /// 一律按「新页留白种子」出生 —— 用户勾过「包含以后新增的页」时，翻到底接着写的新页
+    /// 就该和上面几页一样有留白。
+    /// </summary>
+    private static List<PageMargin> NormalizeMargins(List<PageMargin>? margins, int count, PageMargin seed)
+    {
+        var list = new List<PageMargin>(count);
+
+        for (var i = 0; i < count; i++)
+        {
+            var margin = margins is not null && i < margins.Count ? margins[i] : null;
+            list.Add(margin is null ? seed.Clone().Clamped() : margin.Clone().Clamped());
+        }
+
+        return list;
+    }
+
+    /// <summary>每页留白区纸型对齐到页数（1.1.0）。</summary>
+    private static List<string> NormalizeMarginPapers(List<string>? papers, int count, string seed)
+    {
+        var list = new List<string>(count);
+
+        for (var i = 0; i < count; i++)
+        {
+            var kind = papers is not null && i < papers.Count ? papers[i] : seed;
+            list.Add(PaperKind.CleanMargin(kind));
+        }
 
         return list;
     }
@@ -2288,11 +2491,26 @@ public sealed partial class MainWindow : Window
                     // 0.9.54：存档里的墨迹颜色按当前主题归一化（深色下墨黑→暖白）。
                     // 存的是黑是白都无所谓，加载时统一成当前该显的颜色，来回切主题天然可逆。
                     // 这一步会重建笔迹（换 Id），必须在填 BeautifySettled 之前做。
-                    var recolored = RecolorContainer(layer.Container, page, ThemeService.IsDark);
+                    // 1.4.0：画布内容始终按浅色纸面显示（深色主题只压工具栏 / 标签栏），
+                    // 所以加载时不再把墨色换成深色主题的暖白。
+                    var recolored = RecolorContainer(layer.Container, page, false);
                     if (recolored > 0)
                         InkProbe.Log($"INK-THEME load page={page.Index + 1} layer={layer.Id} n={recolored}");
                 }
                 finally { _suppressUndo = wasSuppressed; }
+
+                // 1.1.0：这一页改过留白，但那会儿这一层还没装进画布 —— 现在把欠的偏移补上。
+                // 放在标 BeautifySettled 之前（平移会重建笔迹、换 Id）。
+                if (Math.Abs(layer.PendingDx) > 0.01 || Math.Abs(layer.PendingDy) > 0.01)
+                {
+                    var wasSuppressedMove = _suppressUndo;
+                    _suppressUndo = true;
+                    try { ShiftContainer(layer.Container, layer.PendingDx, layer.PendingDy, page); }
+                    finally { _suppressUndo = wasSuppressedMove; }
+
+                    layer.PendingDx = 0;
+                    layer.PendingDy = 0;
+                }
 
                 // 0.9.18：从存档读出来的笔画一律算「历史内容」，自动美化不回头重认。
                 // 不标的后果：打开旧笔记、随手补两笔 → 整页被重新识别一次，
@@ -2363,7 +2581,8 @@ public sealed partial class MainWindow : Window
     {
         if (pixelScale <= 0) pixelScale = 1;
 
-        var dark = ThemeService.IsDark;
+        // 1.4.0：纸面永远是浅色纸面；深色主题不参与页面位图上色。
+        const bool dark = false;
         var key = PaperKey(kind, tint, w, h, pixelScale, dark);
 
         if (_paperCache.TryGetValue(key, out var known))
@@ -2405,6 +2624,11 @@ public sealed partial class MainWindow : Window
                 if (page.Background.Source is SoftwareBitmapSource bg) inUse.Add(bg);
                 foreach (var slice in page.BackSlices)
                     if (slice.Source is SoftwareBitmapSource ss) inUse.Add(ss);
+
+                // 留白区那四块纹样（1.1.0）也是从这张缓存里取的图，漏掉它们
+                // 等于把用户眼前的留白格线 Dispose 掉 —— 一圈格子会直接消失。
+                foreach (var pattern in page.MarginPatterns)
+                    if (pattern.Source is SoftwareBitmapSource ps) inUse.Add(ps);
             }
         }
 
@@ -2435,7 +2659,7 @@ public sealed partial class MainWindow : Window
     {
         if (scale <= 0) scale = 1;
 
-        return _paperCache.TryGetValue(PaperKey(kind, tint, w, h, scale, ThemeService.IsDark), out var task)
+        return _paperCache.TryGetValue(PaperKey(kind, tint, w, h, scale, false), out var task)
                && task.Status == TaskStatus.RanToCompletion
             ? task.Result
             : null;
@@ -2621,10 +2845,26 @@ public sealed partial class MainWindow : Window
         else
             (w, baseH) = ComputeDisplaySize(NotePage);
 
+        // ---- 1.1.0 页面留白 ----
+        // 每页的四边留白（打开时从 .fnote 读进来）；超出页数的新页按会话的「种子」出生。
+        var margin = index < session.PageMargins.Count
+            ? session.PageMargins[index].Clone().Clamped()
+            : session.MarginSeed.Clone().Clamped();
+
+        var marginPaper = index < session.PageMarginPapers.Count
+            ? PaperKind.CleanMargin(session.PageMarginPapers[index])
+            : PaperKind.CleanMargin(session.MarginPaperSeed);
+
+        // 原纸宽 / 原纸高留着给底图和导出用；页面本体是「原纸 + 留白」（+ 旧的空白带）。
+        var baseW = w;
+
         // 这一页插过空白书写区的话，纸面比原始高度长。
         // 底图仍然是按 BaseH 摆的，多出来的是纯白纸（见 BuildBackdrop）。
         var bands = index < session.PageBands.Count ? session.PageBands[index] : [];
-        var h = baseH + PageBand.Total(bands);
+
+        // 下面一律按「整页尺寸」建视觉元素，所以直接把 w/h 换成整页口径。
+        w = baseW + margin.SumX;
+        var h = baseH + margin.SumY + PageBand.Total(bands);
 
         var shadow = new Border
         {
@@ -2638,7 +2878,7 @@ public sealed partial class MainWindow : Window
 
         var frame = new Grid { Width = w, Height = h, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
 
-        // 纸底色板（最底层）：空白页、插了空白带露出来的那条缝，看到的都是这一层。
+        // 纸底色板（最底层）：空白页、留白区、插了空白带露出来的那条缝，看到的都是这一层。
         // 颜色不在这里定死 —— ApplyPagePaperAsync 会按笔记本的底色刷上去。
         var paperBase = new Border
         {
@@ -2652,8 +2892,8 @@ public sealed partial class MainWindow : Window
         // 底图容器：空白页没有位图，PDF 页在这里铺渲染出来的页图。
         // 墨迹层和激光层不在这里建——见 EnsurePageInk，按视口位置补。
         //
-        // 为什么不是一个 Image 就完事：插了空白书写区之后，PDF 底图要切成
-        // 「页顶那一段」「空白带下面那一段」，分段摆回各自的 Y（见 BuildBackdrop）。
+        // 为什么不是一个 Image 就完事：① 插过空白书写区的页，PDF 底图要切成好几段
+        // 摆回各自的 Y；② 有留白的页，原页要按 (L, T) 偏移，留白区还要单独铺纹样。
         // 它们横竖都得有个共同锚点，而且「图层插在底图之后」也要有个稳定的参照物。
         var backdrop = new Canvas
         {
@@ -2665,11 +2905,12 @@ public sealed partial class MainWindow : Window
 
         var background = new Image
         {
-            Width = w,
+            Width = baseW,
             Height = baseH,
             Stretch = Stretch.Fill,
             IsHitTestVisible = false
         };
+        Canvas.SetZIndex(background, 1);
         backdrop.Children.Add(background);
         frame.Children.Add(backdrop);
 
@@ -2681,8 +2922,12 @@ public sealed partial class MainWindow : Window
             Background = background,
             BackDrop = backdrop,
             BaseH = baseH,
+            BaseW = baseW,
             W = w,
             H = h,
+            Margin = margin,
+            MarginPaper = marginPaper,
+            IsDocPage = session.Doc is not null,
             Paper = PaperOf(session, index),
             Tint = PaperTint.Clean(session.Entry.Tint),
             PaperBase = paperBase
@@ -2817,6 +3062,10 @@ public sealed partial class MainWindow : Window
         while (session.PageImages.Count < session.Pages.Count) session.PageImages.Add([]);
         while (session.PageTapes.Count < session.Pages.Count) session.PageTapes.Add([]);
         while (session.PageBands.Count < session.Pages.Count) session.PageBands.Add([]);
+        while (session.PageMargins.Count < session.Pages.Count)
+            session.PageMargins.Add(session.MarginSeed.Clone().Clamped());
+        while (session.PageMarginPapers.Count < session.Pages.Count)
+            session.PageMarginPapers.Add(PaperKind.CleanMargin(session.MarginPaperSeed));
         while (session.PaperSeeds.Count < session.Pages.Count) session.PaperSeeds.Add(fallback);
         while (session.PageLayers.Count < session.Pages.Count) session.PageLayers.Add([]);
     }
@@ -2837,7 +3086,11 @@ public sealed partial class MainWindow : Window
     {
         foreach (var index in session.Dirty.ToArray())
         {
-            if (index < 0 || index >= session.Pages.Count) continue;
+            if (index < 0 || index >= session.Pages.Count)
+            {
+                session.Dirty.Remove(index);
+                continue;
+            }
 
             var page = session.Pages[index];
 
@@ -2859,8 +3112,11 @@ public sealed partial class MainWindow : Window
             var active = ActiveLayerOf(page);
             if (active.Container is not null)
                 session.PageInk[index] = await InkSerializer.SaveAsync(active.Container);
+
+            // 只移除这一轮真正写回的页号。以前结尾是 Dirty.Clear()：保存 await
+            // 期间用户新写出来的脏页会被一起清掉，下一次保存就漏掉那一笔。
+            session.Dirty.Remove(index);
         }
-        session.Dirty.Clear();
     }
 
     /// <summary>确保某页在会话里有图层数据列表，并保持与运行时 PageView.Layers 的 Id/名/可见性一致。</summary>
@@ -2924,6 +3180,11 @@ public sealed partial class MainWindow : Window
         session.PageImages.Insert(index, []);
         session.PageTapes.Insert(index, []);
         session.PageBands.Insert(index, []);
+
+        // 新页的留白跟着会话的「种子」走（用户勾过「包含以后新增的页」才有值）
+        session.PageMargins.Insert(index, session.MarginSeed.Clone().Clamped());
+        session.PageMarginPapers.Insert(index, PaperKind.CleanMargin(session.MarginPaperSeed));
+
         session.PaperSeeds.Insert(index, paper);
         session.PageLayers.Insert(index,
         [
@@ -3041,6 +3302,8 @@ public sealed partial class MainWindow : Window
         session.PageImages.RemoveAt(index);
         session.PageTapes.RemoveAt(index);
         session.PageBands.RemoveAt(index);
+        if (index < session.PageMargins.Count) session.PageMargins.RemoveAt(index);
+        if (index < session.PageMarginPapers.Count) session.PageMarginPapers.RemoveAt(index);
         session.PaperSeeds.RemoveAt(index);
         if (index < session.PageLayers.Count) session.PageLayers.RemoveAt(index);
 
@@ -3151,16 +3414,14 @@ public sealed partial class MainWindow : Window
     private async Task ApplyPagePaperAsync(PageView page)
     {
         // 记下这张底图是按哪个主题画的，切主题时据此跳过无谓重画（0.9.54）
-        var dark = ThemeService.IsDark;
+        // 1.4.0：深色主题下打开笔记也保持浅色画布，纸底 / 格线不再随主题变深。
+        const bool dark = false;
         page.PaperDark = dark;
 
-        // 底色先刷到纸底色板上：空白页、插了空白带露出来的那条缝看的都是它。
-        // 漏了这一步，米黄笔记本插一条空白就会横着露出一道白杠。
-        if (page.PaperBase is not null)
-        {
-            var (r, g, b) = PaperTint.ScreenRgb(page.Tint, dark);
-            page.PaperBase.Background = new SolidColorBrush(Color.FromArgb(0xFF, r, g, b));
-        }
+        // 底色先刷到纸底色板上：空白页、留白区、插了空白带露出来的那条缝看的都是它。
+        // 有留白时这一层是**纯白**（留白区固定白纸），没留白才是笔记本底色 ——
+        // 具体规则在 SyncPaperBase 里。
+        SyncPaperBase(page);
 
         if (page.Paper is PaperKind.Blank)
         {
@@ -3168,17 +3429,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // 按**原始高度**出图（不是 page.H）：插了空白书写区之后纸会变长，
-        // 但底纹位图仍按原纸尺寸画，再由 BuildBackdrop 切成几段摆回去。
-        // 用 page.H 的话每插一次空白都要重画一张更大的底图，格子间距也会被拉歪。
-        var source = await GetPaperSourceAsync(page.Paper, page.Tint, page.W, page.BaseH, GridPixelScale);
+        // 1.1.0：纸纹只画**原纸**那一块（+ 旧空白带），留白那圈留给底板露白。
+        // 尺寸必须用 BaseW / BaseH 而不是 W / H，否则格线会一路画进留白区，
+        // 白纸边上突然铺一片格子。
+        var textureW = page.BaseW;
+        var textureH = page.BaseH + PageBand.Total(page.Bands);
+
+        var source = await GetPaperSourceAsync(page.Paper, page.Tint, textureW, textureH, GridPixelScale);
 
         // 兜底：开着几本大 PDF 时，再分一张 1300×1900 的底图可能直接 OOM。
         // 降一档倍率重试（格子略糊但还在），总比整页变白强。
         if (source is null)
         {
             InkProbe.Log($"paper: {page.Paper}/{page.Tint} 底图生成失败，降倍率重试");
-            source = await GetPaperSourceAsync(page.Paper, page.Tint, page.W, page.BaseH, 1.0);
+            source = await GetPaperSourceAsync(page.Paper, page.Tint, textureW, textureH, 1.0);
         }
 
         if (source is null)
@@ -3425,7 +3689,8 @@ public sealed partial class MainWindow : Window
         // 命中不了也没事（比如刚换过底色）：底下的 ApplyPagePaperAsync 会补上。
         if (paper != PaperKind.Blank)
         {
-            var src = PeekPaperSource(paper, page.Tint, page.W, page.BaseH, GridPixelScale);
+            var src = PeekPaperSource(paper, page.Tint,
+                page.BaseW, page.BaseH + PageBand.Total(page.Bands), GridPixelScale);
             if (src is not null) SetPageBitmap(page, src);
         }
 
@@ -5501,10 +5766,16 @@ public sealed partial class MainWindow : Window
             var data = new PageInkData
             {
                 SourcePageIndex = i,
-                DisplayWidth = w,
+                // 整页尺寸含四边留白：墨迹坐标就是页面坐标，按整页比例换算即可
+                DisplayWidth = page.W,
                 DisplayHeight = page.H,
-                BaseDisplayHeight = baseH
+                BaseDisplayWidth = page.BaseW,
+                BaseDisplayHeight = baseH,
+                MarginL = page.Margin.L,
+                MarginT = page.Margin.T,
+                MarginB = page.Margin.B
             };
+            _ = w;
             foreach (var band in page.Bands) data.Bands.Add(band.Clone());
 
             // 导出前已经 EnsureAllInk，正常都有容器；万一没有就当作这页没写过
@@ -5564,7 +5835,11 @@ public sealed partial class MainWindow : Window
                 SourcePageIndex = i,
                 DisplayWidth = page.W,
                 DisplayHeight = page.H,
-                BaseDisplayHeight = page.BaseH
+                BaseDisplayWidth = page.BaseW,
+                BaseDisplayHeight = page.BaseH,
+                MarginL = page.Margin.L,
+                MarginT = page.Margin.T,
+                MarginB = page.Margin.B
             };
             foreach (var band in page.Bands) data.Bands.Add(band.Clone());
 
@@ -5690,6 +5965,8 @@ public sealed partial class MainWindow : Window
     private readonly List<int> _thumbCacheOrder = [];
     private readonly HashSet<int> _thumbPending = [];
     private readonly SemaphoreSlim _thumbGate = new(2);
+    /// <summary>每次打开/关闭缩略图面板递增，用来让还在排队的旧渲染作废。</summary>
+    private int _thumbEpoch;
 
     /// <summary>
     /// 缩略图面板里的一项。ImageWidth/ImageHeight 按页面比例预先算好，
@@ -5793,9 +6070,9 @@ public sealed partial class MainWindow : Window
     {
         if (_active?.Doc is not { } doc || _active.Pages.Count == 0) return;
 
+        _thumbEpoch++;
+        ReleaseThumbSources();
         _thumbs.Clear();
-        _thumbCache.Clear();
-        _thumbCacheOrder.Clear();
         _thumbPending.Clear();
 
         var current = _pageIndex;
@@ -5857,12 +6134,29 @@ public sealed partial class MainWindow : Window
 
     private void CloseThumbs()
     {
+        _thumbEpoch++;
+        _thumbPending.Clear();
+        ReleaseThumbSources();
+        ThumbGrid.ItemsSource = null;
         ThumbPanel.Visibility = Visibility.Collapsed;
         SyncCanvasInput();
 
         // 恢复画布（含墨迹合成层）。只恢复当前会话的：切标签时
         // ActivateAsync 会在 CloseThumbs 之后统一重设各 Surface 的可见性。
         if (_active is not null) _active.Surface.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>断开列表项与原生位图的引用，并释放缓存里的 SoftwareBitmapSource。</summary>
+    private void ReleaseThumbSources()
+    {
+        foreach (var item in _thumbs) item.Source = null;
+
+        foreach (var source in _thumbCache.Values)
+        {
+            try { source.Dispose(); } catch { }
+        }
+        _thumbCache.Clear();
+        _thumbCacheOrder.Clear();
     }
 
     private void ThumbClose_Click(object sender, RoutedEventArgs e) => CloseThumbs();
@@ -5885,6 +6179,7 @@ public sealed partial class MainWindow : Window
     {
         if (args.Item is not ThumbItem item || item.Source is not null) return;
         if (!_thumbPending.Add(item.PageIndex)) return;
+        var epoch = _thumbEpoch;
 
         try
         {
@@ -5901,6 +6196,9 @@ public sealed partial class MainWindow : Window
 
             try
             {
+                // 面板关掉/重开过了：这一轮排队已经过期，别再往旧列表里塞图。
+                if (epoch != _thumbEpoch) return;
+
                 // 等锁的这几百毫秒里，另一个容器可能已经把同一页渲染完了
                 if (item.Source is null && _thumbCache.TryGetValue(item.PageIndex, out var hit))
                 {
@@ -5929,8 +6227,21 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
+                if (epoch != _thumbEpoch)
+                {
+                    bitmap.Dispose();
+                    return;
+                }
+
                 var source = new SoftwareBitmapSource();
-                await source.SetBitmapAsync(bitmap);
+                try { await source.SetBitmapAsync(bitmap); }
+                finally { bitmap.Dispose(); }
+
+                if (epoch != _thumbEpoch)
+                {
+                    source.Dispose();
+                    return;
+                }
 
                 while (_thumbCacheOrder.Count > 0 && _thumbCache.Count >= ThumbCacheLimit)
                 {
@@ -5950,7 +6261,8 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            _thumbPending.Remove(item.PageIndex);
+            // 新面板可能已经为同一页排了新任务，旧任务不能把它一起清掉。
+            if (epoch == _thumbEpoch) _thumbPending.Remove(item.PageIndex);
         }
     }
 
@@ -6111,6 +6423,55 @@ public sealed partial class MainWindow : Window
             $"geom=x{image.X:0.##} y{image.Y:0.##} w{image.W:0.##} h{image.H:0.##} a{image.Angle:0.##} " +
             $"natural={image.NaturalW}x{image.NaturalH}");
 
+        // 裁剪：裁掉左上 1/4 起、保留中间一半，验证新文件 / 几何重算 / 撤销恢复文件 / 重做
+        if (image.NaturalW > 3 && image.NaturalH > 3)
+        {
+            var nw = image.NaturalW;
+            var nh = image.NaturalH;
+            var cropX = nw / 4;
+            var cropY = nh / 4;
+            var cropW = Math.Max(1, nw / 2);
+            var cropH = Math.Max(1, nh / 2);
+            var fileBefore = image.File;
+            var wBefore = image.W;
+            var hBefore = image.H;
+            var xBefore = image.X;
+            var yBefore = image.Y;
+
+            var cropOk = await ApplyImageCropAsync(session, page, image, cropX, cropY, cropW, cropH, nw, nh);
+            InkProbe.Log(
+                $"IMG-PROBE crop ok={cropOk} fileChanged={image.File != fileBefore} " +
+                $"fileExists={File.Exists(image.FullPath)} natural={image.NaturalW}x{image.NaturalH} " +
+                $"w={wBefore:0.##}->{image.W:0.##} h={hBefore:0.##}->{image.H:0.##} " +
+                $"x={xBefore:0.##}->{image.X:0.##} y={yBefore:0.##}->{image.Y:0.##} undo={UndoStack.Count}");
+
+            Undo();
+            InkProbe.Log(
+                $"IMG-PROBE crop-undo fileRestored={image.File == fileBefore} " +
+                $"natural={image.NaturalW}x{image.NaturalH} " +
+                $"w={image.W:0.##} h={image.H:0.##} x={image.X:0.##} y={image.Y:0.##}");
+            Redo();
+            InkProbe.Log(
+                $"IMG-PROBE crop-redo fileBack={image.File != fileBefore} " +
+                $"natural={image.NaturalW}x{image.NaturalH} " +
+                $"w={image.W:0.##} h={image.H:0.##} x={image.X:0.##} y={image.Y:0.##}");
+        }
+
+        // 裁剪弹窗本身：能打开、能确认（默认整张 = 原尺寸矩形），别只测了后台裁剪
+        {
+            var dialogTask = ImageCropDialog.ShowAsync(
+                Root.XamlRoot, image.FullPath, image.NaturalW, image.NaturalH);
+            await Task.Delay(500);
+            var opened = FocusDialog.OpenCount > 0;
+            FocusDialog.Top?.ClickForTest(ContentDialogButton.Primary);
+            var picked = await dialogTask;
+            InkProbe.Log(
+                $"IMG-PROBE crop-dialog opened={opened} " +
+                (picked is { } pr
+                    ? $"rect={pr.X},{pr.Y} {pr.W}x{pr.H} matches={pr.X == 0 && pr.Y == 0 && pr.W == image.NaturalW && pr.H == image.NaturalH}"
+                    : "rect=null"));
+        }
+
         // 元素真的挂上去了吗（不是只改了模型）
         var nodeOk = page.ImageNodes.TryGetValue(image, out var node);
         InkProbe.Log($"IMG-PROBE node present={nodeOk} " +
@@ -6224,10 +6585,17 @@ public sealed partial class MainWindow : Window
             if (restored is not null)
             {
                 const double pad = 30;
-                var l = restored.X - restored.W / 2 - pad;
-                var t = restored.Y - restored.H / 2 - pad;
-                var r = restored.X + restored.W / 2 + pad;
-                var b = restored.Y + restored.H / 2 + pad;
+                double l = double.MaxValue, t = double.MaxValue;
+                double r = double.MinValue, b = double.MinValue;
+                for (var ci = 0; ci < 4; ci++)
+                {
+                    var c = restored.Corner(ci);
+                    l = Math.Min(l, c.X);
+                    t = Math.Min(t, c.Y);
+                    r = Math.Max(r, c.X);
+                    b = Math.Max(b, c.Y);
+                }
+                l -= pad; t -= pad; r += pad; b += pad;
 
                 _lassoPoints.Clear();
                 _lassoPoints.Add(new Point(l, t));
@@ -6239,7 +6607,32 @@ public sealed partial class MainWindow : Window
                 SelectInLasso(reopened);
                 InkProbe.Log($"IMG-PROBE lasso images={_lassoImages.Count} " +
                              $"strokes={_lassoStrokes.Count} box={_lassoBox is not null} " +
-                             $"delBtn={_lassoDeleteButton is not null}");
+                             $"delBtn={_lassoDeleteButton is not null} " +
+                             $"rotHandle={_lassoRotateHandle is not null} " +
+                             $"scaleHandle={_lassoScaleHandle is not null}");
+
+                if (_lassoImages.Count == 1 && _lassoBox is not null)
+                {
+                    var lassoImage = _lassoImages[0];
+                    var angle0 = lassoImage.Angle;
+                    var width0 = lassoImage.W;
+
+                    var bcx = _lassoBoxL + _lassoBox.Width / 2;
+                    var bcy = _lassoBoxT + _lassoBox.Height / 2;
+                    BeginLassoRotate(new Point(bcx, bcy - 100));
+                    _lassoRotateAngle = Math.PI / 6;
+                    ApplyLassoRotate(reopened);
+                    var angle1 = lassoImage.Angle;
+
+                    BeginLassoScale(new Point(_lassoBoxL + _lassoBox.Width,
+                                              _lassoBoxT + _lassoBox.Height));
+                    _lassoScale = 0.5;
+                    ApplyLassoScale(reopened);
+                    var width1 = lassoImage.W;
+
+                    InkProbe.Log($"IMG-PROBE lasso-rotate angle={angle0:0.#}->{angle1:0.#} "
+                                 + $"lasso-scale w={width0:0.#}->{width1:0.#}");
+                }
                 ClearLasso();
             }
         }
@@ -6295,4 +6688,3 @@ public sealed partial class MainWindow : Window
         await dialog.ShowAsync();
     }
 }
-

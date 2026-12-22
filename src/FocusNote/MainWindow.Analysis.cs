@@ -38,13 +38,9 @@ public sealed partial class MainWindow
         AnalysisBoard.Visibility = Visibility.Visible;
         _analysisMode = true;
 
-        // 左栏标一下「当前就在这个板块」，否则点进来后看不出自己在哪儿
-        if (NavAnalysisIcon is not null)
-        {
-            NavAnalysisIcon.Foreground = Res("Accent");
-            NavAnalysisText.Foreground = Res("Accent");
-            NavAnalysisText.FontWeight = FontWeights.SemiBold;
-        }
+        // 左栏标一下「当前就在这个板块」，同时把其余入口的选中态收回
+        SyncBoardNavHighlights();
+        UpdateNavSelection();
 
         RefreshAnalysisUi();
     }
@@ -66,13 +62,7 @@ public sealed partial class MainWindow
 
         AnalysisBoard.Visibility = Visibility.Collapsed;
         _analysisMode = false;
-
-        if (NavAnalysisIcon is not null)
-        {
-            NavAnalysisIcon.Foreground = Res("IconMuted");
-            NavAnalysisText.Foreground = Res("TextPrimary");
-            NavAnalysisText.FontWeight = FontWeights.Normal;
-        }
+        SyncBoardNavHighlights();
     }
 
     // ==================== 列表 ====================

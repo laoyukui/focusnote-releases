@@ -27,9 +27,11 @@ public interface IBatchCard
 
     event Action<NoteEntry>? Open;
     event Action<NoteEntry>? Rename;
+    event Action<NoteEntry>? Tag;
     event Action<NoteEntry>? ChangeCover;
     event Action<NoteEntry>? Move;
     event Action<NoteEntry>? Duplicate;
+    event Action<NoteEntry>? History;
     event Action<NoteEntry>? Trash;
     event Action<NoteEntry>? Restore;
     event Action<NoteEntry>? Delete;

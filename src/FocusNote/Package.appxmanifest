@@ -14,7 +14,7 @@
   <Identity
     Name="46B08C83.63325D4E82AB9"
     Publisher="CN=243886B3-8707-41C1-9A0A-DB10324A61CA"
-    Version="0.9.108.0"
+      Version="1.8.10.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -36,7 +36,7 @@ namespace FocusNote.Views;
 internal sealed class ColorPaletteDialog
 {
     // 0.9.32 修订：编辑页工具栏弹窗整体调小，方阵从 356×164 收到 244×112
-    private const double PadW = 244;
+    private const double PadW = 260;
     private const double PadH = 112;
     private const double HueH = 12;
     private const double BodyW = PadW + 8;       // 252
@@ -59,6 +59,7 @@ internal sealed class ColorPaletteDialog
     // HSV + 不透明度。h: 0~360，s/v/a: 0~1
     private double _h, _s, _v, _a = 1;
     private int _index;
+    private TextBlock? _slotLabel;
 
     private SolidColorBrush _svBase = null!;
     private Ellipse _svRing = null!, _svCore = null!;
@@ -112,9 +113,12 @@ internal sealed class ColorPaletteDialog
 
         var dialog = new FocusDialog
         {
-            Title = "调色盘",
+            Title = "墨色",
             Content = scroller,
             QuickPanel = true,   // 0.9.33：不画 ✓✕，改动实时保存
+            SkipImeTextInput = true,   // Hex 框只输 #RRGGBB，不需要中文输入法；保持贴图标小窗
+            FooterHint = "",
+            StripExplanations = false,
             XamlRoot = root
         };
 
@@ -150,28 +154,20 @@ internal sealed class ColorPaletteDialog
         var body = new StackPanel
         {
             Width = BodyW,
-            Spacing = 7,
-            Padding = new Thickness(2, 0, 2, 4)
+            Spacing = 10,
+            Padding = new Thickness(0)
         };
 
         // ---- 1. 三个色位：选一个来编辑 ----
         var slotRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        slotRow.Children.Add(new TextBlock
-        {
-            Text = "改哪个颜色：",
-            FontSize = 12,
-            Tag = "keep",   // 必要标签，别被小窗的「说明文字清理」误删
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeService.Brush("TextSecondary")
-        });
 
         for (var i = 0; i < 3; i++)
         {
             var slot = i;
             var btn = new Button
             {
-                Width = 28,
-                Height = 28,
+                Width = 30,
+                Height = 30,
                 Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(14),
                 BorderThickness = new Thickness(2),
@@ -180,8 +176,8 @@ internal sealed class ColorPaletteDialog
                 UseSystemFocusVisuals = false,
                 Content = new Ellipse
                 {
-                    Width = 20,
-                    Height = 20,
+                    Width = 22,
+                    Height = 22,
                     Fill = new SolidColorBrush(ParseHex(_dotHex[i]))
                 }
             };
@@ -195,14 +191,16 @@ internal sealed class ColorPaletteDialog
             _slotButtons[i] = btn;
             slotRow.Children.Add(btn);
         }
-
-        slotRow.Children.Add(new TextBlock
+        _slotLabel = new TextBlock
         {
-            Text = "改完立刻用在当前笔上",
-            FontSize = 11,
+            Text = $"当前色位 {_index + 1} / 3",
+            FontSize = 11.5,
             VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
             Foreground = ThemeService.Brush("TextTertiary")
-        });
+        };
+        slotRow.Children.Add(_slotLabel);
+
         body.Children.Add(slotRow);
 
         // ---- 2. 饱和度 / 明度方阵 ----
@@ -302,13 +300,6 @@ internal sealed class ColorPaletteDialog
         hue.PointerCanceled += (_, _) => _hueDown = false;
         body.Children.Add(hue);
 
-        body.Children.Add(new TextBlock
-        {
-            Text = "在方阵里点或拖选浓淡深浅，下面彩条换色相。",
-            FontSize = 10.5,
-            Foreground = ThemeService.Brush("TextTertiary")
-        });
-
         // ---- 4. Hex + 预览 ----
         var row1 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         row1.Children.Add(new TextBlock
@@ -321,7 +312,9 @@ internal sealed class ColorPaletteDialog
         _hexBox = new TextBox
         {
             Width = 92,
-            FontSize = 12,
+            Height = 36,
+            FontSize = 12.5,
+            CornerRadius = new CornerRadius(9),
             Text = "000000",
             FontFamily = new FontFamily("Segoe UI"),
             VerticalAlignment = VerticalAlignment.Center
@@ -331,23 +324,15 @@ internal sealed class ColorPaletteDialog
 
         _preview = new Border
         {
-            Width = 44,
-            Height = 26,
-            CornerRadius = new CornerRadius(7),
+            Width = 132,
+            Height = 36,
+            CornerRadius = new CornerRadius(9),
             BorderThickness = new Thickness(1),
             BorderBrush = ThemeService.Brush("Divider"),
             Background = new SolidColorBrush(Colors.Black),
             Margin = new Thickness(6, 0, 0, 0)
         };
         row1.Children.Add(_preview);
-        row1.Children.Add(new TextBlock
-        {
-            Text = "效果",
-            FontSize = 11,
-            Tag = "keep",   // 短标签，不是说明文字
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeService.Brush("TextSecondary")
-        });
         body.Children.Add(row1);
 
         // ---- 5. 不透明度 ----
@@ -381,33 +366,17 @@ internal sealed class ColorPaletteDialog
         row2.Children.Add(_alphaText);
         body.Children.Add(row2);
 
-        body.Children.Add(new TextBlock
-        {
-            Text = "调淡的颜色会先与白纸混合再写入笔迹；墨迹本身不支持透明。",
-            FontSize = 10.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("TextTertiary")
-        });
-
         // ---- 6. 常用颜色 ----
-        body.Children.Add(new TextBlock
-        {
-            Text = "常用颜色",
-            FontSize = 12,
-            Margin = new Thickness(0, 2, 0, 0),
-            Foreground = ThemeService.Brush("TextSecondary")
-        });
-
         var swatches = new WrapPanel { Width = PadW };
         foreach (var (name, hex) in Presets)
         {
             var swatch = new Button
             {
-                Width = 26,
-                Height = 26,
-                Margin = new Thickness(0, 0, 3, 3),
+                Width = 27,
+                Height = 27,
+                Margin = new Thickness(0, 0, 4, 4),
                 Padding = new Thickness(0),
-                CornerRadius = new CornerRadius(13),
+                CornerRadius = new CornerRadius(7),
                 Background = new SolidColorBrush(ParseHex(hex)),
                 BorderThickness = new Thickness(1),
                 BorderBrush = ThemeService.Brush("Divider"),
@@ -521,6 +490,7 @@ internal sealed class ColorPaletteDialog
         for (var i = 0; i < _slotButtons.Length; i++)
             if (_slotButtons[i] is { } btn)
                 btn.BorderBrush = i == _index ? accent : clear;
+        if (_slotLabel is not null) _slotLabel.Text = $"当前色位 {_index + 1} / 3";
     }
 
     // ==================== 颜色换算 ====================

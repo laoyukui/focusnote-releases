@@ -1,4 +1,4 @@
-﻿using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -20,9 +20,11 @@ public sealed partial class NoteCard : UserControl, IBatchCard
 
     public event Action<NoteEntry>? Open;
     public event Action<NoteEntry>? Rename;
+    public event Action<NoteEntry>? Tag;
     public event Action<NoteEntry>? ChangeCover;
     public event Action<NoteEntry>? Move;
     public event Action<NoteEntry>? Duplicate;
+    public event Action<NoteEntry>? History;
     public event Action<NoteEntry>? Trash;
     public event Action<NoteEntry>? Restore;
     public event Action<NoteEntry>? Delete;
@@ -58,8 +60,12 @@ public sealed partial class NoteCard : UserControl, IBatchCard
         Entry = entry;
 
         TitleText.Text = entry.Title;
-        MetaText.Text = CardText.Meta(entry);
+        MetaText.Text = $"{(entry.IsPdf ? "PDF" : "笔记")} · {CardText.FriendlyDate(entry.UpdatedAt)}";
         ToolTipService.SetToolTip(RootCard, entry.Title);
+        TypeDot.Fill = new SolidColorBrush(entry.IsPdf
+            ? Color.FromArgb(255, 0xD7, 0x95, 0x59)
+            : Color.FromArgb(255, 0x7A, 0x6A, 0xE4));
+        CoverBack.Background = new SolidColorBrush(HomeTint.MatOf(entry.CoverId, entry.Id + "|" + entry.Title));
 
         // 无障碍 / 自动化都用得上：整张卡片对外就是「一本叫 xxx 的笔记」
         AutomationProperties.SetName(RootCard, entry.Title);
@@ -70,8 +76,8 @@ public sealed partial class NoteCard : UserControl, IBatchCard
     }
 
     /// <summary>
-    /// 46×46 的小方块：手选的照片封面优先铺照片；没选照片就铺这本笔记的
-    /// 首页缩略图（0.9.91）；缩略图还没生成时才回落纯色块。
+    /// 46×46 的小方块：手选封面优先（纯色或照片兜底）；只有 CoverId = -1
+    /// 才铺这本笔记的首页缩略图；缩略图还没生成时回落纯色块。
     ///
     /// <para>
     /// 用 Border.Background 而不是塞一个 Image：背景刷子由 Border 自己按
@@ -80,9 +86,16 @@ public sealed partial class NoteCard : UserControl, IBatchCard
     /// </summary>
     private void ApplyCover(NoteEntry entry)
     {
-        if (entry.CoverId >= 0 && CoverPhotos.IsPhoto(entry.CoverId))
+        if (entry.CoverId >= 0)
         {
-            Cover.Background = CoverPhotos.PhotoBrush(entry.CoverId, 138);
+            if (CoverPhotos.IsPhoto(entry.CoverId))
+            {
+                Cover.Background = HomeTint.PhotoBrush(entry.CoverId, 180);
+            }
+            else
+            {
+                Cover.Background = new SolidColorBrush(CoverPicker.TintAt(entry.CoverId));
+            }
             return;
         }
 
@@ -94,10 +107,10 @@ public sealed partial class NoteCard : UserControl, IBatchCard
                 {
                     UriSource = new Uri(path),
 
-                    // 46 DIP 的方块按 3 倍屏解码就够（138 = 46×3），不吃内存
-                    DecodePixelWidth = 138
+                    // 59 DIP 宽的小封面按 3 倍屏解码就够，不吃内存
+                    DecodePixelWidth = 180
                 },
-                Stretch = Stretch.UniformToFill
+                Stretch = Stretch.Uniform
             };
             return;
         }
@@ -105,12 +118,12 @@ public sealed partial class NoteCard : UserControl, IBatchCard
         Cover.Background = new SolidColorBrush(CoverPicker.TintAt(entry.CoverIndex));
     }
 
-    /// <summary>后台补好首页缩略图后换掉这一张卡；选了照片封面的卡不换。</summary>
+    /// <summary>后台补好首页缩略图后换掉这一张卡；任何手选封面的卡都不换。</summary>
     public void SetThumbnail(string path)
     {
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
         if (Entry?.ThumbPath != path) return;
-        if (Entry.CoverId >= 0 && CoverPhotos.IsPhoto(Entry.CoverId)) return;
+        if (Entry.CoverId >= 0) return;
 
         ApplyCover(Entry);
     }
@@ -184,9 +197,11 @@ public sealed partial class NoteCard : UserControl, IBatchCard
         NoteMenu.Show(MoreButton, Entry, new NoteMenu.Actions
         {
             Rename = n => Rename?.Invoke(n),
+            Tag = n => Tag?.Invoke(n),
             ChangeCover = n => ChangeCover?.Invoke(n),
             Move = n => Move?.Invoke(n),
             Duplicate = n => Duplicate?.Invoke(n),
+            History = n => History?.Invoke(n),
             Trash = n => Trash?.Invoke(n),
             Restore = n => Restore?.Invoke(n),
             Delete = n => Delete?.Invoke(n)

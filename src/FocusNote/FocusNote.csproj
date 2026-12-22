@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -31,7 +31,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.9.130</Version>
+    <Version>1.8.16</Version>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <!-- InkCanvas 目前仅在 Windows App SDK 实验通道可用，锁定版本，不做升级 -->
     <NoWarn>$(NoWarn);CS8305</NoWarn>
@@ -43,6 +43,8 @@
     <Content Include="Assets\Fonts\*.ttf" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\HWR\*.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 在线更新的仓库地址：随安装包发出去，改这一个文件就能换源，不用重新编译 -->
+    <Content Include="update-config.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- 首页品牌区图标：从 app.ico 抽出的 256px PNG。直接绑 ico 会被 WIC 解成 16px 帧，糊 -->
     <Content Include="Assets\BrandMark.png" CopyToOutputDirectory="PreserveNewest" />
     <!-- 0.9.9 工具栏 11 枚彩色图标（清晰版透明 PNG）。非打包应用里 ms-appx:///Assets/...
@@ -57,6 +59,9 @@
          原因是字体加载有跨域限制，file:// 页面会被拒（公式全变方框）。 -->
     <Content Include="Assets\katex\*.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\katex\fonts\*.woff2" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 1.2.6 内置图文说明书：一份 PDF，随软件离线发货。
+         非打包应用按 exe 目录解析路径，必须复制到输出目录。 -->
+    <Content Include="Assets\Help\*.pdf" CopyToOutputDirectory="PreserveNewest" />
     <!-- 商店包图标：仅 MSIX 模式纳入（被 Package.appxmanifest 引用）。Inno 流程忽略 -->
     <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\StoreLogo.png" />
     <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\Logo.png" />

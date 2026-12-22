@@ -57,22 +57,30 @@ public sealed partial class MainWindow
         if (PdfOfPage(page) is not { } doc)
             throw new InvalidOperationException("这一页不是 PDF 页。");
 
-        // 这一页插过空白书写区的话，圈选框的 Y 必须先换算回「原始坐标」：
-        // 底图是按原纸高度渲出来的，直接把页面坐标喂给渲染器，取出来的图会整体偏下一截。
-        var baseTop = PageBand.ToBaseY(page.Bands, raw.Top);
-        var baseBottom = PageBand.ToBaseY(page.Bands, raw.Bottom);
+        // 圈选框是「页面坐标」，渲染器要的是「原纸坐标」：
+        //   · 1.1.0 的页面留白：先把 (L, T) 减掉；
+        //   · 老的空白书写区：再按带子的映射压回原纸。
+        // 少做一步取出来的图就整体偏一截（AI 会把题号认错）。
+        var regionX = raw.Left - page.Margin.L;
+        var pageTop0 = raw.Top - page.Margin.T;
+        var pageBottom0 = raw.Bottom - page.Margin.T;
+
+        var baseTop = PageBand.ToBaseY(page.Bands, pageTop0);
+        var baseBottom = PageBand.ToBaseY(page.Bands, pageBottom0);
+
         var mapped = page.Bands.Count == 0
-            ? raw
-            : new Rect(raw.Left, baseTop, raw.Width, Math.Max(8, baseBottom - baseTop));
+            ? new Rect(regionX, pageTop0, raw.Width, raw.Height)
+            : new Rect(regionX, baseTop, raw.Width, Math.Max(8, baseBottom - baseTop));
 
-        // 渲染基准高度也要用原纸高度，不然缩放比例不对
-        var baseH = page.Bands.Count == 0 ? page.H : page.BaseH;
+        // 渲染基准也要用原纸尺寸，不然缩放比例不对
+        var baseW = page.BaseW;
+        var baseH = page.BaseH;
 
-        var region = InflateClamp(mapped, AiCropPad, page.W, baseH);
+        var region = InflateClamp(mapped, AiCropPad, baseW, baseH);
         var pxPerDip = PxPerDipFor(region);
 
         var (w, h) = await RenderPdfRegionPngAsync(
-            doc.FilePath, page.Index, page.W, baseH, region, pxPerDip, outPath);
+            doc.FilePath, page.Index, baseW, baseH, region, pxPerDip, outPath);
 
         InkProbe.Log($"AI-CROP ok page={page.Index} " +
                      $"圈={raw.Left:F0},{raw.Top:F0} {raw.Width:F0}x{raw.Height:F0} " +
@@ -341,8 +349,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// 0.9.84 自检：PDF 页上写过字以后再圈字迹，必须按「墨迹选中」处理，
-    /// 不能整单判成「纸上的区域」只给 AI 解题。
+    /// 0.9.84 自检（1.2.15 改为共存）：PDF 页上写过字以后再圈字，
+    /// AI 解题和墨迹的移动/缩放/旋转必须**同时可用**。
     ///
     /// <para>先借 AI-LASSO 的公用入口打开一篇真实 PDF 笔记，再往第一页塞一条
     /// 临时墨迹、圈住它，核对选中项与手柄。临时墨迹检查完就摘掉，不动存档。</para>
@@ -399,8 +407,11 @@ public sealed partial class MainWindow
             var region = _lassoPdfRegion is { } rg
                 ? $"{rg.Left:F0},{rg.Top:F0} {rg.Width:F0}x{rg.Height:F0}"
                 : "null";
-            var ok = _lassoStrokes.Count > 0 && _lassoPdfRegion is null
-                     && _lassoAiButton is null && _lassoScaleHandle is not null;
+            // 1.2.15：PDF 区域与真内容共存 —— 圈里有墨迹时 AI 解题按钮和
+            // 移动/缩放/旋转手柄必须同时都在，不能二选一。
+            var ok = _lassoStrokes.Count > 0 && _lassoPdfRegion is not null
+                     && _lassoAiButton is not null && _lassoScaleHandle is not null
+                     && _lassoRotateHandle is not null;
 
             InkProbe.Log($"PDF-INK-LASSO {(ok ? "PASS" : "FAIL")} strokes={_lassoStrokes.Count} "
                          + $"region={region} ai={_lassoAiButton is not null} "

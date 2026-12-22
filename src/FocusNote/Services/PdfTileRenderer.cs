@@ -25,7 +25,8 @@ public static class PdfTileRenderer
 {
     private const int FPDFBitmap_BGRA = 4;
 
-    private static readonly object Gate = new();
+    /// <summary>PDFium 全局串行锁；PdfSecuritySanitizer 也用同一把，避免和渲染抢模块状态。</summary>
+    internal static readonly object Gate = new();
 
     private static IntPtr _libModule;
     private static bool _inited;

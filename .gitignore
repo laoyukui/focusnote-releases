@@ -15,6 +15,14 @@
 *.appxbundle
 *.nupkg
 
+# ===== 本地发布副本与打包中间目录（非源码，体积数百 MB）=====
+/src/FocusNote/publish*/
+/_msix_build/
+
+# ===== 设计稿、预览截图与截图用样例（本地素材，不进仓库）=====
+/design/
+/samples/
+
 # ===== Python =====
 __pycache__/
 *.pyc

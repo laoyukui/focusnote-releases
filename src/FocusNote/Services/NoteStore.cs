@@ -21,11 +21,15 @@ namespace FocusNote.Services;
 ///
 /// 版本 5 起每页再多一段胶带对象（0.9.29）。同样是几十字节的几何 JSON：
 /// 胶带只是盖在墨迹上的一块贴纸，掀开之后底下的笔迹原样还在。
+///
+/// 版本 7 起每页再多一段「页面留白」（1.1.0）：四条边的 DIP + 留白区的纸型。
+/// 老文件（v6 及以前）读进来就是四边为 0，页面和以前一模一样。
 /// </summary>
 public static class NoteStore
 {
     private const uint Magic = 0x464E5431; // "FNT1"
-    private const int Version = 6;
+    private const int Version = 7;
+    private const int Version6 = 6;
     private const int Version5 = 5;
     private const int Version4 = 4;
     private const int Version3 = 3;
@@ -47,6 +51,12 @@ public static class NoteStore
 
         /// <summary>每页插入的空白带（v6）。v1~v5 读进来是空表。</summary>
         public List<List<PageBand>> Bands { get; } = [];
+
+        /// <summary>每页的四边留白（v7）。v1~v6 读进来是全 0。</summary>
+        public List<PageMargin> Margins { get; } = [];
+
+        /// <summary>每页留白区的纸型（v7）。v1~v6 读进来是空白。</summary>
+        public List<string> MarginPapers { get; } = [];
 
         public int Count => Pages.Count;
     }
@@ -87,7 +97,9 @@ public static class NoteStore
                             IReadOnlyList<List<ImageObject>>? images = null,
                             IReadOnlyList<List<StoredLayer>>? layers = null,
                             IReadOnlyList<List<TapeObject>>? tapes = null,
-                            IReadOnlyList<List<PageBand>>? bands = null)
+                            IReadOnlyList<List<PageBand>>? bands = null,
+                            IReadOnlyList<PageMargin>? margins = null,
+                            IReadOnlyList<string>? marginPapers = null)
     {
         var target = PathFor(noteId);
         var temp = target + ".tmp";
@@ -139,6 +151,16 @@ public static class NoteStore
                     writer.Write(band.At);
                     writer.Write(band.H);
                 }
+
+                // 页面留白（v7）：四条边的 DIP + 留白区纸型
+                var margin = margins is not null && i < margins.Count ? margins[i] : PageMargin.None;
+                writer.Write(margin.L);
+                writer.Write(margin.T);
+                writer.Write(margin.R);
+                writer.Write(margin.B);
+                writer.Write(marginPapers is not null && i < marginPapers.Count
+                    ? marginPapers[i]
+                    : PaperKind.Blank);
             }
         }
 
@@ -176,7 +198,8 @@ public static class NoteStore
             if (reader.ReadUInt32() != Magic) return null;
 
             var version = reader.ReadInt32();
-            if (version is not (Version or Version5 or Version4 or Version3 or Version2 or Version1)) return null;
+            if (version is not (Version or Version6 or Version5 or Version4 or Version3 or Version2 or Version1))
+                return null;
 
             var count = reader.ReadInt32();
 
@@ -240,6 +263,8 @@ public static class NoteStore
                     file.Images.Add([]);
                     file.Tapes.Add([]);
                     file.Bands.Add([]);
+                    file.Margins.Add(PageMargin.None);
+                    file.MarginPapers.Add(PaperKind.Blank);
                     continue;
                 }
 
@@ -255,6 +280,8 @@ public static class NoteStore
                     file.Images.Add([]);
                     file.Tapes.Add([]);
                     file.Bands.Add([]);
+                    file.Margins.Add(PageMargin.None);
+                    file.MarginPapers.Add(PaperKind.Blank);
                     continue;
                 }
 
@@ -269,6 +296,8 @@ public static class NoteStore
                 {
                     file.Tapes.Add([]);
                     file.Bands.Add([]);
+                    file.Margins.Add(PageMargin.None);
+                    file.MarginPapers.Add(PaperKind.Blank);
                     continue;
                 }
 
@@ -279,9 +308,11 @@ public static class NoteStore
                     ? TapeStore.Deserialize(reader.ReadBytes(tapeLength))
                     : []);
 
-                if (version < Version)
+                if (version < Version6)
                 {
                     file.Bands.Add([]);
+                    file.Margins.Add(PageMargin.None);
+                    file.MarginPapers.Add(PaperKind.Blank);
                     continue;
                 }
 
@@ -293,6 +324,25 @@ public static class NoteStore
                     bands.Add(new PageBand { At = reader.ReadDouble(), H = reader.ReadDouble() });
 
                 file.Bands.Add(bands);
+
+                // ---- 页面留白（v7）----
+                if (version < Version)
+                {
+                    file.Margins.Add(PageMargin.None);
+                    file.MarginPapers.Add(PaperKind.Blank);
+                    continue;
+                }
+
+                file.Margins.Add(new PageMargin
+                {
+                    L = reader.ReadDouble(),
+                    T = reader.ReadDouble(),
+                    R = reader.ReadDouble(),
+                    B = reader.ReadDouble()
+                }.Clamped());
+
+                var marginPaper = reader.ReadString();
+                file.MarginPapers.Add(PaperKind.CleanMargin(marginPaper));
             }
 
             return file;

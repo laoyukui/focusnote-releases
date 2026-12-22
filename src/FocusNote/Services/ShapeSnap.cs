@@ -137,6 +137,122 @@ public sealed class SnapShape
             Dashed = Dashed
         };
     }
+
+    /// <summary>
+    /// 三角形拖动某一个顶点：另外两个顶点不动，重新算质心。
+    /// 三角形三个角的角度由新的三点决定，UI 直接按返回的形状刷新标注。
+    /// </summary>
+    public SnapShape WithVertex(int index, Point p)
+    {
+        if (Kind is not SnapKind.Triangle || index < 0 || index >= Vertices.Count) return this;
+
+        var pts = new List<Point>(Vertices) { [index] = p };
+        return new SnapShape
+        {
+            Kind = Kind,
+            Closed = Closed,
+            C = new Point((pts[0].X + pts[1].X + pts[2].X) / 3,
+                          (pts[0].Y + pts[1].Y + pts[2].Y) / 3),
+            Vertices = pts,
+            Dashed = Dashed
+        };
+    }
+
+    /// <summary>
+    /// 矩形拖动某一个角：对角固定，保持旋转角不变，只改两条边。
+    /// 拖过对角时会翻面；半宽/半高有下限，防止塌成一条线。
+    /// </summary>
+    public SnapShape ResizedFromCorner(int corner, Point p)
+    {
+        if (Kind is not SnapKind.Rect || corner is < 0 or > 3) return this;
+
+        const double minHalf = 12;   // 和 MainWindow.Snap 的 SnapMinSize/2 对齐
+
+        var ux = new Point(Math.Cos(Angle), Math.Sin(Angle));
+        var uy = new Point(-Math.Sin(Angle), Math.Cos(Angle));
+
+        var dx = p.X - C.X;
+        var dy = p.Y - C.Y;
+        var u = dx * ux.X + dy * ux.Y;
+        var v = dx * uy.X + dy * uy.Y;
+
+        // 0=左上(-,-) 1=右上(+,-) 2=右下(+,+) 3=左下(-,+)
+        var sx = corner is 1 or 2 ? 1 : -1;
+        var sy = corner is 2 or 3 ? 1 : -1;
+
+        // 对角在「以原中心为原点」的局部坐标里固定不动
+        var fu = -sx * Rx;
+        var fv = -sy * Ry;
+
+        var du = u - fu;
+        var dv = v - fv;
+        if (Math.Abs(du) < minHalf * 2)
+            du = (du == 0 ? sx : Math.Sign(du)) * minHalf * 2;
+        if (Math.Abs(dv) < minHalf * 2)
+            dv = (dv == 0 ? sy : Math.Sign(dv)) * minHalf * 2;
+
+        var u2 = fu + du;
+        var v2 = fv + dv;
+
+        var cu = (fu + u2) / 2;
+        var cv = (fv + v2) / 2;
+        var center = new Point(C.X + cu * ux.X + cv * uy.X,
+                               C.Y + cu * ux.Y + cv * uy.Y);
+
+        return new SnapShape
+        {
+            Kind = Kind,
+            Closed = Closed,
+            C = center,
+            Rx = Math.Abs(du) / 2,
+            Ry = Math.Abs(dv) / 2,
+            Angle = Angle,
+            Dashed = Dashed
+        };
+    }
+
+    /// <summary>
+    /// 绕中心旋转（弧度，顺时针为正）。矩形改 Angle；三角形旋转三个顶点。
+    /// 椭圆的旋转不在本功能范围内，原样返回。
+    /// </summary>
+    public SnapShape Rotated(double delta)
+    {
+        if (Kind is not (SnapKind.Rect or SnapKind.Triangle)) return this;
+
+        if (Kind == SnapKind.Rect)
+        {
+            return new SnapShape
+            {
+                Kind = Kind,
+                Closed = Closed,
+                C = C,
+                Rx = Rx,
+                Ry = Ry,
+                Angle = Angle + delta,
+                Dashed = Dashed
+            };
+        }
+
+        var c = Math.Cos(delta);
+        var s = Math.Sin(delta);
+        var pts = new List<Point>(Vertices.Count);
+        foreach (var p in Vertices)
+        {
+            var dx = p.X - C.X;
+            var dy = p.Y - C.Y;
+            pts.Add(new Point(C.X + dx * c - dy * s,
+                              C.Y + dx * s + dy * c));
+        }
+
+        return new SnapShape
+        {
+            Kind = Kind,
+            Closed = Closed,
+            C = C,
+            Vertices = pts,
+            Dashed = Dashed
+        };
+    }
 }
 
 /// <summary>一笔成型认出来的形状。</summary>
@@ -175,6 +291,12 @@ public static class ShapeSnap
     /// <summary>直线：最大偏离 / 弦长。</summary>
     private const double LineMaxDeviation = 0.045;
 
+    /// <summary>
+    /// 明确按住确认过的一笔，直线判据可以更宽容：用户已经用停顿表达了「我要变直」。
+    /// 手写笔在玻璃上常见的抖动常常超过 4.5% 的严格阈值。
+    /// </summary>
+    private const double HoldLineMaxDeviation = 0.12;
+
     /// <summary>直线的最短长度（DIP）。</summary>
     private const double MinLineLength = 28;
 
@@ -196,7 +318,7 @@ public static class ShapeSnap
     // ==================== 对外入口 ====================
 
     /// <summary>认一笔。认不出返回 null。点集是页内坐标（DIP）。</summary>
-    public static SnapShape? Recognize(IReadOnlyList<Point> raw)
+    public static SnapShape? Recognize(IReadOnlyList<Point> raw, bool holdConfirmed = false)
     {
         var pts = Clean(raw);
         if (pts.Count < 3) return null;
@@ -218,7 +340,8 @@ public static class ShapeSnap
         SnapShape? best = null;
         var bestError = double.MaxValue;
 
-        if (!closed) TryLine(pts, diag, ref best, ref bestError);
+        if (!closed) TryLine(pts, diag, holdConfirmed ? HoldLineMaxDeviation : LineMaxDeviation,
+            ref best, ref bestError);
 
         if (closed && bounds.Width * bounds.Height > MinClosedArea)
         {
@@ -231,7 +354,8 @@ public static class ShapeSnap
 
     // ==================== 直线 ====================
 
-    private static void TryLine(List<Point> pts, double diag, ref SnapShape? best, ref double bestError)
+    private static void TryLine(List<Point> pts, double diag, double maxDeviation,
+        ref SnapShape? best, ref double bestError)
     {
         var a = pts[0];
         var b = pts[^1];
@@ -240,7 +364,7 @@ public static class ShapeSnap
 
         var dev = MaxDeviationFromChord(pts, a, b);
         var error = dev / chord;
-        if (error > LineMaxDeviation || error >= bestError) return;
+        if (error > maxDeviation || error >= bestError) return;
 
         // 端点用最小二乘投到弦上：手画的线两头常带一点回勾，直接取首末点会短一截
         var dir = Normalize(new Point(b.X - a.X, b.Y - a.Y));
@@ -778,6 +902,64 @@ public static class ShapeSnap
         {
             new(200, 400), new(240, 340), new(280, 400), new(320, 340), new(360, 400)
         }, 1.2), SnapKind.None);
+
+        // ---- 手柄几何：拖三角形顶点 / 拖矩形角 / 旋转 ----
+        void CheckCond(string name, bool ok, string? detail = null)
+        {
+            if (!ok) fails++;
+            sb.AppendLine($"{(ok ? "PASS" : "FAIL")} {name}{(detail is null ? "" : "  " + detail)}");
+        }
+
+        static double Dist(Point a, Point b) =>
+            Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
+
+        var tri0 = new SnapShape
+        {
+            Kind = SnapKind.Triangle,
+            Closed = true,
+            C = new Point(100, 100),
+            Vertices = [new Point(40, 120), new Point(160, 120), new Point(100, 20)]
+        };
+        var triMoved = tri0.WithVertex(2, new Point(110, 30));
+        CheckCond("三角形拖顶点：另外两点不动",
+            triMoved.Vertices[0] == tri0.Vertices[0]
+            && triMoved.Vertices[1] == tri0.Vertices[1]
+            && triMoved.Vertices[2] == new Point(110, 30));
+        CheckCond("三角形拖顶点：质心重算",
+            Math.Abs(triMoved.C.X - (triMoved.Vertices[0].X + triMoved.Vertices[1].X + triMoved.Vertices[2].X) / 3) < 1e-3
+            && Math.Abs(triMoved.C.Y - (triMoved.Vertices[0].Y + triMoved.Vertices[1].Y + triMoved.Vertices[2].Y) / 3) < 1e-3);
+
+        var triRot = tri0.Rotated(Math.PI / 2);
+        var triRotOk = true;
+        for (var i = 0; i < 3; i++)
+            if (Math.Abs(Dist(triRot.Vertices[i], tri0.C) - Dist(tri0.Vertices[i], tri0.C)) > 1e-6)
+                triRotOk = false;
+        CheckCond("三角形旋转：顶点绕质心等距", triRotOk);
+
+        var rect0 = new SnapShape
+        {
+            Kind = SnapKind.Rect,
+            Closed = true,
+            C = new Point(100, 100),
+            Rx = 60,
+            Ry = 40,
+            Angle = 0.4
+        };
+        var rectRot = rect0.Rotated(Math.PI / 2);
+        CheckCond("矩形旋转：中心/半轴不变，角度累加",
+            rectRot.C == rect0.C && rectRot.Rx == rect0.Rx && rectRot.Ry == rect0.Ry
+            && Math.Abs(rectRot.Angle - (rect0.Angle + Math.PI / 2)) < 1e-9);
+
+        var rectCorners0 = rect0.Outline();
+        var dragTo = new Point(rectCorners0[2].X + 20, rectCorners0[2].Y + 30);
+        var rectResized = rect0.ResizedFromCorner(2, dragTo);
+        var rectCorners1 = rectResized.Outline();
+        CheckCond("矩形拖右下角：对角固定",
+            Dist(rectCorners1[0], rectCorners0[0]) < 0.5, $"delta={Dist(rectCorners1[0], rectCorners0[0]):F2}");
+        CheckCond("矩形拖右下角：拖动角落到鼠标点",
+            Dist(rectCorners1[2], dragTo) < 0.5, $"delta={Dist(rectCorners1[2], dragTo):F2}");
+        CheckCond("矩形拖角：旋转角不变",
+            Math.Abs(rectResized.Angle - rect0.Angle) < 1e-9);
 
         sb.AppendLine(fails == 0 ? "SNAP-PROBE ALL PASS" : $"SNAP-PROBE {fails} FAIL");
         return sb.ToString();

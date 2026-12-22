@@ -1,4 +1,4 @@
-﻿using System.IO.Compression;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -443,17 +443,34 @@ public static class BackupService
             using (var zip = ZipFile.Open(temp, ZipArchiveMode.Create))
             {
                 // personal-glyphs.json 是用户一笔一笔教出来的字形记忆，属于资产，跟着备份走
-                foreach (var name in new[] { "index.json", "folders.json", "settings.json", "personal-glyphs.json" })
+                foreach (var name in new[] { "index.json", "folders.json", "folder-colors.json", "settings.json", "personal-glyphs.json" })
                 {
                     var path = Path.Combine(root, name);
                     if (File.Exists(path)) zip.CreateEntryFromFile(path, name, CompressionLevel.Optimal);
                 }
+
+                // 1.2.5：文件夹排序迁移哨兵也跟着走 —— 否则从 1.2.5 备份还原后，
+                // folders.json 里明明是用户调好的顺序，哨兵却丢了，迁移会重跑把它按名字覆盖。
+                var orderStamp = Path.Combine(root, ".folder-order-v1250");
+                if (File.Exists(orderStamp))
+                    zip.CreateEntryFromFile(orderStamp, ".folder-order-v1250", CompressionLevel.Optimal);
 
                 // 试卷索引：体积只有几 KB，但少了它整库还原之后试卷全都看不见
                 // （PDF 还在磁盘上，却没人知道它们属于哪个学期哪场考试）
                 var examIndex = Path.Combine(root, "exams.json");
                 if (File.Exists(examIndex))
                     zip.CreateEntryFromFile(examIndex, "exams.json", CompressionLevel.Optimal);
+
+                // 班级名单也是用户资产（RosterStore 的注释已经写明应与备份同行）。
+                var roster = Path.Combine(root, "roster.json");
+                if (File.Exists(roster))
+                    zip.CreateEntryFromFile(roster, "roster.json", CompressionLevel.Optimal);
+
+                // 课件索引：课件本体是外部文件、只存绝对路径，但索引丢了仍要重新添加一遍。
+                var coursewareIndex = Path.Combine(root, "courseware", "index.json");
+                if (File.Exists(coursewareIndex))
+                    zip.CreateEntryFromFile(coursewareIndex, "courseware/index.json",
+                        CompressionLevel.Optimal);
 
                 // 试卷分析报告：老师改过分之后是资产，丢了要重新花 Key 分析一遍
                 var analysisDir = Path.Combine(root, "exam-analysis");
@@ -665,6 +682,8 @@ public static class BackupService
         var root = lib.RootDir;
 
         var staging = Path.Combine(Path.GetTempPath(), "focusnote-restore-" + Guid.NewGuid().ToString("N")[..8]);
+        string? safety = null;
+        var safetyReady = false;
 
         try
         {
@@ -684,34 +703,17 @@ public static class BackupService
             // ---- 安全副本：还原是不可逆操作，当前库必须先留一份
             // 只带笔记数据（1MB 级）。PDF 原件几百兆，而还原默认也不碰 pdfs 目录；
             // 只有用户明确「连 PDF 一起还原」时才把 pdfs 也留底。
-            var safety = Path.Combine(
+            safety = Path.Combine(
                 Path.GetDirectoryName(root.TrimEnd('\\')) ?? root,
                 "restore-safety-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
 
             var result = new RestoreResult { NoteCount = manifest.NoteCount, SafetyDir = safety };
             CopyDir(root, safety, includePdf);
+            safetyReady = true;
 
             progress?.Report((0, 3, "正在备份当前数据"));
 
-            // ---- index / folders 直接覆盖（先写临时再换，避免中途断电留下半个索引）
-            progress?.Report((1, 3, "正在还原笔记索引"));
-            ReplaceFile(Path.Combine(staging, "index.json"), Path.Combine(root, "index.json"));
-
-            var stagingFolders = Path.Combine(staging, "folders.json");
-            if (File.Exists(stagingFolders))
-                ReplaceFile(stagingFolders, Path.Combine(root, "folders.json"));
-
-            var stagingExams = Path.Combine(staging, "exams.json");
-            if (File.Exists(stagingExams))
-                ReplaceFile(stagingExams, Path.Combine(root, "exams.json"));
-
-            // 个人字形记忆跟笔记走（settings.json 是本机偏好，故意不还原）
-            var stagingGlyphs = Path.Combine(staging, "personal-glyphs.json");
-            if (File.Exists(stagingGlyphs))
-            {
-                ReplaceFile(stagingGlyphs, Path.Combine(root, "personal-glyphs.json"));
-                PersonalGlyphs.Load(force: true);
-            }
+            progress?.Report((1, 3, "正在还原笔记数据"));
 
             // 试卷分析报告：先清空现有目录再拷，否则还原旧包后新报告会变成孤儿
             var stagingAnalysis = Path.Combine(staging, "exam-analysis");
@@ -815,6 +817,44 @@ public static class BackupService
                 }
             }
 
+            // ---- 名单与课件索引：老备份里没有这两项时保留本地现状。
+            // 先写数据文件，索引/清单最后切换；中途失败由下方 catch 从安全副本回滚。
+            var stagingRoster = Path.Combine(staging, "roster.json");
+            if (File.Exists(stagingRoster))
+                ReplaceFile(stagingRoster, Path.Combine(root, "roster.json"));
+
+            var stagingCourseware = Path.Combine(staging, "courseware", "index.json");
+            if (File.Exists(stagingCourseware))
+                ReplaceFile(stagingCourseware, Path.Combine(root, "courseware", "index.json"));
+
+            // 索引最后写：哪怕中途断电，也别让 index.json 先指向还没换好的文件。
+            ReplaceFile(Path.Combine(staging, "index.json"), Path.Combine(root, "index.json"));
+
+            var stagingFolders = Path.Combine(staging, "folders.json");
+            if (File.Exists(stagingFolders))
+                ReplaceFile(stagingFolders, Path.Combine(root, "folders.json"));
+
+            var stagingFolderColors = Path.Combine(staging, "folder-colors.json");
+            if (File.Exists(stagingFolderColors))
+                ReplaceFile(stagingFolderColors, Path.Combine(root, "folder-colors.json"));
+
+            // 1.2.5：排序哨兵和 folders.json 一起还原，保住用户调好的顺序
+            var stagingOrderStamp = Path.Combine(staging, ".folder-order-v1250");
+            if (File.Exists(stagingOrderStamp))
+                ReplaceFile(stagingOrderStamp, Path.Combine(root, ".folder-order-v1250"));
+
+            var stagingExams = Path.Combine(staging, "exams.json");
+            if (File.Exists(stagingExams))
+                ReplaceFile(stagingExams, Path.Combine(root, "exams.json"));
+
+            // 个人字形记忆跟笔记走（settings.json 是本机偏好，故意不还原）
+            var stagingGlyphs = Path.Combine(staging, "personal-glyphs.json");
+            if (File.Exists(stagingGlyphs))
+            {
+                ReplaceFile(stagingGlyphs, Path.Combine(root, "personal-glyphs.json"));
+                PersonalGlyphs.Load(force: true);
+            }
+
             // ---- 统计缺哪些 PDF：换电脑 + 只备份笔记数据时必然出现
             foreach (var note in manifest.Notes)
             {
@@ -827,6 +867,17 @@ public static class BackupService
 
             progress?.Report((3, 3, "还原完成"));
             return result;
+        }
+        catch
+        {
+            // 还原已经动了磁盘：能回滚就自动回到安全副本，别把用户留在半套数据上。
+            if (safetyReady && safety is not null)
+            {
+                try { CopyDir(safety, root, includePdf); }
+                catch { /* 回滚失败至少保留 safety 目录供手工恢复 */ }
+            }
+
+            throw;
         }
         finally
         {

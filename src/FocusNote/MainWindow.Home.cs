@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -54,10 +54,18 @@ public sealed partial class MainWindow
 
         var notes = NoteLibrary.Current.Notes;
 
+        CountAll.Text = notes.Count(n => !n.Trashed && !n.IsExam).ToString();
         CountUnfiled.Text = notes.Count(n => !n.Trashed && !n.IsExam && n.Folder.Length == 0).ToString();
         CountUntagged.Text = notes.Count(n => !n.Trashed && !n.IsExam && n.Tags.Count == 0).ToString();
         CountTrash.Text = notes.Count(n => n.Trashed).ToString();
         CountExams.Text = ExamStore.Papers.Count.ToString();
+
+        // 1.3.0：分类胶囊上的数量（始终按全库统计，不跟着搜索/标签变）
+        TabCountAll.Text = notes.Count(n => !n.Trashed && !n.IsExam).ToString();
+        TabCountNotes.Text = notes.Count(n => !n.Trashed && !n.IsExam && n.Kind == NoteKind.Note).ToString();
+        TabCountPdf.Text = notes.Count(n => !n.Trashed && !n.IsExam && n.Kind == NoteKind.Pdf).ToString();
+
+        UpdateHomeChrome();
 
         InkProbe.Log("refresh: folders");
         BuildFolderSection();
@@ -67,6 +75,7 @@ public sealed partial class MainWindow
 
         InkProbe.Log("refresh: nav");
         UpdateNavSelection();
+        SyncBoardNavHighlights();
 
         InkProbe.Log("refresh: cards");
         RebuildCards();
@@ -74,6 +83,228 @@ public sealed partial class MainWindow
         InkProbe.Log("refresh: done");
 
         ClearStartupFocus();
+    }
+
+    /// <summary>
+    /// 试卷分析 / HTML 课件这两个独立板块的选中色是代码赋值的；主题一键切换时
+    /// 不会自动重取色，所以这里按当前主题和板块开关重新刷一遍，避免深色下字变黑。
+    /// </summary>
+    private void SyncBoardNavHighlights()
+    {
+        if (NavAnalysisText is not null && NavAnalysisIcon is not null)
+        {
+            NavAnalysisText.Foreground = Res(_analysisMode ? "HomeSideAccent" : "HomeSideTextSoft");
+            NavAnalysisIcon.Foreground = Res(_analysisMode ? "HomeSideAccent" : "HomeSideMuted");
+            NavAnalysis.Background = _analysisMode ? Res("HomeSideActiveBg") : null;
+        }
+
+        if (NavCoursewareText is not null && NavCoursewareIcon is not null)
+        {
+            NavCoursewareText.Foreground = Res(_coursewareMode ? "HomeSideAccent" : "HomeSideTextSoft");
+            NavCoursewareIcon.Foreground = Res(_coursewareMode ? "HomeSideAccent" : "HomeSideMuted");
+            NavCourseware.Background = _coursewareMode ? Res("HomeSideActiveBg") : null;
+        }
+    }
+
+    /// <summary>刷新首页顶栏和侧栏底部的状态：版本号。</summary>
+    private void UpdateHomeChrome()
+    {
+        if (HomeVersionText is not null)
+        {
+            var version = typeof(App).Assembly.GetName().Version;
+            HomeVersionText.Text = version is null ? "" : "v" + version.ToString(3);
+        }
+
+    }
+
+    /// <summary>
+    /// 顶栏搜索框居中：不写死宽度，按可用空间在 160~470 之间收缩，
+    /// 窄窗口时也不会顶到最右边的系统窗口按钮。
+    /// </summary>
+    private void SyncHomeSearchWidth()
+    {
+        if (SearchShell is null || HomeTopSearchLayer is null) return;
+
+        var available = HomeTopSearchLayer.ActualWidth;
+        if (available <= 0) return;
+
+        var width = Math.Clamp(available, 180, 328);
+        if (Math.Abs(SearchShell.Width - width) > 0.5)
+            SearchShell.Width = width;
+    }
+
+    /// <summary>窗口变窄时让搜索框先收窄，把位置留给标题和主按钮；很窄时收起搜索。</summary>
+    private void HomeBody_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (HomeTopSearchLayer is null) return;
+        var width = e.NewSize.Width;
+        if (width <= 0) return;
+
+        if (width < 640)
+        {
+            HomeTopSearchLayer.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        HomeTopSearchLayer.Visibility = Visibility.Visible;
+        var desired = Math.Clamp(width - 470, 190, 328);
+        if (Math.Abs(HomeTopSearchLayer.Width - desired) > 0.5)
+            HomeTopSearchLayer.Width = desired;
+        SyncHomeSearchWidth();
+    }
+
+    /// <summary>页头：当前筛选下的笔记数量与最近编辑时间。</summary>
+    private void UpdateHomeHeader()
+    {
+        if (HomeCountText is null || HomeSubtitle is null) return;
+
+        var matched = NoteLibrary.Current.Notes
+            .Where(n => Matches(n, includeSubfolders: true))
+            .ToList();
+
+        HomeCountText.Text = matched.Count + " 篇";
+
+        var latest = matched.Count > 0 ? matched.Max(n => n.UpdatedAt) : (DateTime?)null;
+        var when = latest is null ? "" : CardText.FriendlyDate(latest.Value);
+        var query = _searchText.Trim();
+        if (query.Length > 0)
+        {
+            HomeSubtitle.Text = matched.Count > 0
+                ? $"找到 {matched.Count} 份与“{query}”相关的资料"
+                : "没有找到相关资料，换个关键词试试";
+        }
+        else if (_kindFilter is not null)
+        {
+            var kind = _kindFilter == NoteKind.Note ? "笔记" : "PDF";
+            HomeSubtitle.Text = latest is null
+                ? $"这里还没有 {kind} 资料"
+                : $"{matched.Count} 份{kind} · 最近编辑 {when}";
+        }
+        else if (_filter == HomeFilter.All)
+        {
+            HomeSubtitle.Text = latest is null
+                ? "还没有笔记，点右上角「新建笔记」开始"
+                : $"{matched.Count} 份资料 · 最近编辑 {when}";
+        }
+        else if (_filter == HomeFilter.Folder)
+        {
+            HomeSubtitle.Text = latest is null
+                ? "这个文件夹还是空的"
+                : $"{matched.Count} 份资料 · 最近编辑 {when}";
+        }
+        else if (_filter == HomeFilter.Unfiled)
+        {
+            HomeSubtitle.Text = $"{matched.Count} 份资料，等待放进合适的文件夹";
+        }
+        else if (_filter == HomeFilter.Untagged)
+        {
+            HomeSubtitle.Text = $"{matched.Count} 份资料尚未添加标签";
+        }
+        else if (_filter == HomeFilter.Trash)
+        {
+            HomeSubtitle.Text = matched.Count == 0 ? "回收站是空的" : $"{matched.Count} 份笔记已移入回收站";
+        }
+        else
+        {
+            HomeSubtitle.Text = latest is null
+                ? $"# {_tagFilter} · 还没有相关资料"
+                : $"# {_tagFilter} · {matched.Count} 份资料 · 最近编辑 {when}";
+        }
+        UpdateHomeTitle();
+    }
+
+    private static string HomeGreeting()
+    {
+        var hour = DateTime.Now.Hour;
+        if (hour < 6) return "夜深了";
+        if (hour < 12) return "上午好";
+        if (hour < 18) return "下午好";
+        return "晚上好";
+    }
+
+    /// <summary>
+    /// 首页大标题：「{时间段问候}，{欢迎语}」。前半句（夜深了/上午好/下午好/晚上好）始终随时间变，
+    /// 自定义只换后半句，留空用「欢迎回来」。
+    /// </summary>
+    private static string HomeHeadline()
+    {
+        var tail = AppSettings.HomeGreetingCustom;
+        if (string.IsNullOrWhiteSpace(tail)) tail = "欢迎回来";
+        return $"{HomeGreeting()}，{tail}";
+    }
+
+    private static string HomeTodayLine()
+    {
+        var now = DateTime.Now;
+        var weekday = now.DayOfWeek switch
+        {
+            DayOfWeek.Monday => "星期一",
+            DayOfWeek.Tuesday => "星期二",
+            DayOfWeek.Wednesday => "星期三",
+            DayOfWeek.Thursday => "星期四",
+            DayOfWeek.Friday => "星期五",
+            DayOfWeek.Saturday => "星期六",
+            _ => "星期日"
+        };
+        return $"{now.Month}月{now.Day}日 · {weekday}";
+    }
+
+    /// <summary>标题跟随当前层级：全部笔记是随时间变化的问候语，文件夹里露出返回按钮。</summary>
+    private void UpdateHomeTitle()
+    {
+        if (SectionTitle is null || HomeBackButton is null || HomeEyebrow is null) return;
+
+        var inFolder = _filter == HomeFilter.Folder && _folderFilter.Length > 0;
+        HomeBackButton.Visibility = inFolder && _searchText.Length == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        var scope = _filter switch
+        {
+            HomeFilter.Folder when _folderFilter.Length > 0 => _folderFilter.Replace("/", " / "),
+            HomeFilter.Unfiled => "未分类",
+            HomeFilter.Untagged => "未标签",
+            HomeFilter.Trash => "回收站",
+            HomeFilter.Tag when _tagFilter.Length > 0 => "# " + _tagFilter,
+            _ => ""
+        };
+
+        if (_searchText.Length > 0)
+        {
+            HomeEyebrow.Text = scope.Length > 0 ? $"资料库 / {scope} / 搜索" : "资料库 / 搜索";
+            SectionTitle.Text = "搜索结果";
+            return;
+        }
+
+        if (inFolder)
+        {
+            HomeEyebrow.Text = "资料库 / " + scope;
+            SectionTitle.Text = NoteLibrary.NameOf(_folderFilter);
+            return;
+        }
+
+        if (_filter == HomeFilter.All)
+        {
+            HomeEyebrow.Text = HomeTodayLine();
+            SectionTitle.Text = HomeHeadline();
+            return;
+        }
+
+        HomeEyebrow.Text = "资料库 / " + scope;
+        SectionTitle.Text = _filter switch
+        {
+            HomeFilter.Unfiled => "未分类",
+            HomeFilter.Untagged => "未标签",
+            HomeFilter.Trash => "回收站",
+            HomeFilter.Tag when _tagFilter.Length > 0 => "# " + _tagFilter,
+            _ => "全部笔记"
+        };
+    }
+
+    private void HomeBack_Click(object sender, RoutedEventArgs e)
+    {
+        if (_filter == HomeFilter.Folder && _folderFilter.Length > 0)
+            NavigateToFolder(NoteLibrary.ParentOf(_folderFilter));
     }
 
     /// <summary>左栏里被折叠起来的文件夹路径。0.9.78 起落盘（AppSettings.CollapsedFolders），
@@ -89,24 +320,41 @@ public sealed partial class MainWindow
     /// <summary>文件夹的弹出菜单。必须留着引用，否则可能在显示前就被回收。</summary>
     private MenuFlyout? _folderMenu;
 
+    /// <summary>首页「排序」的弹出菜单（同样必须留引用）。</summary>
+    private MenuFlyout? _homeSortMenu;
+
+    /// <summary>侧栏「新建笔记」菜单（新建 / 导入 PDF）。</summary>
+    private MenuFlyout? _navNewNoteMenu;
+
+    /// <summary>当前卡片区第一格的「新建」入口；批量选择时先把它们藏起来。</summary>
+    private Views.NewNoteCard? _newNoteCard;
+    private Views.NewNoteRow? _newNoteRow;
+
+    /// <summary>「继续上次」主卡；只在默认首页的封面视图出现。</summary>
+    private Views.HomeResumeCard? _resumeCard;
+
+    /// <summary>左栏使用的 UI 字体（与右侧卡片标题一致，见 Tokens.xaml）。</summary>
+    private static FontFamily SidebarFace =>
+        (FontFamily)Application.Current.Resources["SidebarFont"];
+
     private void BuildFolderSection()
     {
         FolderSection.Children.Clear();
 
-        // 按路径排序天然就是「父在前、子紧随」，因为子路径都以父路径开头
-        var all = NoteLibrary.Current.Folders
-            .OrderBy(f => f, StringComparer.CurrentCulture)
-            .ToList();
+        // 1.2.5：按 Folders 里存的顺序渲染。这个顺序由「文件夹菜单 → 上移/下移」调整，
+        // 落盘在 folders.json，重启后照旧。NoteLibrary.MoveFolder 保证父永远在子前面。
+        var all = NoteLibrary.Current.Folders.ToList();
 
         if (all.Count == 0)
         {
             FolderSection.Children.Add(new TextBlock
             {
                 Text = "暂无文件夹，点右上角 + 新建",
-                FontSize = 12.5,
+                FontFamily = SidebarFace,
+                FontSize = 13.5,
                 Foreground = Res("TextTertiary"),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(34, 4, 12, 4)
+                Margin = new Thickness(34, 6, 12, 6)
             });
             return;
         }
@@ -151,174 +399,241 @@ public sealed partial class MainWindow
             .Any(f => NoteLibrary.ParentOf(f) == path);
         var collapsed = _collapsedFolders.Contains(path);
         var selected = _filter == HomeFilter.Folder && _folderFilter == path;
+        var isRootLevel = depth == 0;
+        var count = CountInFolder(path);
 
-        var row = new Grid { Height = 40, Tag = path };
+        var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        var row = new Grid
+        {
+            Height = isRootLevel ? 36 : 32,
+            Tag = path,
+            Background = transparent
+        };
 
         var bg = new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Background = selected ? Res("AccentSoft") : new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            CornerRadius = new CornerRadius(isRootLevel ? 9 : 8),
+            Background = selected ? Res("HomeSideActiveBg") : transparent
         };
         row.Children.Add(bg);
 
+        if (selected)
+        {
+            row.Children.Add(new Border
+            {
+                Width = 3,
+                Height = isRootLevel ? 16 : 14,
+                CornerRadius = new CornerRadius(2),
+                Background = Res("HomeSideAccent"),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            });
+        }
+
+        if (!isRootLevel)
+        {
+            // 子文件夹左侧的一条细树干，提醒它们属于上面那一夹
+            row.Children.Add(new Border
+            {
+                Width = 1,
+                Background = Res("HomeSideDivider"),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Margin = new Thickness(17 + (depth - 1) * 14, 0, 0, 0),
+                IsHitTestVisible = false
+            });
+        }
+
         var content = new Grid
         {
-            Padding = new Thickness(4 + Math.Min(depth, 6) * 13, 0, 4, 0)
+            Padding = new Thickness(isRootLevel ? 2 : 30 + (depth - 1) * 14, 0, 4, 0)
         };
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
         row.Children.Add(content);
 
-        // 折叠箭头：没有子文件夹时不画，但位置留出来保证同级对齐
-        var arrowText = new TextBlock
-        {
-            Text = collapsed ? "\u25B8" : "\u25BE",
-            FontSize = 11,
-            FontFamily = new FontFamily("Segoe UI"),
-            Foreground = Res("IconMuted"),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        TextBlock label;
+        TextBlock counter;
 
-        var arrow = new Button
+        if (isRootLevel)
         {
-            Width = 20,
-            Height = 30,
-            Padding = new Thickness(0),
-            MinWidth = 0,
-            MinHeight = 0,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            BorderThickness = new Thickness(0),
-            Content = arrowText,
-            IsTabStop = false,
-            Visibility = hasChildren ? Visibility.Visible : Visibility.Collapsed
-        };
-        arrow.Click += (_, _) =>
-        {
-            if (!_collapsedFolders.Remove(path)) _collapsedFolders.Add(path);
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // 0.9.78：折叠/展开状态要落盘，下次开软件保持原样（否则一重启全展开）
-            AppSettings.SetCollapsedFolders(_collapsedFolders);
-
-            // 不能在点击回调里直接重建：那会把正在处理事件的这行元素从树上摘掉，
-            // WinUI 3 在收尾时会踩到已释放的对象，表现为无日志的即时退出。
-            DispatcherQueue.TryEnqueue(BuildFolderSection);
-        };
-        arrow.Tapped += (_, e) => e.Handled = true;   // 同 more：别让点击冒泡到行
-        Grid.SetColumn(arrow, 0);
-        content.Children.Add(arrow);
-
-        var icon = new FontIcon
-        {
-            Glyph = "\uF419",
-            FontSize = 15,
-            FontFamily = IconFace,
-            Foreground = Res(selected ? "Accent" : "IconMuted"),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(icon, 1);
-        content.Children.Add(icon);
-
-        var label = new TextBlock
-        {
-            Text = NoteLibrary.NameOf(path),
-            // 0.6.1：与侧栏其他板块（未分类 / 未标签 / 回收站）一致，都用 15。
-            // 选中态用 Bold 而不是 SemiBold：微软雅黑没有 SemiBold 这一档，
-            // DirectWrite 的模拟粗体是偏移复制，笔画密的文件夹名会看着像重影。
-            FontSize = 15,
-            Foreground = Res("TextPrimary"),
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            FontWeight = selected
-                ? Microsoft.UI.Text.FontWeights.Bold
-                : Microsoft.UI.Text.FontWeights.Normal
-        };
-        Grid.SetColumn(label, 2);
-        content.Children.Add(label);
-
-        var counter = new TextBlock
-        {
-            Text = CountInFolder(path).ToString(),
-            FontSize = 12.5,
-            Foreground = Res("TextTertiary"),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 4, 0)
-        };
-        Grid.SetColumn(counter, 3);
-        content.Children.Add(counter);
-
-        var more = new Button
-        {
-            Width = 30,
-            Height = 30,
-            Padding = new Thickness(0),
-            MinWidth = 0,
-            MinHeight = 0,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            BorderThickness = new Thickness(0),
-            Content = new FontIcon
+            var arrow = new Button
             {
-                Glyph = "\uE825",
-                FontSize = 14,
+                Width = 22,
+                Height = 28,
+                MinWidth = 0,
+                MinHeight = 0,
+                Padding = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = transparent,
+                Style = (Style)Application.Current.Resources["HomeSideIconButton"],
+                IsTabStop = false,
+                Visibility = hasChildren ? Visibility.Visible : Visibility.Collapsed,
+                Content = new TextBlock
+                {
+                    Text = collapsed ? "\u25B8" : "\u25BE",
+                    FontSize = 12,
+                    FontFamily = new FontFamily("Segoe UI Symbol"),
+                    Foreground = Res("HomeSideDim"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            arrow.Click += (_, _) =>
+            {
+                if (!_collapsedFolders.Remove(path)) _collapsedFolders.Add(path);
+                AppSettings.SetCollapsedFolders(_collapsedFolders);
+                DispatcherQueue.TryEnqueue(BuildFolderSection);
+            };
+            arrow.Tapped += (_, e) => e.Handled = true;
+            Grid.SetColumn(arrow, 0);
+            content.Children.Add(arrow);
+
+            var folderColor = FolderColors.Find(NoteLibrary.Current.GetFolderColorKey(path)).Color;
+            var icon = new FontIcon
+            {
+                Glyph = "\uF419",
+                FontSize = 17,
                 FontFamily = IconFace,
-                Foreground = Res("IconMuted")
-            },
-            IsTabStop = false
-        };
-        AutomationProperties.SetName(more, "文件夹操作");
+                Foreground = new SolidColorBrush(folderColor),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(icon, 1);
+            content.Children.Add(icon);
 
-        // 点按钮时 Tapped 会从按钮冒泡到整行；行的处理会重建 FolderSection，
-        // 把这个按钮从树上摘掉——正在显示的菜单会被立刻关掉，
-        // 表现就是「点三个点没反应」（UIA Invoke 不走路由事件，所以之前没测出来）。
-        // 在按钮上拦掉 Tapped，不让它冒到行上。
-        more.Tapped += (_, e) => e.Handled = true;
+            label = new TextBlock
+            {
+                Text = NoteLibrary.NameOf(path),
+                FontFamily = SidebarFace,
+                FontSize = 13.2,
+                FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = Res(selected ? "HomeSideText" : "HomeSideTextSoft"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(label, 2);
+            content.Children.Add(label);
 
-        more.Click += (_, _) =>
+            counter = new TextBlock
+            {
+                Text = count > 0 ? count.ToString() : "",
+                FontSize = 11.5,
+                Foreground = Res(selected ? "HomeSideAccent" : "HomeSideDim"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(counter, 3);
+            content.Children.Add(counter);
+        }
+        else
         {
-            InkProbe.Log($"folder menu click {path}");
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Flyout 必须留一个强引用：局部变量在方法返回后可能被回收，
-            // 回收掉的话菜单弹不出来，且不报任何错。
-            _folderMenu = BuildFolderMenu(path);
-            InkProbe.Log($"folder menu built items={_folderMenu.Items.Count}");
-            _folderMenu.ShowAt(more);
-            InkProbe.Log("folder menu shown");
-        };
-        Grid.SetColumn(more, 4);
-        content.Children.Add(more);
+            label = new TextBlock
+            {
+                Text = NoteLibrary.NameOf(path),
+                FontFamily = SidebarFace,
+                FontSize = 12.6,
+                FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = Res(selected ? "HomeSideText" : "HomeSideMuted"),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                CharacterSpacing = 15
+            };
+            Grid.SetColumn(label, 0);
+            content.Children.Add(label);
 
-        // hover 只做装饰，触屏用户不依赖它；真正可点的是整行
+            counter = new TextBlock
+            {
+                Text = count > 0 ? count.ToString() : "",
+                FontSize = 11.5,
+                Foreground = Res(selected ? "HomeSideAccent" : "HomeSideDim"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 5, 0)
+            };
+            Grid.SetColumn(counter, 1);
+            content.Children.Add(counter);
+        }
+
+        row.ContextFlyout = BuildFolderMenu(path);
+        ToolTipService.SetToolTip(row, $"{NoteLibrary.NameOf(path)} · 右键或长按管理");
+
         row.PointerEntered += (_, _) =>
         {
-            if (_filter == HomeFilter.Folder && _folderFilter == path) return;
-            bg.Background = Res("HoverBg");
+            if (!selected) bg.Background = Res("HomeSideHoverBg");
         };
         row.PointerExited += (_, _) =>
         {
-            var isOn = _filter == HomeFilter.Folder && _folderFilter == path;
-            bg.Background = isOn
-                ? Res("AccentSoft")
-                : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            bg.Background = selected ? Res("HomeSideActiveBg") : transparent;
         };
 
         row.Tapped += (_, e) =>
         {
             e.Handled = true;
-
-            // 同上：重建会 Clear 掉这一行，必须等这次事件走完再做
+            // 重建会 Clear 掉这一行，等这次事件走完再导航
             DispatcherQueue.TryEnqueue(() => NavigateToFolder(path));
         };
 
         return row;
     }
 
+    /// <summary>某一层里 path 是否还能往上/往下挪（决定菜单项要不要置灰）。</summary>
+    private static bool CanMoveFolder(string path, bool up)
+    {
+        var parent = NoteLibrary.ParentOf(path);
+        var siblings = NoteLibrary.Current.Folders
+            .Where(f => NoteLibrary.ParentOf(f) == parent).ToList();
+        var i = siblings.IndexOf(path);
+        return i >= 0 && (up ? i > 0 : i < siblings.Count - 1);
+    }
+
+    /// <summary>
+    /// 文件夹菜单「上移 / 下移」。改完整个左栏 + 卡片区一起重建；
+    /// 重建会 Clear 掉当前行，所以排进队列等这次点击收尾后再做（同上，防闪退）。
+    /// </summary>
+    private void ReorderFolderFromMenu(string path, bool up)
+    {
+        InkProbe.Log($"FOLDER-ORDER menu click {(up ? "up" : "down")} {path} can={CanMoveFolder(path, up)}");
+        if (!NoteLibrary.Current.MoveFolder(path, up)) return;
+        DispatcherQueue.TryEnqueue(RefreshLibraryUi);
+    }
+
+    /// <summary>左栏文件夹行「⋯」菜单里的排序两项。</summary>
+    private void AddFolderOrderMenuItems(MenuFlyout flyout, string path)
+    {
+        var up = new MenuFlyoutItem
+        {
+            Text = "上移",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0),
+            IsEnabled = CanMoveFolder(path, up: true)
+        };
+        up.Click += (_, _) => ReorderFolderFromMenu(path, up: true);
+        flyout.Items.Add(up);
+
+        var down = new MenuFlyoutItem
+        {
+            Text = "下移",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0),
+            IsEnabled = CanMoveFolder(path, up: false)
+        };
+        down.Click += (_, _) => ReorderFolderFromMenu(path, up: false);
+        flyout.Items.Add(down);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+    }
+
     private MenuFlyout BuildFolderMenu(string path)
     {
         var flyout = new MenuFlyout();
+        AddFolderOrderMenuItems(flyout, path);
 
         var add = new MenuFlyoutItem
         {
@@ -338,6 +653,29 @@ public sealed partial class MainWindow
         rename.Click += (_, _) => _ = RenameFolderAsync(path);
         flyout.Items.Add(rename);
 
+        var colorMenu = new MenuFlyoutSubItem { Text = "文件夹颜色" };
+        var currentColor = NoteLibrary.Current.GetFolderColorKey(path);
+        foreach (var option in FolderColors.Palette)
+        {
+            var colorItem = new MenuFlyoutItem
+            {
+                Text = (string.Equals(option.Key, currentColor, StringComparison.OrdinalIgnoreCase) ? "✓ " : "")
+                       + option.Name,
+                MinHeight = 40,
+                Padding = new Thickness(12, 0, 24, 0),
+                Icon = new FontIcon
+                {
+                    Glyph = "\u25CF",
+                    FontFamily = new FontFamily("Segoe UI Symbol"),
+                    Foreground = new SolidColorBrush(option.Color)
+                }
+            };
+            var key = option.Key;
+            colorItem.Click += (_, _) => SetFolderColor(path, key);
+            colorMenu.Items.Add(colorItem);
+        }
+        flyout.Items.Add(colorMenu);
+
         var remove = new MenuFlyoutItem
         {
             Text = "删除文件夹",
@@ -351,21 +689,97 @@ public sealed partial class MainWindow
         return flyout;
     }
 
+    private void SetFolderColor(string path, string key)
+    {
+        NoteLibrary.Current.SetFolderColor(path, key);
+        DispatcherQueue.TryEnqueue(RefreshLibraryUi);
+    }
+
     /// <summary>统一的小输入框对话框。返回 null 表示用户取消或输入为空。</summary>
-    private async Task<string?> PromptTextAsync(string title, string initial, string placeholder)
+    private async Task<string?> PromptTextAsync(string title, string initial, string placeholder,
+        string subtitle = "", string hint = "", string info = "", string primary = "确定")
     {
         var box = new TextBox
         {
             Text = initial,
             PlaceholderText = placeholder,
-            SelectionStart = initial.Length
+            SelectionStart = initial.Length,
+            MinHeight = 42,
+            FontSize = 14,
+            CornerRadius = new CornerRadius(10),
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
+        var countText = new TextBlock
+        {
+            Text = $"{initial.Length} / 60",
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        box.TextChanged += (_, _) => countText.Text = $"{box.Text.Length} / 60";
+
+        var labelRow = new Grid();
+        labelRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        labelRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        labelRow.Children.Add(new TextBlock
+        {
+            Text = placeholder,
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextSecondary"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        Grid.SetColumn(countText, 1);
+        labelRow.Children.Add(countText);
+
+        var body = new StackPanel { Width = 406, Spacing = 6 };
+        body.Children.Add(labelRow);
+        body.Children.Add(box);
+        if (!string.IsNullOrEmpty(hint))
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = hint,
+                FontSize = 11.5,
+                Foreground = Res("TextTertiary"),
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
+        if (!string.IsNullOrEmpty(info))
+        {
+            var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            noteRow.Children.Add(new TextBlock
+            {
+                Text = "ⓘ",
+                FontFamily = new FontFamily("Segoe UI Symbol"),
+                FontSize = 14,
+                Foreground = Res("Accent"),
+                VerticalAlignment = VerticalAlignment.Top
+            });
+            noteRow.Children.Add(new TextBlock
+            {
+                Text = info,
+                FontSize = 12,
+                Foreground = Res("TextSecondary"),
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 360
+            });
+            body.Children.Add(new Border
+            {
+                Margin = new Thickness(0, 6, 0, 0),
+                Padding = new Thickness(11, 10, 11, 10),
+                CornerRadius = new CornerRadius(11),
+                Background = Res("AccentFaint"),
+                Child = noteRow
+            });
+        }
 
         var dialog = new FocusDialog
         {
             Title = title,
-            Content = box,
-            PrimaryButtonText = "确定",
+            Subtitle = subtitle,
+            Content = body,
+            PrimaryButtonText = primary,
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot
@@ -378,6 +792,125 @@ public sealed partial class MainWindow
 
         var text = box.Text.Trim();
         return text.Length == 0 ? null : text;
+    }
+
+    // ==================== 弹窗系统 2.0：确认框 / 危险确认共用件 ====================
+
+    /// <summary>危险确认里的「对象卡片」：图标 + 名称 + 一行元信息。</summary>
+    private Border ConfirmItemCard(string title, string meta, string glyph = "\uF56C")
+    {
+        var icon = new FontIcon
+        {
+            Glyph = glyph,
+            FontFamily = IconFace,
+            FontSize = 17,
+            Foreground = Res("AccentDeep"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var iconHost = new Border
+        {
+            Width = 38,
+            Height = 38,
+            CornerRadius = new CornerRadius(10),
+            Background = Res("AccentSoft"),
+            Child = icon
+        };
+        var texts = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary"),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        if (!string.IsNullOrEmpty(meta))
+        {
+            texts.Children.Add(new TextBlock
+            {
+                Text = meta,
+                FontSize = 11.5,
+                Foreground = Res("TextTertiary"),
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(iconHost);
+        Grid.SetColumn(texts, 1);
+        grid.Children.Add(texts);
+        return new Border
+        {
+            Padding = new Thickness(10, 10, 12, 10),
+            CornerRadius = new CornerRadius(12),
+            Background = Res("HoverBg"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Child = grid
+        };
+    }
+
+    /// <summary>危险提示条：浅红底 + 感叹号 + 「删除后无法恢复。」加粗。</summary>
+    private Border ConfirmDangerNote(string bold, string rest)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        row.Children.Add(new TextBlock
+        {
+            Text = "⚠",
+            FontFamily = new FontFamily("Segoe UI Symbol"),
+            FontSize = 14,
+            Foreground = Res("DangerSoftText"),
+            VerticalAlignment = VerticalAlignment.Top
+        });
+        var text = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = Res("DangerSoftText"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 344
+        };
+        text.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+        {
+            Text = bold,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        });
+        text.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = rest });
+        row.Children.Add(text);
+        return new Border
+        {
+            Padding = new Thickness(11, 10, 11, 10),
+            CornerRadius = new CornerRadius(11),
+            Background = Res("DangerSoftBg"),
+            Child = row
+        };
+    }
+
+    private StackPanel ConfirmBody(string title, string meta, string glyph, string bold, string rest)
+    {
+        var panel = new StackPanel { Width = 386, Spacing = 12 };
+        panel.Children.Add(ConfirmItemCard(title, meta, glyph));
+        panel.Children.Add(ConfirmDangerNote(bold, rest));
+        return panel;
+    }
+
+    private async Task<bool> ShowDangerConfirmAsync(string title, FrameworkElement content,
+        string primaryText, string footerHint = "")
+    {
+        var dialog = new FocusDialog
+        {
+            Title = title,
+            Content = content,
+            PrimaryButtonText = primaryText,
+            PrimaryButtonIcon = "\uF34D",
+            FooterHint = footerHint,
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Root.XamlRoot
+        };
+        StyleDialog(dialog);
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
     private async void NewFolder_Click(object sender, RoutedEventArgs e)
@@ -441,19 +974,37 @@ public sealed partial class MainWindow
 
     private async Task DeleteFolderAsync(string path)
     {
-        var dialog = new FocusDialog
+        var folderNotes = NoteLibrary.Current.Notes
+            .Count(n => n.Folder == path || n.Folder.StartsWith(path + "/", StringComparison.Ordinal));
+        var subFolders = NoteLibrary.Current.Folders
+            .Count(f => f.StartsWith(path + "/", StringComparison.Ordinal));
+        var folderBody = new StackPanel { Width = 386, Spacing = 12 };
+        folderBody.Children.Add(ConfirmItemCard(path.Replace("/", " / "),
+            $"{folderNotes} 篇笔记 · {subFolders} 个子文件夹", "\uF419"));
+        var folderMsg = new TextBlock
         {
-            Title = "删除文件夹",
-            Content = $"「{NoteLibrary.NameOf(path)}」和它下面的子文件夹都会被删除。"
-                      + "里面的笔记会移到上一级，不会丢失。",
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Root.XamlRoot
+            FontSize = 13,
+            Foreground = Res("TextSecondary"),
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = 21
         };
-
-        StyleDialog(dialog);
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        folderMsg.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "删除后，" });
+        folderMsg.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+        {
+            Text = "文件夹和子文件夹",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary")
+        });
+        folderMsg.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "会被移除；里面的笔记会移到上一级目录，" });
+        folderMsg.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+        {
+            Text = "不会丢失",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary")
+        });
+        folderMsg.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "。" });
+        folderBody.Children.Add(folderMsg);
+        if (!await ShowDangerConfirmAsync("删除文件夹", folderBody, "删除文件夹")) return;
 
         NoteLibrary.Current.DeleteFolder(path);
 
@@ -482,37 +1033,48 @@ public sealed partial class MainWindow
     {
         TagSection.Children.Clear();
 
-        var tags = NoteLibrary.Current.Notes
-            .Where(n => !n.Trashed)
-            .SelectMany(n => n.Tags)
-            .GroupBy(t => t)
-            .OrderBy(g => g.Key, StringComparer.CurrentCulture)
-            .ToList();
+        var tags = NoteLibrary.Current.GetTagUsage();
 
-        TagHint.Visibility = tags.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        TagHint.Visibility = Visibility.Collapsed; // 空的「暂无标签」小字会把标签区顶到折叠线下面；入口本身已写在「标签 +」标题行
 
-        foreach (var group in tags)
-            TagSection.Children.Add(BuildSideItem(
-                "# " + group.Key, $"tag:{group.Key}", group.Count(), indent: 30));
+        foreach (var (name, count) in tags)
+            TagSection.Children.Add(BuildTagChip(name, count, TagColorOf(name)));
     }
 
-    /// <summary>左栏的文件夹 / 标签行，结构和 NavItem 一致，只是缩进更深。</summary>
-    private Button BuildSideItem(string text, string tag, int count, double indent)
+    /// <summary>标签芯片的圆点颜色（只做区分，不承载语义）。</summary>
+    private static readonly Color[] TagDotColors =
+    [
+        Color.FromArgb(0xFF, 0x62, 0x56, 0xE8),
+        Color.FromArgb(0xFF, 0x0E, 0x9B, 0xB5),
+        Color.FromArgb(0xFF, 0xE0, 0x8A, 0x3C),
+        Color.FromArgb(0xFF, 0x3E, 0x8E, 0x5B),
+        Color.FromArgb(0xFF, 0xD9, 0x50, 0x43)
+    ];
+
+    /// <summary>标签颜色按名称稳定生成，增删其它标签时不会整片变色。</summary>
+    private static Color TagColorOf(string tag)
     {
-        var icon = new FontIcon
+        uint hash = 2166136261;
+        foreach (var ch in tag)
         {
-            Glyph = tag.StartsWith("tag:", StringComparison.Ordinal) ? "\uF77D" : "\uF419",
-            FontSize = 16,
-            FontFamily = IconFace,
-            Foreground = Res("IconMuted"),
-            HorizontalAlignment = HorizontalAlignment.Left
-        };
+            hash ^= ch;
+            hash *= 16777619;
+        }
+        return TagDotColors[(int)(hash % (uint)TagDotColors.Length)];
+    }
+
+    /// <summary>左栏的标签芯片（1.3.0）：点一下按标签筛选笔记。</summary>
+    private Button BuildTagChip(string tag, int count, Color dotColor)
+    {
+        var selected = _filter == HomeFilter.Tag
+                       && string.Equals(_tagFilter, tag, StringComparison.OrdinalIgnoreCase);
 
         var label = new TextBlock
         {
-            Text = text,
-            FontSize = 12.5,
-            Foreground = Res("TextPrimary"),
+            Text = "#" + tag,
+            FontFamily = SidebarFace,
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -520,30 +1082,66 @@ public sealed partial class MainWindow
         var counter = new TextBlock
         {
             Text = count.ToString(),
-            FontSize = 11.5,
-            Foreground = Res("TextTertiary")
+            FontSize = 10.5,
+            Foreground = Res("HomeSideDim"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(5, 0, 0, 0)
         };
 
         var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(icon, 0);
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var dot = new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = new SolidColorBrush(dotColor),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 5, 0)
+        };
+        Grid.SetColumn(dot, 0);
         Grid.SetColumn(label, 1);
         Grid.SetColumn(counter, 2);
-        grid.Children.Add(icon);
+        grid.Children.Add(dot);
         grid.Children.Add(label);
         grid.Children.Add(counter);
 
         var button = new Button
         {
-            Style = (Style)Application.Current.Resources["NavItem"],
-            Padding = new Thickness(indent, 0, 12, 0),
-            Height = 38,
-            Tag = tag,
+            Style = (Style)Application.Current.Resources["HomeTagChipButton"],
+            Background = selected ? Res("HomeSideActiveBg") : Res("HomeSideHoverBg"),
+            BorderBrush = selected ? Res("HomeSideAccent") : new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Foreground = selected ? Res("HomeSideAccent") : Res("HomeSideMuted"),
+            Tag = "tag:" + tag,
             Content = grid
         };
         button.Click += Nav_Click;
+        AutomationProperties.SetName(button, "#" + tag);
+        label.Foreground = selected ? Res("HomeSideAccent") : Res("HomeSideMuted");
+
+        var menu = new MenuFlyout();
+        var rename = new MenuFlyoutItem
+        {
+            Text = "重命名标签…",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0)
+        };
+        rename.Click += (_, _) => _ = RenameTagAsync(tag);
+        menu.Items.Add(rename);
+
+        var delete = new MenuFlyoutItem
+        {
+            Text = "删除标签",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0),
+            Foreground = Res("DangerText")
+        };
+        delete.Click += (_, _) => _ = DeleteTagAsync(tag);
+        menu.Items.Add(delete);
+        button.ContextFlyout = menu;
+        ToolTipService.SetToolTip(button, $"#{tag} · 右键或长按可重命名 / 删除");
         return button;
     }
 
@@ -567,8 +1165,11 @@ public sealed partial class MainWindow
         }
         else if (tag.StartsWith("tag:", StringComparison.Ordinal))
         {
-            // 标签筛选下一版再接，先只把标题指过去
-            return;
+            // 1.3.0：标签筛选接上了（此前只改标题、卡片不变）
+            _filter = HomeFilter.Tag;
+            _tagFilter = tag["tag:".Length..];
+            _folderFilter = "";
+            SectionTitle.Text = "# " + _tagFilter;
         }
         else
         {
@@ -597,7 +1198,6 @@ public sealed partial class MainWindow
 
     private void UpdateNavSelection()
     {
-        var accentSoft = Res("AccentSoft");
         var accents = new List<(Button Btn, string Tag)>
         {
             (NavAll, "all"), (NavUnfiled, "unfiled"),
@@ -606,17 +1206,43 @@ public sealed partial class MainWindow
 
         foreach (var (btn, tag) in accents)
         {
-            var selected = tag switch
+            var selected = !_analysisMode && !_coursewareMode && tag switch
             {
                 "unfiled" => _filter == HomeFilter.Unfiled,
                 "untagged" => _filter == HomeFilter.Untagged,
                 "trash" => _filter == HomeFilter.Trash,
                 _ => _filter == HomeFilter.All
             };
-            btn.Background = selected ? accentSoft : null;
+            btn.Background = selected ? Res("HomeSideActiveBg") : null;
+            ApplyNavItemForeground(btn, selected);
         }
 
         // 文件夹行的选中态在 BuildFolderRow 里按当前筛选算，这里不用再管
+    }
+
+    /// <summary>导航项选中时图标和文字一起换成主色（图标 / 计数也一起照顾到）。</summary>
+    private void ApplyNavItemForeground(Button button, bool selected)
+    {
+        if (button.Content is not Grid grid) return;
+        var minor = button.Name is "NavUnfiled" or "NavUntagged" or "NavTrash";
+
+        foreach (var child in grid.Children)
+        {
+            switch (child)
+            {
+                case Border { Tag: "active-mark" } mark:
+                    mark.Opacity = selected ? 1 : 0;
+                    break;
+                case FontIcon icon:
+                    icon.Foreground = Res(selected ? "HomeSideAccent" : "HomeSideMuted");
+                    break;
+                case TextBlock text:
+                    text.Foreground = text.FontSize < 14
+                        ? Res(selected ? "HomeSideAccent" : "HomeSideDim")
+                        : Res(selected ? "HomeSideText" : (minor ? "HomeSideMuted" : "HomeSideTextSoft"));
+                    break;
+            }
+        }
     }
 
     /// <summary>
@@ -646,15 +1272,25 @@ public sealed partial class MainWindow
 
         if (_kindFilter is not null && entry.Kind != _kindFilter) return false;
 
-        // 搜索框有关键字时，标题命中才显示
-        if (_searchText.Length > 0
-            && entry.Title.IndexOf(_searchText, StringComparison.OrdinalIgnoreCase) < 0)
-            return false;
+        // 搜索同时匹配标题、标签和文件夹（标签允许输入 #物理 或 物理）
+        if (_searchText.Length > 0)
+        {
+            var query = _searchText.Trim();
+            var tagQuery = query.TrimStart('#');
+            var hit = entry.Title.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                      || (tagQuery.Length > 0 && entry.Tags.Any(t =>
+                          t.IndexOf(tagQuery, StringComparison.OrdinalIgnoreCase) >= 0))
+                      || (entry.Folder.Length > 0
+                          && entry.Folder.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (!hit) return false;
+        }
 
         return _filter switch
         {
             HomeFilter.Unfiled => entry.Folder.Length == 0,
             HomeFilter.Untagged => entry.Tags.Count == 0,
+            HomeFilter.Tag => entry.Tags.Any(t =>
+                string.Equals(t, _tagFilter, StringComparison.OrdinalIgnoreCase)),
 
             // 文件夹层里只看「直接放在这一层」的笔记 —— 子文件夹已经是一张卡片了，
             // 把它们里面的文件也摊在这里，就等于回到了改版前的平铺，层级又没了。
@@ -680,8 +1316,24 @@ public sealed partial class MainWindow
 
         // 搜索会换掉整批卡片，批量选择的勾选跟着清掉（否则可能批量删到已看不见的笔记）
         ExitBatchMode();
-        RebuildCards();
+
+        // 每敲一个字就重建整个卡片区太重；等用户停手 160ms 再过滤。
+        if (_searchDebounce is null)
+        {
+            _searchDebounce = DispatcherQueue.CreateTimer();
+            _searchDebounce.Interval = TimeSpan.FromMilliseconds(160);
+            _searchDebounce.IsRepeating = false;
+            _searchDebounce.Tick += (_, _) =>
+            {
+                _searchDebounce?.Stop();
+                RebuildCards();
+            };
+        }
+        _searchDebounce.Stop();
+        _searchDebounce.Start();
     }
+
+    private DispatcherQueueTimer? _searchDebounce;
 
     /// <summary>
     /// 搜索框的聚焦外观放在外层 SearchShell 上：底色从灰调到白、加一圈主色描边。
@@ -693,8 +1345,8 @@ public sealed partial class MainWindow
         // 重建侧栏/卡片时系统会把焦点回填到搜索框，那不是用户想搜东西，别点亮
         if (_suppressSearchFocusVisual) return;
         if (SearchShell is null) return;
-        SearchShell.Background = (Brush)Application.Current.Resources["Surface"];
-        SearchShell.BorderBrush = (Brush)Application.Current.Resources["Accent"];
+        SearchShell.Background = Res("HomeRowHoverBg");
+        SearchShell.BorderBrush = Res("Accent");
     }
 
     private void SearchBox_LostFocus(object sender, RoutedEventArgs e) => ResetSearchShellVisual();
@@ -703,8 +1355,8 @@ public sealed partial class MainWindow
     private void ResetSearchShellVisual()
     {
         if (SearchShell is null) return;
-        SearchShell.Background = (Brush)Application.Current.Resources["HoverBg"];
-        SearchShell.BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        SearchShell.Background = Res("HomeSearchBg");
+        SearchShell.BorderBrush = Res("HomeSearchBorder");
     }
 
     /// <summary>
@@ -755,29 +1407,53 @@ public sealed partial class MainWindow
         RowList.Children.Clear();
         _cardsById.Clear();
         _rowsById.Clear();
+        _newNoteCard = null;
+        _newNoteRow = null;
+        _resumeCard = null;
 
         // 2026-11-23：卡片区上方面包屑已删除，不再重建 PathBar。
 
-        // 网格视图一律用大卡：文件显示首页缩略图，文件夹显示 2×2 拼贴，
-        // 新建入口是同尺寸的虚线卡。「全部笔记」根层也一样，不再混横条卡。
-        // 横条卡只留在列表视图（RowList），那边走紧凑排版。
-        const bool coverStyle = true;
+        var isList = _homeViewIsList;
 
-        // 大卡固定 168 宽（加右边距 16），面板切成固定宽流式
-        CardHost.FixedItemWidth = 184;
+        CardHost.FixedItemWidth = 0;
 
-        // 两个视图建的是两套控件（同一个 UIElement 不能有两个父），
-        // 数据完全一样，只是网格视图最后一层换成封面大卡。
-        var shown = BuildContent(CardHost, _cardsById, coverStyle);
-        BuildContent(RowList, _rowsById, coverStyle: false);
+        // 「继续上次」只出现在封面视图的默认首页（全部笔记 + 最近编辑 + 无搜索 / 分类筛选）。
+        // 优先用最近打开过的笔记；没有记录（或已被删）时退回最近编辑的手写笔记。
+        string? resumeId = null;
+        if (!isList && _homeSort == HomeSort.Recent && _kindFilter is null
+            && _searchText.Length == 0 && _filter == HomeFilter.All)
+        {
+            var pool = NoteLibrary.Current.Notes
+                .Where(n => Matches(n, includeSubfolders: true))
+                .ToList();
+            var resume = PickResumeEntry(pool);
+            if (resume is not null)
+            {
+                var hero = new Views.HomeResumeCard();
+                hero.Bind(resume);
+                hero.Open += e => _ = OpenEntryAsync(e);
+                _resumeCard = hero;
+                resumeId = resume.Id;
+                CardHost.Children.Add(hero);
+            }
+        }
+
+        // 只给当前视图建控件。以前不管显示的是哪套都同时建完网格和列表两套，
+        // 切一次视图/搜索一次就要双倍构建与常驻内存。另一套在真正切过去时懒建。
+        var shown = isList
+            ? BuildContent(RowList, _rowsById, coverStyle: false)
+            : BuildContent(CardHost, _cardsById, coverStyle: true, excludeId: resumeId);
+        _coverViewBuilt = !isList;
+        _listViewBuilt = isList;
+        _homeViewUiStarted = true;
 
         // 空状态提示：文件夹层说「还没有笔记」，搜索结果说「没搜到」
-        _emptyHintShown = shown == 0;
+        _emptyHintShown = shown == 0 && _resumeCard is null;
         EmptyHint.Text = _searchText.Length > 0
-            ? $"没有找到包含「{_searchText}」的笔记"
+            ? $"没有找到包含「{_searchText}」的资料，换个关键词试试"
             : AtFolderLevel
-                ? "这里还没有笔记。点「新建」，或者把已有笔记移进来。"
-                : "还没有笔记。点「新建」开始。";
+                ? "这里还没有笔记。点右上角的「新建笔记」，或者把已有笔记移进来。"
+                : "还没有笔记。点右上角的「新建笔记」开始。";
         EmptyHint.Visibility = _emptyHintShown ? Visibility.Visible : Visibility.Collapsed;
 
         // 卡片/行都是新建的，批量选择态要重新刷一遍（选择的 Id 集合在重建期间是保留的）
@@ -785,10 +1461,30 @@ public sealed partial class MainWindow
 
         // 老库里的 PDF 没有缩略图，慢慢补；补好一张换一张
         _ = SweepThumbnailsAsync();
+
+        UpdateHomeHeader();
+    }
+
+    private static NoteEntry? PickResumeEntry(List<NoteEntry> pool)
+    {
+        if (pool.Count == 0) return null;
+
+        var lastId = AppSettings.LastOpenedId;
+        if (lastId.Length > 0)
+        {
+            var last = pool.FirstOrDefault(n => n.Id == lastId);
+            if (last is not null) return last;
+        }
+
+        // 没有「最近打开」记录时，优先挑最近编辑的手写笔记，而不是扫进来的第一份 PDF。
+        return pool.Where(n => n.Kind == NoteKind.Note)
+                   .OrderByDescending(n => n.UpdatedAt)
+                   .FirstOrDefault()
+               ?? pool.OrderByDescending(n => n.UpdatedAt).FirstOrDefault();
     }
 
     /// <summary>
-    /// 往一个容器里填内容（新建入口 + 文件夹卡 + 笔记卡），返回「有几个真实条目」。
+    /// 往一个容器里填内容（文件夹卡 + 笔记卡），返回「有几个真实条目」。
     ///
     /// <para>
     /// 「全部笔记」根层（非文件夹层）不列文件夹，直接摊开所有笔记的卡片 ——
@@ -797,13 +1493,13 @@ public sealed partial class MainWindow
     /// 子文件夹不在这里出现，要点进去才看得到。
     /// </para>
     /// </summary>
-    private int BuildContent(CardGridPanel host, Dictionary<string, IBatchCard> index, bool coverStyle)
+    private int BuildContent(CardGridPanel host, Dictionary<string, IBatchCard> index,
+        bool coverStyle, string? excludeId = null)
     {
-        // 新建入口永远是第一格。回收站、搜索无结果时也在，用户永远有地方点新建。
-        AddNewEntry(host, coverStyle);
-
         if (!AtFolderLevel)
-            return BuildNoteCards(host, index, includeSubfolders: true, coverStyle);
+        {
+            return BuildNoteCards(host, index, includeSubfolders: true, coverStyle, excludeId);
+        }
 
         var current = CurrentFolder;
         var subfolders = Subfolders(current);
@@ -818,14 +1514,14 @@ public sealed partial class MainWindow
         if (current.Length > 0)
         {
             // 文件夹里直接放着的文件，和子文件夹卡排在一起
-            shown += BuildNoteCards(host, index, includeSubfolders: false, coverStyle);
+            shown += BuildNoteCards(host, index, includeSubfolders: false, coverStyle, excludeId);
             return shown;
         }
 
         if (subfolders.Count == 0)
         {
             // 还没有任何文件夹：直接显示笔记，别让首页空着
-            shown += BuildNoteCards(host, index, includeSubfolders: true, coverStyle);
+            shown += BuildNoteCards(host, index, includeSubfolders: true, coverStyle, excludeId);
         }
         else if (NoteLibrary.Current.Notes.Count(n => !n.Trashed && !n.IsExam && n.Folder.Length == 0) > 0)
         {
@@ -836,30 +1532,32 @@ public sealed partial class MainWindow
         return shown;
     }
 
-    /// <summary>当前层的直接子文件夹，按名字排序。</summary>
-    private static List<string> Subfolders(string path)
-        => NoteLibrary.Current.Folders
-            .Where(f => NoteLibrary.ParentOf(f) == path)
-            .OrderBy(f => NoteLibrary.NameOf(f), StringComparer.CurrentCulture)
-            .ToList();
-
-    /// <summary>「新建」第一格：跟这一层的卡片同尺寸，免得一排下来高低不齐。</summary>
-    private void AddNewEntry(CardGridPanel host, bool coverStyle)
+    /// <summary>卡片区第一格的「新建」：封面视图是虚线卡，列表视图是虚线行。</summary>
+    private void AddNewNoteEntry(CardGridPanel host, bool coverStyle)
     {
         if (coverStyle)
         {
-            var big = new Views.NewCoverCard();
-            big.CreateNote += () => _ = CreateNoteAndOpenAsync();
-            big.ImportPdf += () => _ = PickAndImportPdfAsync();
-            host.Children.Add(big);
-            return;
+            var card = new Views.NewNoteCard();
+            card.NewNote += () => ShowNewNoteMenu(card);
+            _newNoteCard = card;
+            host.Children.Add(card);
         }
-
-        var card = new Views.NewNoteCard();
-        card.CreateNote += () => _ = CreateNoteAndOpenAsync();
-        card.ImportPdf += () => _ = PickAndImportPdfAsync();
-        host.Children.Add(card);
+        else
+        {
+            var row = new Views.NewNoteRow();
+            row.NewNote += () => ShowNewNoteMenu(row);
+            _newNoteRow = row;
+            host.Children.Add(row);
+        }
     }
+
+    /// <summary>
+    /// 当前层的直接子文件夹，按用户在首页调好的顺序（folders.json 里的先后顺序）。
+    /// </summary>
+    private static List<string> Subfolders(string path)
+        => NoteLibrary.Current.Folders
+            .Where(f => NoteLibrary.ParentOf(f) == path)
+            .ToList();
 
     /// <summary>
     /// 一张文件夹卡。缩略图是里面最近更新的最多四本笔记的封面，
@@ -877,7 +1575,9 @@ public sealed partial class MainWindow
 
         var count = inside.Count;
         var latest = count > 0 ? inside.Max(n => n.UpdatedAt) : (DateTime?)null;
-        var covers = inside.OrderByDescending(n => n.UpdatedAt).Take(4).Select(n => n.CoverIndex).ToList();
+        // 拿最近更新的四本笔记本身做 2×2 拼贴：这样每格能正确显示真实封面 / 首页缩略图，
+        // 而不是只看兜底纯色。
+        var samples = inside.OrderByDescending(n => n.UpdatedAt).Take(4).ToList();
 
         // 点卡进下一层。必须排进队列：重建会把这一次点击的卡片从树上摘掉，
         // 在事件回调里直接重建，WinUI 3 收尾时会踩到已释放的对象（无日志闪退）。
@@ -887,10 +1587,14 @@ public sealed partial class MainWindow
             else NavigateToFolder(p);
         });
 
+        // 1.2.5：「未分类」是虚拟卡，不参与排序；真实文件夹按同级位置决定能否上/下移
+        var canUp = path.Length > 0 && CanMoveFolder(path, up: true);
+        var canDown = path.Length > 0 && CanMoveFolder(path, up: false);
+
         if (coverStyle)
         {
             var big = new Views.FolderCoverCard();
-            big.Bind(path, name, count, latest, covers);
+            big.Bind(path, name, count, latest, samples, canUp, canDown);
             big.Open += open;
 
             if (path.Length > 0)
@@ -898,6 +1602,8 @@ public sealed partial class MainWindow
                 big.NewChild += p => _ = CreateSubfolderAsync(p);
                 big.Rename += p => _ = RenameFolderAsync(p);
                 big.Delete += p => _ = DeleteFolderAsync(p);
+                big.MoveUp += p => ReorderFolderFromMenu(p, up: true);
+                big.MoveDown += p => ReorderFolderFromMenu(p, up: false);
             }
 
             host.Children.Add(big);
@@ -905,7 +1611,7 @@ public sealed partial class MainWindow
         }
 
         var card = new Views.FolderCard();
-        card.Bind(path, name, count, latest, covers);
+        card.Bind(path, name, count, latest, samples, canUp, canDown);
         card.Open += open;
 
         // 「未分类」是虚拟文件夹，没有子文件夹 / 改名 / 删除可谈
@@ -914,6 +1620,8 @@ public sealed partial class MainWindow
             card.NewChild += p => _ = CreateSubfolderAsync(p);
             card.Rename += p => _ = RenameFolderAsync(p);
             card.Delete += p => _ = DeleteFolderAsync(p);
+            card.MoveUp += p => ReorderFolderFromMenu(p, up: true);
+            card.MoveDown += p => ReorderFolderFromMenu(p, up: false);
         }
 
         host.Children.Add(card);
@@ -937,23 +1645,41 @@ public sealed partial class MainWindow
         CardGridPanel host,
         Dictionary<string, IBatchCard> index,
         bool includeSubfolders,
-        bool coverStyle)
+        bool coverStyle,
+        string? excludeId = null)
     {
         var items = NoteLibrary.Current.Notes
             .Where(n => Matches(n, includeSubfolders))
-            .OrderByDescending(n => n.UpdatedAt)
             .ToList();
+
+        items = _homeSort switch
+        {
+            HomeSort.Name => items
+                .OrderBy(n => n.Title, StringComparer.CurrentCulture)
+                .ThenByDescending(n => n.UpdatedAt)
+                .ToList(),
+            HomeSort.Created => items
+                .OrderByDescending(n => n.CreatedAt)
+                .ToList(),
+            _ => items
+                .OrderByDescending(n => n.UpdatedAt)
+                .ToList()
+        };
 
         foreach (var entry in items)
         {
+            if (excludeId is not null && entry.Id == excludeId) continue;
+
             IBatchCard card = coverStyle ? new Views.NoteCoverCard() : new NoteCard();
             card.Bind(entry);
 
             card.Open += e => _ = OpenEntryAsync(e);
             card.Rename += OnRenameRequested;
+            card.Tag += OnTagRequested;
             card.ChangeCover += OnChangeCoverRequested;
             card.Move += OnMoveRequested;
             card.Duplicate += OnDuplicateRequested;
+            card.History += OnHistoryRequested;
             card.Trash += OnTrashRequested;
             card.Restore += OnRestoreRequested;
             card.Delete += OnDeleteRequested;
@@ -1008,11 +1734,17 @@ public sealed partial class MainWindow
         HomeScroller?.ChangeView(null, 0, null, disableAnimation: true);
     }
 
-    /// <summary>首页卡片区的卡，按笔记 Id 索引。网格视图最后一层是封面大卡，其余是横条卡。</summary>
+    /// <summary>首页当前显示的卡，按笔记 Id 索引（只建当前那一套视图）。</summary>
     private readonly Dictionary<string, IBatchCard> _cardsById = [];
 
     /// <summary>列表视图的卡（也是横条卡），按笔记 Id 索引。</summary>
     private readonly Dictionary<string, IBatchCard> _rowsById = [];
+
+    /// <summary>当前是不是列表视图，以及两套卡片树各自是否已构建（按需懒建）。</summary>
+    private bool _homeViewIsList;
+    private bool _coverViewBuilt;
+    private bool _listViewBuilt;
+    private bool _homeViewUiStarted;
 
     /// <summary>补缩略图的扫描正在跑，避免搜索/切标签反复触发。</summary>
     private bool _thumbSweepRunning;
@@ -1030,12 +1762,13 @@ public sealed partial class MainWindow
 
         try
         {
-            var pending = CardHost.Children
+            var host = _homeViewIsList ? (Panel)RowList : CardHost;
+            var pending = host.Children
                 .OfType<Views.IBatchCard>()
                 .Select(c => c.Entry)
                 .Where(e => e is not null && (e.ThumbPath is not { } p || !File.Exists(p)))
-                // 选了照片封面的卡根本不看缩略图，别为它白渲染一张
-                .Where(e => !(e!.CoverId >= 0 && Services.CoverPhotos.IsPhoto(e.CoverId)))
+                // 手选封面（纯色或照片）的卡不看缩略图，别为它白渲染一张
+                .Where(e => e!.CoverId < 0)
                 .DistinctBy(e => e!.Id)
                 .Cast<NoteEntry>()
                 .ToList();
@@ -1073,6 +1806,218 @@ public sealed partial class MainWindow
         RebuildCards();
     }
 
+    private async void OnTagRequested(NoteEntry entry) => await EditTagsAsync(entry);
+
+    /// <summary>首页卡片菜单和编辑页标签按钮共用的标签编辑入口。</summary>
+    private async Task EditTagsAsync(NoteEntry entry)
+    {
+        var tags = await Views.TagPicker.ShowAsync(Root.XamlRoot, entry);
+        if (tags is null) return;
+
+        NoteLibrary.Current.SetTags(entry, tags);
+        RefreshLibraryUi();
+        UpdateEditorTagButton();
+    }
+
+    /// <summary>编辑页标签按钮上的文字和提示：显示当前笔记的标签数。</summary>
+    private void UpdateEditorTagButton()
+    {
+        if (EditorTagButton is null || EditorTagCountText is null) return;
+
+        var tags = _active?.Entry.Tags ?? [];
+        EditorTagCountText.Text = tags.Count == 0 ? "标签" : $"标签 {tags.Count}";
+        var tip = tags.Count == 0
+            ? "给当前笔记添加标签"
+            : "当前标签：" + string.Join("、", tags.Select(t => "#" + t));
+        ToolTipService.SetToolTip(EditorTagButton, tip);
+        AutomationProperties.SetName(EditorTagButton,
+            tags.Count == 0 ? "添加标签" : $"编辑标签，当前 {tags.Count} 个");
+    }
+
+    private async void EditorTagButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_active is null) return;
+        await EditTagsAsync(_active.Entry);
+    }
+
+    private async Task RenameTagAsync(string oldTag)
+    {
+        var name = await PromptTextAsync("重命名标签", oldTag, "标签名称");
+        if (name is null) return;
+
+        var target = NoteLibrary.NormalizeTag(name);
+        if (target.Length == 0
+            || string.Equals(target, oldTag, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var exists = NoteLibrary.Current.GetTagUsage()
+            .Any(t => string.Equals(t.Name, target, StringComparison.OrdinalIgnoreCase));
+        if (exists)
+        {
+            var merge = new FocusDialog
+            {
+                Title = "合并标签",
+                Content = $"已经存在「#{target}」。继续会把「#{oldTag}」合并到它里面，笔记不会丢失。",
+                PrimaryButtonText = "合并",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot
+            };
+            StyleDialog(merge);
+            if (await merge.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+
+        var changed = NoteLibrary.Current.RenameTag(oldTag, target);
+        if (changed == 0) return;
+
+        if (_filter == HomeFilter.Tag
+            && string.Equals(_tagFilter, oldTag, StringComparison.OrdinalIgnoreCase))
+        {
+            _tagFilter = target;
+            SectionTitle.Text = "# " + _tagFilter;
+        }
+
+        RefreshLibraryUi();
+        UpdateEditorTagButton();
+    }
+
+    private async Task DeleteTagAsync(string tag)
+    {
+        var usage = NoteLibrary.Current.GetTagUsage()
+            .FirstOrDefault(t => string.Equals(t.Name, tag, StringComparison.OrdinalIgnoreCase));
+        if (usage.Name is null || usage.Count == 0) return;
+
+        var dialog = new FocusDialog
+        {
+            Title = "删除标签",
+            Content = $"将从 {usage.Count} 本笔记上移除「#{tag}」标签；笔记本身不会被删除。",
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Root.XamlRoot
+        };
+        StyleDialog(dialog);
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        if (NoteLibrary.Current.DeleteTag(tag) == 0) return;
+
+        if (_filter == HomeFilter.Tag
+            && string.Equals(_tagFilter, tag, StringComparison.OrdinalIgnoreCase))
+        {
+            _filter = HomeFilter.All;
+            _tagFilter = "";
+            SectionTitle.Text = "全部笔记";
+        }
+
+        RefreshLibraryUi();
+        UpdateEditorTagButton();
+    }
+
+    private async void ManageTags_Click(object sender, RoutedEventArgs e) => await ManageTagsAsync();
+
+    /// <summary>左栏标签标题旁的小加号：列出所有标签，可重命名、合并或删除。</summary>
+    private async Task ManageTagsAsync()
+    {
+        var usage = NoteLibrary.Current.GetTagUsage();
+        if (usage.Count == 0)
+        {
+            var empty = new FocusDialog
+            {
+                Title = "标签",
+                Content = new TextBlock
+                {
+                    Text = "还没有标签。\n\n在笔记卡片的「⋯ → 标签…」，或编辑页右上角的「标签」按钮里给笔记添加第一个标签。",
+                    Width = 340,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 13,
+                    Foreground = Res("TextSecondary")
+                },
+                CloseButtonText = "好",
+                XamlRoot = Root.XamlRoot
+            };
+            StyleDialog(empty);
+            await empty.ShowAsync();
+            return;
+        }
+
+        string? renameTag = null;
+        string? deleteTag = null;
+        var list = new StackPanel { Spacing = 4, Width = 360 };
+        FocusDialog? dialog = null;
+        var actionStyle = (Style)Application.Current.Resources["HomeActionButton"];
+
+        foreach (var (name, count) in usage)
+        {
+            var row = new Grid { ColumnSpacing = 4 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            row.Children.Add(new TextBlock
+            {
+                Text = $"#{name}  ·  {count} 篇",
+                FontSize = 13,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Foreground = Res("TextPrimary")
+            });
+
+            var rename = new Button
+            {
+                Content = "重命名",
+                Style = actionStyle,
+                FontSize = 11.5,
+                Padding = new Thickness(8, 0, 8, 0)
+            };
+            rename.Click += (_, _) =>
+            {
+                renameTag = name;
+                dialog?.Hide();
+            };
+            Grid.SetColumn(rename, 1);
+            row.Children.Add(rename);
+
+            var delete = new Button
+            {
+                Content = "删除",
+                Style = actionStyle,
+                FontSize = 11.5,
+                Padding = new Thickness(8, 0, 8, 0),
+                Foreground = Res("DangerText")
+            };
+            delete.Click += (_, _) =>
+            {
+                deleteTag = name;
+                dialog?.Hide();
+            };
+            Grid.SetColumn(delete, 2);
+            row.Children.Add(delete);
+            list.Children.Add(row);
+        }
+
+        dialog = new FocusDialog
+        {
+            Title = "管理标签",
+            Content = list,
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Root.XamlRoot
+        };
+        StyleDialog(dialog);
+        await dialog.ShowAsync();
+
+        if (renameTag is not null)
+        {
+            await Task.Delay(80);
+            await RenameTagAsync(renameTag);
+        }
+        else if (deleteTag is not null)
+        {
+            await Task.Delay(80);
+            await DeleteTagAsync(deleteTag);
+        }
+    }
+
     private void HomeTab_Checked(object sender, RoutedEventArgs e)
     {
         // 初始化阶段（CardHost 还没挂上）会先触发一次，跳过
@@ -1087,16 +2032,79 @@ public sealed partial class MainWindow
         RebuildCards();
     }
 
-    /// <summary>左侧导航栏「新建笔记」：复用首页原有的新建流程。</summary>
-    private void NavNewNote_Click(object sender, RoutedEventArgs e)
+    /// <summary>页头主按钮：打开新建 / 导入 PDF 的同一个入口。</summary>
+    private void HomeNewButton_Click(object sender, RoutedEventArgs e)
     {
-        _ = CreateNoteAndOpenAsync();
+        ShowNewNoteMenu(HomeNewButton);
+    }
+
+    /// <summary>卡片区第一格「新建」：点开菜单，新建笔记和导入 PDF 都在这里。</summary>
+    private void ShowNewNoteMenu(FrameworkElement anchor)
+    {
+        var flyout = new MenuFlyout();
+
+        var create = new MenuFlyoutItem
+        {
+            Text = "新建笔记…",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0),
+            Icon = new FontIcon { Glyph = "\uF56F", FontFamily = IconFace }
+        };
+        create.Click += (_, _) => _ = CreateNoteAndOpenAsync();
+        flyout.Items.Add(create);
+
+        var import = new MenuFlyoutItem
+        {
+            Text = "导入 PDF 批注…",
+            MinHeight = 44,
+            Padding = new Thickness(12, 0, 24, 0),
+            Icon = new FontIcon { Glyph = "\uF3AD", FontFamily = IconFace }
+        };
+        import.Click += (_, _) => _ = PickAndImportPdfAsync();
+        flyout.Items.Add(import);
+
+        // MenuFlyout 只挂在局部变量上会被 GC 静默回收，必须留强引用。
+        _navNewNoteMenu = flyout;
+        flyout.ShowAt(anchor);
+    }
+
+    /// <summary>排序菜单：最近编辑 / 创建时间 / 名称。</summary>
+    private void HomeSort_Click(object sender, RoutedEventArgs e)
+    {
+        var flyout = new MenuFlyout();
+        var modes = new (HomeSort Mode, string Text)[]
+        {
+            (HomeSort.Recent, "最近编辑"),
+            (HomeSort.Created, "创建时间"),
+            (HomeSort.Name, "按名称排列")
+        };
+
+        foreach (var (mode, text) in modes)
+        {
+            var item = new ToggleMenuFlyoutItem
+            {
+                Text = text,
+                IsChecked = _homeSort == mode,
+                MinHeight = 44,
+                Padding = new Thickness(12, 0, 24, 0)
+            };
+            item.Click += (_, _) =>
+            {
+                _homeSort = mode;
+                HomeSortText.Text = text;
+                ExitBatchMode();
+                RebuildCards();
+            };
+            flyout.Items.Add(item);
+        }
+
+        _homeSortMenu = flyout;
+        flyout.ShowAt(HomeSortButton);
     }
 
     /// <summary>
     /// 首页视图切换（封面卡片 ⇄ 紧凑列表，0.7.0）。
-    /// 只改两块的可见性：数据在 RebuildCards 时两边都建好了，
-    /// 所以切回来不重排、不闪，也不需要动数据源。
+    /// 两套视图现在只建当前显示的那套；切到没建过的那套时按需补建一次。
     /// </summary>
     private void HomeView_Checked(object sender, RoutedEventArgs e)
     {
@@ -1115,6 +2123,7 @@ public sealed partial class MainWindow
         // 初始化阶段（XAML 刚解析、容器还没挂上）会先触发一次 Checked，跳过
         if (CardHost is null || RowHost is null) return;
 
+        _homeViewIsList = isList;
         CardHost.Visibility = isList ? Visibility.Collapsed : Visibility.Visible;
         RowHost.Visibility = isList ? Visibility.Visible : Visibility.Collapsed;
 
@@ -1127,6 +2136,11 @@ public sealed partial class MainWindow
         }
 
         if (persist) AppSettings.SetHomeView(isList ? "list" : "cover");
+
+        // 首次 RebuildCards 还没跑（启动中）时不用急，RefreshLibraryUi 会按当前视图建。
+        // 之后切到未建过的那套视图，补建一次；已经建好则只切可见性。
+        if (_homeViewUiStarted && !(isList ? _listViewBuilt : _coverViewBuilt))
+            RebuildCards();
     }
 
     /// <summary>左侧导航栏「导入 PDF」：复用首页原有的导入流程。</summary>
@@ -1136,8 +2150,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// 新建笔记：先弹一个对话框，一次性填好名字、选好纸张样式（空白/横线/网格），
-    /// 确认后才创建进库并打开。都在当前选中的文件夹下。
+    /// 新建笔记：紧凑弹窗里一次填好名字、保存位置、纸型（空白/横线/网格）、
+    /// 纸色（白/米黄）和封面，确认后才创建进库并打开。
     /// </summary>
     private async Task CreateNoteAndOpenAsync()
     {
@@ -1145,158 +2159,16 @@ public sealed partial class MainWindow
 
         var folder = _filter == HomeFilter.Folder ? _folderFilter : "";
 
-        var nameBox = new TextBox
-        {
-            PlaceholderText = "不填就用「未命名笔记」",
-            MinHeight = 44,
-            FontSize = 14
-        };
-
-        // ---- 纸型小样 ----
-        // 0.9.128：默认纸底是米黄，小样也得按米黄画，否则新建时选「方格」看到的还是白纸小样。
-
-        // 三张迷你纸样预览，触屏好点
-        RadioButton PaperOption(string label, string value, bool isChecked)
-        {
-            var (pr, pg, pb) = PaperTint.LightScreenRgb(PaperTint.Default);
-
-            var preview = new Border
-            {
-                Width = 26,
-                Height = 34,
-                CornerRadius = new CornerRadius(3),
-                BorderBrush = Res("Divider"),
-                BorderThickness = new Thickness(1),
-                // 和编辑页的真纸一个颜色（默认米黄 #FCF7E4）
-                Background = new SolidColorBrush(new Color { A = 255, R = pr, G = pg, B = pb })
-            };
-
-            if (value != PaperKind.Blank)
-            {
-                // 线色跟纸色走：米黄纸用暖灰，和编辑页纸纹、PDF 导出同一套取色口。
-                // 小样只有 26×34，按真纸的深灰画会糊成一团，这里半透明减淡一档。
-                var (sr, sg, sb) = value == PaperKind.Lined
-                    ? PaperTint.ScreenRuledRgb(dark: false, PaperTint.Default)
-                    : PaperTint.ScreenGridRgb(dark: false, PaperTint.Default);
-                var stroke = new SolidColorBrush(new Color { A = 140, R = sr, G = sg, B = sb });
-                var lines = new Canvas { IsHitTestVisible = false };
-
-                for (var i = 1; i <= 4; i++)
-                {
-                    var y = i * 7.0;
-
-                    // 横线：横线纸画 3 条，网格纸画 4 条
-                    if (value == PaperKind.Lined && i > 3) continue;
-                    lines.Children.Add(new Microsoft.UI.Xaml.Shapes.Line
-                    {
-                        X1 = 2, Y1 = y, X2 = 24, Y2 = y,
-                        Stroke = stroke, StrokeThickness = 1
-                    });
-
-                    // 竖线只有网格纸画
-                    if (value == PaperKind.Grid)
-                    {
-                        lines.Children.Add(new Microsoft.UI.Xaml.Shapes.Line
-                        {
-                            X1 = y + 2, Y1 = 2, X2 = y + 2, Y2 = 32,
-                            Stroke = stroke, StrokeThickness = 1
-                        });
-                    }
-                }
-
-                preview.Child = lines;
-            }
-
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            row.Children.Add(preview);
-            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-
-            return new RadioButton
-            {
-                GroupName = "PaperOption",
-                Tag = value,
-                Content = row,
-                IsChecked = isChecked,
-                MinHeight = 44,
-                UseSystemFocusVisuals = false
-            };
-        }
-
-        var paperRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        paperRow.Children.Add(PaperOption("空白", PaperKind.Blank, false));
-        paperRow.Children.Add(PaperOption("横线", PaperKind.Lined, false));
-        paperRow.Children.Add(PaperOption("网格", PaperKind.Grid, true));
-
-
-        // ---- 封面选择 ----
-        // 先预生成 Id：默认封面就是「按 Id 自动分配」会得到的那张。
-        // 不预生成的话，用户盯着默认那张点创建，回来会变成另一张，很难解释。
-        var draftId = NoteLibrary.NextId();
-        // 默认封面 = 自动（按 Id 分配鲜艳色），不锁死具体色块
-        var (coverGrid, coverSelected) = Views.CoverPicker.Build(-1);
-
-        var coverHeader = new Grid();
-        coverHeader.ColumnDefinitions.Add(new ColumnDefinition
-        {
-            Width = new GridLength(1, GridUnitType.Star)
-        });
-        coverHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var coverLabel = new TextBlock
-        {
-            Text = "封面",
-            FontSize = 13,
-            Foreground = Res("TextSecondary"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var coverHint = new TextBlock
-        {
-            Text = "点组名切换，选一张照片或保持自动",
-            FontSize = 11.5,
-            Foreground = Res("TextTertiary"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(coverLabel, 0);
-        Grid.SetColumn(coverHint, 1);
-        coverHeader.Children.Add(coverLabel);
-        coverHeader.Children.Add(coverHint);
-
-        var coverScroll = new ScrollViewer
-        {
-            Content = coverGrid,
-            // 分组切换 + 一行小样，一屏看全，无需滚动（压矮窗口时仍可滚）。
-            // 0.9.43：小样行带横向滚动兜底，多留一点高度余量，别把说明文字切掉。
-            MaxHeight = Views.CoverPicker.RowHeight + 40,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollMode = ScrollMode.Auto,
-            HorizontalScrollMode = ScrollMode.Disabled
-        };
-
-        var panel = new StackPanel { Spacing = 14, Width = Views.CoverPicker.GridWidth };
-        panel.Children.Add(nameBox);
-
-        // 标签和它下面那行选项贴在一起（6），两块之间靠 panel 的 14 拉开
-        TextBlock SectionLabel(string text) => new()
-        {
-            Text = text,
-            FontSize = 13,
-            Foreground = Res("TextSecondary")
-        };
-
-        var paperBlock = new StackPanel { Spacing = 6 };
-        paperBlock.Children.Add(SectionLabel("纸张样式"));
-        paperBlock.Children.Add(paperRow);
-
-        panel.Children.Add(paperBlock);
-        panel.Children.Add(new Border { Height = 1, Background = Res("Divider"), Margin = new Thickness(0, 2, 0, 0) });
-        panel.Children.Add(coverHeader);
-        panel.Children.Add(coverScroll);
+        var content = new NewNoteDialogContent(folder);
 
         var dialog = new FocusDialog
         {
             Title = "新建笔记",
-            Content = panel,
-            PrimaryButtonText = "创建",
+            Subtitle = "填好名称、纸张与封面，一步开始书写",
+            FooterHint = "创建后会直接打开这篇笔记",
+            Content = content.Root,
+            PrimaryButtonText = "创建并打开",
+            PrimaryButtonIcon = "\uF28E",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot
@@ -1304,9 +2176,9 @@ public sealed partial class MainWindow
 
         StyleDialog(dialog);
 
-        // 打开时把当前选中的那组摆出来；封面选择器现在是「分组 + 单行小样」，
-        // 一屏就能看全，EnsureVisible 留着兼容窗口被压矮的情况
-        dialog.Opened += (_, _) => Views.CoverPicker.EnsureVisible(coverScroll, coverSelected());
+        // 封面选择器现在是「分组 + 四列两行小样」，一屏看全；
+        // EnsureVisible 留着兼容窗口被压矮的情况。
+        dialog.Opened += (_, _) => Views.CoverPicker.EnsureVisible(content.CoverScroll, content.CoverId);
 
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
 
@@ -1316,11 +2188,11 @@ public sealed partial class MainWindow
         // 让出两帧，代价用户感觉不到，换掉一次合成层 fail-fast。
         await LetCompositorSettleAsync();
 
-        var title = nameBox.Text.Trim();
-        var paper = paperRow.Children.OfType<RadioButton>()
-            .FirstOrDefault(r => r.IsChecked == true)?.Tag as string ?? PaperKind.Grid;
-        var entry = NoteLibrary.Current.CreateNote(folder, title.Length > 0 ? title : null, paper,
-                                                   coverSelected(), draftId, PaperTint.Default);
+        var title = content.NameBox.Text.Trim();
+        var draftId = NoteLibrary.NextId();
+        var entry = NoteLibrary.Current.CreateNote(content.Folder, title.Length > 0 ? title : null,
+                                                   content.Paper, content.CoverId, draftId,
+                                                   content.Tint);
         await OpenEntryAsync(entry);
     }
 
@@ -1357,7 +2229,11 @@ public sealed partial class MainWindow
 
     private async void OnRenameRequested(NoteEntry entry)
     {
-        var title = await PromptTextAsync("重命名", entry.Title, "笔记名称");
+        var title = await PromptTextAsync("重命名笔记", entry.Title, "笔记名称",
+            subtitle: "给这篇笔记起一个更好找的名字",
+            hint: "名称会同步到首页卡片、标签和导出的 PDF 文件名。",
+            info: "重命名不会改变笔记内容、封面和标签，随时可以再次修改。",
+            primary: "保存");
         if (title is null) return;
 
         NoteLibrary.Current.Rename(entry, title);
@@ -1392,43 +2268,157 @@ public sealed partial class MainWindow
         var options = new List<string> { "" };
         options.AddRange(NoteLibrary.Current.Folders
             .OrderBy(f => f, StringComparer.CurrentCulture));
+        var selected = options.Contains(initial) ? initial : "";
+        var allNotes = NoteLibrary.Current.Notes.Where(n => !n.Trashed).ToList();
 
-        var list = new ListView
+        var body = new StackPanel { Width = 416, Spacing = 10 };
+        var search = new TextBox
         {
-            SelectionMode = ListViewSelectionMode.Single,
-            MaxHeight = 320,
-            MinWidth = 280
+            PlaceholderText = "搜索文件夹…",
+            Height = 42,
+            FontSize = 14,
+            CornerRadius = new CornerRadius(10)
         };
+        body.Children.Add(search);
 
-        foreach (var path in options)
+        var rows = new StackPanel { Spacing = 4 };
+        var scroller = new ScrollViewer
         {
-            var depth = path.Length == 0 ? 0 : NoteLibrary.DepthOf(path);
-            var text = path.Length == 0 ? "未分类（不放进文件夹）" : NoteLibrary.NameOf(path);
+            Content = rows,
+            MaxHeight = 300,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        body.Children.Add(scroller);
 
-            var label = new TextBlock
-            {
-                Text = text,
-                Margin = new Thickness(depth * 16, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
+        var currentLabel = new TextBlock
+        {
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        void RefreshCurrent() =>
+            currentLabel.Text = "当前：" + (selected.Length == 0 ? "未分类" : NoteLibrary.NameOf(selected));
 
-            list.Items.Add(new ListViewItem
+        void RefreshRows()
+        {
+            rows.Children.Clear();
+            var query = (search.Text ?? "").Trim();
+            foreach (var path in options)
             {
-                Content = label,
-                Tag = path,
-                MinHeight = 44,
-                Padding = new Thickness(10, 0, 10, 0)
-            });
+                var display = path.Length == 0 ? "未分类（不放进文件夹）" : NoteLibrary.NameOf(path);
+                if (query.Length > 0 && !display.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var on = string.Equals(path, selected, StringComparison.Ordinal);
+                var depth = path.Length == 0 ? 0 : Math.Max(0, NoteLibrary.DepthOf(path) - 1);
+                var count = path.Length == 0
+                    ? allNotes.Count(n => string.IsNullOrEmpty(n.Folder))
+                    : allNotes.Count(n => n.Folder == path);
+                var icon = new FontIcon
+                {
+                    Glyph = path.Length == 0 ? "\uF13A" : "\uF419",
+                    FontFamily = IconFace,
+                    FontSize = 15,
+                    Foreground = Res(on ? "AccentDeep" : "TextSecondary"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var iconHost = new Border
+                {
+                    Width = 30,
+                    Height = 30,
+                    CornerRadius = new CornerRadius(8),
+                    Background = Res(on ? "AccentSoft" : "HoverBg"),
+                    Child = icon
+                };
+                var name = new TextBlock
+                {
+                    Text = display,
+                    FontSize = 13,
+                    FontWeight = on
+                        ? Microsoft.UI.Text.FontWeights.SemiBold
+                        : Microsoft.UI.Text.FontWeights.Normal,
+                    Foreground = Res("TextPrimary"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                var countBlock = new TextBlock
+                {
+                    Text = count > 0 ? $"{count} 篇" : "",
+                    FontSize = 11,
+                    Foreground = Res("TextTertiary"),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var radio = new Border
+                {
+                    Width = 18,
+                    Height = 18,
+                    CornerRadius = new CornerRadius(9),
+                    BorderThickness = new Thickness(1.5),
+                    BorderBrush = Res(on ? "Accent" : "DialogInputBorder"),
+                    Background = Res(on ? "Accent" : "Transparent"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new FontIcon
+                    {
+                        Glyph = "\uF28E",
+                        FontFamily = IconFace,
+                        FontSize = 10,
+                        Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Visibility = on ? Visibility.Visible : Visibility.Collapsed
+                    }
+                };
+
+                var grid = new Grid { ColumnSpacing = 10, Margin = new Thickness(depth * 18, 0, 0, 0) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.Children.Add(iconHost);
+                Grid.SetColumn(name, 1);
+                grid.Children.Add(name);
+                Grid.SetColumn(countBlock, 2);
+                grid.Children.Add(countBlock);
+                Grid.SetColumn(radio, 3);
+                grid.Children.Add(radio);
+
+                var row = new Button
+                {
+                    Content = grid,
+                    Tag = path,
+                    Height = 42,
+                    Padding = new Thickness(8, 0, 10, 0),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    CornerRadius = new CornerRadius(10),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = Res(on ? "Accent" : "Transparent"),
+                    Background = Res(on ? "AccentFaint" : "Surface"),
+                    UseSystemFocusVisuals = false
+                };
+                AutomationProperties.SetName(row, display);
+                var captured = path;
+                row.Click += (_, _) =>
+                {
+                    selected = captured;
+                    RefreshCurrent();
+                    RefreshRows();
+                };
+                rows.Children.Add(row);
+            }
         }
-
-        var current = options.IndexOf(initial);
-        list.SelectedIndex = current >= 0 ? current : 0;
+        search.TextChanged += (_, _) => RefreshRows();
+        RefreshCurrent();
+        RefreshRows();
 
         var dialog = new FocusDialog
         {
             Title = title,
-            Content = list,
-            PrimaryButtonText = "移动",
+            Subtitle = "选择这篇笔记要放进的位置",
+            Content = body,
+            FooterLeft = currentLabel,
+            PrimaryButtonText = "移动到此处",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot
@@ -1436,10 +2426,7 @@ public sealed partial class MainWindow
 
         StyleDialog(dialog);
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return (false, initial);
-
-        return list.SelectedItem is ListViewItem { Tag: string target }
-            ? (true, target)
-            : (true, initial);
+        return (true, selected);
     }
 
     private void OnDuplicateRequested(NoteEntry entry)
@@ -1448,8 +2435,11 @@ public sealed partial class MainWindow
         RefreshLibraryUi();
     }
 
-    private void OnTrashRequested(NoteEntry entry)
+    private async void OnTrashRequested(NoteEntry entry)
     {
+        // 危险操作前先给本机时间线打点：移进回收站之后还能从「历史版本…」找回。
+        try { await TimelineService.Instance.SnapshotNowAsync("before-trash", flush: true); }
+        catch { }
         NoteLibrary.Current.MoveToTrash(entry);
         RefreshLibraryUi();
     }
@@ -1462,19 +2452,12 @@ public sealed partial class MainWindow
 
     private async void OnDeleteRequested(NoteEntry entry)
     {
-        var dialog = new FocusDialog
-        {
-            Title = "彻底删除",
-            Content = $"「{entry.Title}」的笔记和批注都会被删除，无法恢复。",
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Root.XamlRoot
-        };
+        var body = ConfirmBody(entry.Title, "笔记与手写批注", "\uF56C", "删除后无法恢复。",
+            "笔记中的手写批注、插入的图片和附件会一起被清除。");
+        if (!await ShowDangerConfirmAsync("彻底删除这篇笔记？", body, "彻底删除", "此操作不可撤销")) return;
 
-        StyleDialog(dialog);
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-
+        try { await TimelineService.Instance.SnapshotNowAsync("before-delete", flush: true); }
+        catch { }
         NoteLibrary.Current.DeleteForever(entry);
         RefreshLibraryUi();
     }
@@ -1536,6 +2519,13 @@ public sealed partial class MainWindow
             row.SetSelected(_batchMode && _batchSelected.Contains(id));
         }
 
+        if (_newNoteCard is not null)
+            _newNoteCard.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
+        if (_newNoteRow is not null)
+            _newNoteRow.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
+        if (_resumeCard is not null)
+            _resumeCard.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
+
         SyncBatchBar();
     }
 
@@ -1556,7 +2546,7 @@ public sealed partial class MainWindow
         BatchCountText.Visibility = _batchMode ? Visibility.Visible : Visibility.Collapsed;
 
         BatchSelectButton.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
-        BatchSelectButton.IsEnabled = _cardsById.Count > 0;
+        BatchSelectButton.IsEnabled = _cardsById.Count > 0 || _rowsById.Count > 0;
 
         EmptyTrashButton.Visibility = !_batchMode && InTrash && trashCount > 0
             ? Visibility.Visible
@@ -1596,18 +2586,9 @@ public sealed partial class MainWindow
 
         if (InTrash)
         {
-            var dialog = new FocusDialog
-            {
-                Title = "彻底删除",
-                Content = $"选中的 {targets.Count} 本笔记会被彻底删除，无法恢复。",
-                PrimaryButtonText = "彻底删除",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = Root.XamlRoot
-            };
-
-            StyleDialog(dialog);
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            var body = ConfirmBody($"选中的 {targets.Count} 本笔记", "手写批注与附件", "\uF56C",
+                "删除后无法恢复。", "笔记内容、手写批注、插入的图片和附件都会一起被清除。");
+            if (!await ShowDangerConfirmAsync("彻底删除选中的笔记？", body, "彻底删除", "此操作不可撤销")) return;
 
             NoteLibrary.Current.DeleteForeverMany(targets);
         }
@@ -1628,18 +2609,9 @@ public sealed partial class MainWindow
         var count = NoteLibrary.Current.Notes.Count(x => x.Trashed);
         if (count == 0) return;
 
-        var dialog = new FocusDialog
-        {
-            Title = "清空回收站",
-            Content = $"回收站里的 {count} 本笔记会被彻底删除，笔记内容和批注都无法恢复。",
-            PrimaryButtonText = "清空",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Root.XamlRoot
-        };
-
-        StyleDialog(dialog);
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var trashBody = ConfirmBody($"回收站里的 {count} 本笔记", "笔记内容与批注", "\uF34D",
+            "删除后无法恢复。", "笔记内容、手写批注、插入的图片和附件都会一起被清除。");
+        if (!await ShowDangerConfirmAsync("清空回收站？", trashBody, "清空回收站", "此操作不可撤销")) return;
 
         var removed = NoteLibrary.Current.EmptyTrash();
         InkProbe.Log($"EMPTY-TRASH removed={removed}");
@@ -1701,6 +2673,391 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             InkProbe.Log("FOLDER-PROBE fail " + ex);
+        }
+    }
+
+    // ==================== 自检：文件夹自定义顺序落盘 / 恢复（1.2.5） ====================
+
+    /// <summary>
+    /// 用 <c>FOCUSNOTE_FOLDER_ORDER_PROBE=write</c> 跑一次、再 <c>read</c> 跑一次，验证
+    /// 「上移 / 下移调整的顺序写进 folders.json，重启后左栏和首页卡片仍按这个顺序」。
+    /// 分两次进程：同一进程里读到的永远是内存那份，测不出落盘。
+    /// </summary>
+    public async Task FolderOrderProbeForTestAsync()
+    {
+        const string a = "排序探针甲", b = "排序探针乙";
+        var mode = Environment.GetEnvironmentVariable("FOCUSNOTE_FOLDER_ORDER_PROBE") ?? "read";
+
+        try
+        {
+            if (mode == "write")
+            {
+                // 造两个顶层文件夹（名字序：甲 < 乙），建完默认是甲、乙
+                NoteLibrary.Current.CreateFolder("", a);
+                NoteLibrary.Current.CreateFolder("", b);
+                RefreshLibraryUi();
+                await Task.Delay(300);
+
+                var before = NoteLibrary.Current.Folders.Where(f => NoteLibrary.DepthOf(f) == 0).ToList();
+                // 把「乙」上移一位 → 变成 乙、甲（和名字序相反，能测出真的生效）
+                var moved = NoteLibrary.Current.MoveFolder(b, up: true);
+                RefreshLibraryUi();
+                await Task.Delay(300);
+
+                InkProbe.Log($"FOLDER-ORDER-PROBE write before=[{string.Join("|", before)}] " +
+                             $"moved={moved} after=[{string.Join("|", NoteLibrary.Current.Folders)}] " +
+                             $"leftRows={FolderSection.Children.Count}");
+                return;
+            }
+
+            await Task.Delay(600);
+
+            var top = NoteLibrary.Current.Folders.Where(f => NoteLibrary.DepthOf(f) == 0).ToList();
+            var idxA = top.IndexOf(a);
+            var idxB = top.IndexOf(b);
+            var kept = idxA >= 0 && idxB >= 0 && idxB < idxA;   // 乙在甲前面 = 自定义顺序保住了
+            var leftRows = FolderSection.Children.Count;
+
+            InkProbe.Log($"FOLDER-ORDER-PROBE read top=[{string.Join("|", top)}] " +
+                         $"orderKept={kept} leftRows={leftRows}");
+
+            // 清场：探针文件夹删掉，别污染用户真库
+            NoteLibrary.Current.DeleteFolder(a);
+            NoteLibrary.Current.DeleteFolder(b);
+            RefreshLibraryUi();
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("FOLDER-ORDER-PROBE fail " + ex);
+        }
+    }
+
+    // ==================== 自检：首页「纸间」改版 ====================
+
+    /// <summary>
+    /// 命令行 <c>--home-probe</c>（必须设 FOCUSNOTE_LIBRARY 临时库）：
+    /// 走一遍默认首页、标签、搜索、文件夹、列表视图、排序、批量模式和最近打开记录，
+    /// 把每项检查写进 %TEMP%\focusnote-home-probe.txt，便于回归。
+    /// </summary>
+    public async Task HomeRedesignProbeForTestAsync()
+    {
+        var report = new System.Text.StringBuilder();
+        var passed = 0;
+        var failed = 0;
+
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok) passed++; else failed++;
+            var line = (ok ? "PASS " : "FAIL ") + name + (detail.Length > 0 ? " — " + detail : "");
+            report.AppendLine(line);
+            InkProbe.Log("HOME-PROBE " + line);
+        }
+
+        try
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FOCUSNOTE_LIBRARY")))
+            {
+                InkProbe.Log("HOME-PROBE refuse 必须设 FOCUSNOTE_LIBRARY 临时库");
+                return;
+            }
+
+            await Task.Delay(300);
+
+            // 归位：全部 / 最近编辑 / 封面视图 / 无搜索 / 无批量
+            ExitBatchMode();
+            _filter = HomeFilter.All;
+            _folderFilter = "";
+            _kindFilter = null;
+            _homeSort = HomeSort.Recent;
+            _searchText = "";
+            SearchBox.Text = "";
+            HomeSortText.Text = "最近编辑";
+            if (ViewCoverButton.IsChecked != true) ViewCoverButton.IsChecked = true;
+            if (TabAll.IsChecked != true) TabAll.IsChecked = true;
+            ApplyHomeView(isList: false, persist: false);
+            RefreshLibraryUi();
+            await Task.Delay(700);
+
+            var allCards = CardHost.Children.OfType<Views.NoteCoverCard>().ToList();
+            var hero = CardHost.Children.OfType<Views.HomeResumeCard>().FirstOrDefault();
+            Check("默认首页：全部笔记 + 最近编辑 + 封面视图",
+                _filter == HomeFilter.All && _homeSort == HomeSort.Recent && !_homeViewIsList);
+            Check("默认首页：「继续上次」主卡存在", hero is not null,
+                $"hero={hero?.Entry?.Title ?? "(none)"}");
+            Check("默认首页：主卡 + 普通卡片 = 全部资料数",
+                allCards.Count + (hero is null ? 0 : 1) == 28,
+                $"normal={allCards.Count} total={allCards.Count + (hero is null ? 0 : 1)}");
+            Check("标签计数：全部 28 / 笔记 11 / PDF 17",
+                TabCountAll.Text == "28" && TabCountNotes.Text == "11" && TabCountPdf.Text == "17",
+                $"all={TabCountAll.Text} notes={TabCountNotes.Text} pdf={TabCountPdf.Text}");
+            Check("主卡标题与首页标题正确",
+                SectionTitle.Text == HomeHeadline() && HomeEyebrow.Text == HomeTodayLine()
+                && HomeSubtitle.Text.Contains("28 份资料"),
+                $"title={SectionTitle.Text} eyebrow={HomeEyebrow.Text} sub={HomeSubtitle.Text}");
+            if (hero is not null && allCards.Count > 0)
+            {
+                var regular = allCards[0];
+                Check("主卡跨两列（约为普通卡的两倍宽）且同高",
+                    hero.ActualWidth > regular.ActualWidth * 1.75
+                    && Math.Abs(hero.ActualHeight - regular.ActualHeight) <= 6,
+                    $"hero={hero.ActualWidth:F1}x{hero.ActualHeight:F1} card={regular.ActualWidth:F1}x{regular.ActualHeight:F1}");
+            }
+
+            // 标签：笔记 / PDF
+            TabNotes.IsChecked = true;
+            await Task.Delay(350);
+            var noteCards = CardHost.Children.OfType<Views.NoteCoverCard>().ToList();
+            Check("「笔记」标签：11 张笔记卡，无主卡",
+                noteCards.Count == 11 && noteCards.All(c => c.Entry?.Kind == NoteKind.Note)
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any() == false,
+                $"cards={noteCards.Count}");
+
+            TabPdf.IsChecked = true;
+            await Task.Delay(350);
+            var pdfCards = CardHost.Children.OfType<Views.NoteCoverCard>().ToList();
+            Check("「PDF」标签：17 张 PDF 卡，无主卡",
+                pdfCards.Count == 17 && pdfCards.All(c => c.Entry?.IsPdf == true),
+                $"cards={pdfCards.Count}");
+
+            TabAll.IsChecked = true;
+            await Task.Delay(350);
+
+            // 搜索：有结果 + 空结果
+            SearchBox.Text = "物理";
+            await Task.Delay(700);
+            var hitCards = CardHost.Children.OfType<Views.NoteCoverCard>().Count();
+            Check("搜索「物理」：显示搜索结果且无主卡",
+                SectionTitle.Text == "搜索结果" && HomeEyebrow.Text == "资料库 / 搜索"
+                && hitCards > 0 && hitCards < 28
+                && HomeSubtitle.Text.Contains($"找到 {hitCards} 份"),
+                $"cards={hitCards} sub={HomeSubtitle.Text}");
+
+            SearchBox.Text = "绝不存在的关键词xyz";
+            await Task.Delay(700);
+            Check("搜索无结果：显示空状态提示",
+                EmptyHint.Visibility == Visibility.Visible && CardHost.Children.Count == 0
+                && HomeSubtitle.Text.Contains("没有找到"),
+                $"empty={EmptyHint.Visibility} hint={EmptyHint.Text}");
+
+            SearchBox.Text = "";
+            await Task.Delay(700);
+            Check("清除搜索：默认首页回来", CardHost.Children.OfType<Views.HomeResumeCard>().Any());
+
+            // 文件夹层级
+            NavigateToFolder("2026秋季");
+            await Task.Delay(500);
+            Check("进入 2026秋季：标题 / 面包屑 / 返回键",
+                SectionTitle.Text == "2026秋季" && HomeEyebrow.Text == "资料库 / 2026秋季"
+                && HomeBackButton.Visibility == Visibility.Visible
+                && CardHost.Children.OfType<Views.FolderCoverCard>().Count() == 3,
+                $"title={SectionTitle.Text} cards={CardHost.Children.Count} folders={CardHost.Children.OfType<Views.FolderCoverCard>().Count()}");
+
+            NavigateToFolder("2026秋季/讲义");
+            await Task.Delay(450);
+            var handouts = CardHost.Children.OfType<Views.NoteCoverCard>().ToList();
+            Check("讲义文件夹：8 张封面卡，全部整张竖版、无主卡",
+                SectionTitle.Text == "讲义" && HomeEyebrow.Text == "资料库 / 2026秋季 / 讲义"
+                && handouts.Count == 8 && handouts.All(c => c.Entry?.Folder == "2026秋季/讲义")
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any() == false,
+                $"cards={handouts.Count} folders={CardHost.Children.OfType<Views.FolderCoverCard>().Count()}");
+            Check("讲义文件夹：每张卡的纸页展示框都是 179×224",
+                handouts.Count == 8 && handouts.All(c =>
+                {
+                    var frame = c.FindName("PageFrame") as FrameworkElement;
+                    return frame is not null && Math.Abs(frame.ActualWidth - 179) < 0.6
+                           && Math.Abs(frame.ActualHeight - 224) < 0.6;
+                }),
+                "PageFrame Width=179 Height=224");
+
+            HomeBack_Click(this, new RoutedEventArgs());
+            await Task.Delay(350);
+            Check("返回上一级：回到 2026秋季", SectionTitle.Text == "2026秋季");
+            NavigateToFolder("");
+            await Task.Delay(400);
+
+            Nav_Click(NavUnfiled, new RoutedEventArgs());
+            await Task.Delay(350);
+            Check("未分类：1 份资料", SectionTitle.Text == "未分类"
+                && CardHost.Children.OfType<Views.NoteCoverCard>().Count() == 1
+                && HomeEyebrow.Text == "资料库 / 未分类",
+                $"cards={CardHost.Children.Count} sub={HomeSubtitle.Text}");
+
+            Nav_Click(NavAll, new RoutedEventArgs());
+            await Task.Delay(350);
+
+            // 列表视图
+            ViewListButton.IsChecked = true;
+            await Task.Delay(500);
+            var rows = RowList.Children.OfType<Views.NoteCard>().ToList();
+            Check("列表视图：28 行，CardHost 隐藏，无主卡",
+                _homeViewIsList && RowHost.Visibility == Visibility.Visible
+                && CardHost.Visibility == Visibility.Collapsed && rows.Count == 28,
+                $"rows={rows.Count} rowHost={RowHost.Visibility} cardHost={CardHost.Visibility}");
+            Check("列表视图：行高 90、首行整宽铺开",
+                rows.Count > 0 && Math.Abs(rows[0].ActualHeight - 90) < 0.6
+                && rows[0].ActualWidth > HomeBody.ActualWidth - 25,
+                rows.Count > 0 ? $"row={rows[0].ActualWidth:F1}x{rows[0].ActualHeight:F1} body={HomeBody.ActualWidth:F1}" : "no rows");
+
+            ViewCoverButton.IsChecked = true;
+            await Task.Delay(500);
+            Check("切回封面视图：主卡回来", _homeViewIsList == false
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any());
+
+            // 排序（直接驱动同一段状态 / RebuildCards 逻辑，菜单位于 HomeSort_Click 的 Toggle 项里）
+            _homeSort = HomeSort.Name;
+            HomeSortText.Text = "按名称排列";
+            RebuildCards();
+            await Task.Delay(350);
+            Check("按名称排列：无主卡，28 张卡片",
+                CardHost.Children.OfType<Views.NoteCoverCard>().Count() == 28
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any() == false);
+            _homeSort = HomeSort.Recent;
+            HomeSortText.Text = "最近编辑";
+            RebuildCards();
+            await Task.Delay(350);
+
+            // 批量模式
+            BatchSelect_Click(this, new RoutedEventArgs());
+            await Task.Delay(200);
+            var batchHeroHidden = _resumeCard is null || _resumeCard.Visibility == Visibility.Collapsed;
+            var firstCard = CardHost.Children.OfType<Views.NoteCoverCard>().FirstOrDefault();
+            if (firstCard?.Entry is { } firstEntry)
+                ToggleBatchSelection(firstEntry);
+            await Task.Delay(150);
+            Check("批量选择：主卡收起、可勾选卡片、计数更新",
+                _batchMode && batchHeroHidden && BatchCountText.Text == "已选 1 项"
+                && BatchDeleteButton.Visibility == Visibility.Visible
+                && (firstCard?.IsSelected ?? false),
+                $"heroHidden={batchHeroHidden} count={BatchCountText.Text}");
+            BatchDone_Click(this, new RoutedEventArgs());
+            await Task.Delay(200);
+            Check("退出批量选择：主卡回来", _batchMode == false
+                && _resumeCard is not null && _resumeCard.Visibility == Visibility.Visible);
+
+            // 左栏的独立板块入口：改版不能把分析台 / 课件库 / 试卷库的进出弄坏
+            ShowAnalysisBoard();
+            await Task.Delay(450);
+            Check("试卷分析入口：打开独立面板，左栏高亮切给分析台",
+                _analysisMode && AnalysisBoard.Visibility == Visibility.Visible
+                && NavAnalysis.Background is not null && NavAll.Background is null,
+                $"mode={_analysisMode} navBg={(NavAnalysis.Background is not null)} allBg={(NavAll.Background is not null)}");
+            ShowHome();
+            await Task.Delay(450);
+            Check("离开试卷分析：回首页且全部笔记重新高亮",
+                !_analysisMode && AnalysisBoard.Visibility == Visibility.Collapsed
+                && NavAnalysis.Background is null && NavAll.Background is not null
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any());
+
+            ShowCoursewareBoard();
+            await Task.Delay(450);
+            Check("HTML 课件入口：打开独立面板，左栏高亮切给课件库",
+                _coursewareMode && CoursewareBoard.Visibility == Visibility.Visible
+                && NavCourseware.Background is not null && NavAll.Background is null);
+            ShowHome();
+            await Task.Delay(450);
+            Check("离开 HTML 课件：回首页且全部笔记重新高亮",
+                !_coursewareMode && CoursewareBoard.Visibility == Visibility.Collapsed
+                && NavCourseware.Background is null && NavAll.Background is not null);
+
+            ShowExamBoard();
+            await Task.Delay(500);
+            Check("试卷库入口：打开试卷库", _examMode && ExamView.Visibility == Visibility.Visible
+                && HomeView.Visibility == Visibility.Collapsed);
+            ShowHome();
+            await Task.Delay(500);
+            Check("从试卷库回首页：卡片和主卡恢复",
+                !_examMode && HomeView.Visibility == Visibility.Visible
+                && ExamView.Visibility == Visibility.Collapsed
+                && CardHost.Children.OfType<Views.HomeResumeCard>().Any());
+
+            // 搜索框仍可通过点击获得焦点
+            SearchBox.Focus(FocusState.Programmatic);
+            await Task.Delay(100);
+            Check("搜索框可获得焦点", SearchBox.FocusState != FocusState.Unfocused);
+            ClearStartupFocus();
+            await Task.Delay(150);
+
+            // 最近打开：写入 LastOpenedId 后主卡应切到那本笔记（临时库）
+            var target = NoteLibrary.Current.Notes.FirstOrDefault(n => !n.Trashed && !n.IsExam
+                && n.Title.Contains("武功初三①班（笔记）", StringComparison.Ordinal));
+            if (target is not null)
+            {
+                AppSettings.SetLastOpened(target.Id);
+                RefreshLibraryUi();
+                await Task.Delay(400);
+                var resumed = CardHost.Children.OfType<Views.HomeResumeCard>().FirstOrDefault()?.Entry;
+                Check("最近打开记录：主卡切到刚打开的笔记",
+                    resumed?.Id == target.Id, $"hero={resumed?.Title ?? "(none)"}");
+            }
+            else
+            {
+                Check("最近打开记录：测试库里有目标笔记", false, "未找到 武功初三①班（笔记）");
+            }
+
+            // 窄窗口响应式：恢复尺寸到 1200×820 DIP 再收窄到 800×600，检查搜索框收起与无溢出
+            var original = AppWindow.Size;
+            AppWindow.Resize(new SizeInt32(2400, 1640));
+            await Task.Delay(600);
+            var body1200 = HomeBody.ActualWidth;
+            Check("1200×820：搜索框保留、宽度收窄到可容纳",
+                HomeTopSearchLayer.Visibility == Visibility.Visible
+                && HomeTopSearchLayer.ActualWidth <= body1200 - 470,
+                $"body={body1200:F1} searchLayer={HomeTopSearchLayer.ActualWidth:F1}");
+
+            AppWindow.Resize(new SizeInt32(1600, 1200));
+            await Task.Delay(600);
+            Check("800×600：搜索框收起，主按钮仍可见",
+                HomeTopSearchLayer.Visibility == Visibility.Collapsed
+                && HomeNewButton.Visibility == Visibility.Visible
+                && HomeHeaderActions.ActualWidth < HomeBody.ActualWidth,
+                $"body={HomeBody.ActualWidth:F1} actions={HomeHeaderActions.ActualWidth:F1} search={HomeTopSearchLayer.Visibility}");
+            AppWindow.Resize(original);
+            await Task.Delay(500);
+
+            // 人工看截图时用：跑完回归后停在某个状态，外面用窗口截图核对（不影响正常启动）。
+            var hold = Environment.GetEnvironmentVariable("FOCUSNOTE_HOME_PROBE_HOLD") ?? "";
+            if (hold == "folder")
+            {
+                NavigateToFolder("2026秋季");
+                await Task.Delay(500);
+            }
+            else if (hold == "handouts")
+            {
+                NavigateToFolder("2026秋季/讲义");
+                await Task.Delay(500);
+            }
+            else if (hold == "list")
+            {
+                ViewListButton.IsChecked = true;
+                await Task.Delay(500);
+            }
+            else if (hold == "search")
+            {
+                Nav_Click(NavAll, new RoutedEventArgs());
+                await Task.Delay(250);
+                SearchBox.Text = "物理";
+                await Task.Delay(600);
+            }
+            else if (hold == "analysis")
+            {
+                ShowAnalysisBoard();
+                await Task.Delay(500);
+            }
+            else if (hold == "courseware")
+            {
+                ShowCoursewareBoard();
+                await Task.Delay(500);
+            }
+
+            report.AppendLine($"SUMMARY {passed}/{passed + failed} passed");
+            File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "focusnote-home-probe.txt"), report.ToString());
+            InkProbe.Log($"HOME-PROBE SUMMARY {passed}/{passed + failed} passed");
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine("EXCEPTION " + ex);
+            File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "focusnote-home-probe.txt"), report.ToString());
+            InkProbe.Log("HOME-PROBE EXCEPTION " + ex);
         }
     }
 

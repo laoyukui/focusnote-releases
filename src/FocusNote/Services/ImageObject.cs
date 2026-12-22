@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using SkiaSharp;
 
 namespace FocusNote.Services;
 
@@ -84,14 +85,17 @@ public sealed class ImageObject
         NaturalW = NaturalW, NaturalH = NaturalH, NoteId = NoteId
     };
 
-    /// <summary>把几何抄过去（撤销/重做就地改同一个对象，元素不用重建）。</summary>
+    /// <summary>把几何和文件抄过去（撤销/重做就地改同一个对象，元素不用重建）。</summary>
     public void CopyFrom(ImageObject o)
     {
+        File = o.File;
         X = o.X;
         Y = o.Y;
         W = o.W;
         H = o.H;
         Angle = o.Angle;
+        NaturalW = o.NaturalW;
+        NaturalH = o.NaturalH;
     }
 }
 
@@ -183,8 +187,16 @@ public static class ImageLibrary
     {
         try
         {
-            using var codec = SkiaSharp.SKCodec.Create(path);
-            if (codec is not null) return (codec.Info.Width, codec.Info.Height);
+            using var codec = SKCodec.Create(path);
+            if (codec is not null)
+            {
+                var info = codec.Info;
+                // 带 EXIF 旋转的照片在界面上是按转正后显示的，这里也要按转正后的宽高报，
+                // 否则裁剪对话框里看到的比例和算出来的像素坐标对不上。
+                return SwapsAxes(codec.EncodedOrigin)
+                    ? (info.Height, info.Width)
+                    : (info.Width, info.Height);
+            }
         }
         catch
         {
@@ -192,5 +204,146 @@ public static class ImageLibrary
         }
 
         return (0, 0);
+    }
+
+    private static bool SwapsAxes(SKEncodedOrigin origin) =>
+        origin is SKEncodedOrigin.LeftTop or SKEncodedOrigin.RightTop
+            or SKEncodedOrigin.RightBottom or SKEncodedOrigin.LeftBottom;
+
+    /// <summary>
+    /// 按 EXIF 方向把图片解码成正向的位图。裁出来的新文件不带旋转标记，
+    /// 所以存进去的像素必须已经是用户看到的方向。
+    /// </summary>
+    private static SKBitmap? DecodeOriented(string path, out int width, out int height)
+    {
+        width = height = 0;
+
+        using var codec = SKCodec.Create(path);
+        if (codec is null) return null;
+
+        var origin = codec.EncodedOrigin;
+        var raw = SKBitmap.Decode(path);
+        if (raw is null) return null;
+
+        var swap = SwapsAxes(origin);
+        width = swap ? raw.Height : raw.Width;
+        height = swap ? raw.Width : raw.Height;
+
+        if (origin == SKEncodedOrigin.TopLeft) return raw;
+
+        var oriented = new SKBitmap(new SKImageInfo(width, height, raw.ColorType, raw.AlphaType));
+        using (var canvas = new SKCanvas(oriented))
+        {
+            switch (origin)
+            {
+                case SKEncodedOrigin.TopRight:
+                    canvas.Translate(width, 0);
+                    canvas.Scale(-1, 1);
+                    break;
+                case SKEncodedOrigin.BottomRight:
+                    canvas.Translate(width, height);
+                    canvas.RotateDegrees(180);
+                    break;
+                case SKEncodedOrigin.BottomLeft:
+                    canvas.Translate(0, height);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.LeftTop:
+                    canvas.Scale(-1, 1);
+                    canvas.RotateDegrees(90);
+                    break;
+                case SKEncodedOrigin.RightTop:
+                    canvas.Translate(raw.Height, 0);
+                    canvas.RotateDegrees(90);
+                    break;
+                case SKEncodedOrigin.RightBottom:
+                    canvas.Translate(raw.Height, raw.Width);
+                    canvas.Scale(1, -1);
+                    canvas.RotateDegrees(90);
+                    break;
+                case SKEncodedOrigin.LeftBottom:
+                    canvas.Translate(0, raw.Width);
+                    canvas.RotateDegrees(-90);
+                    break;
+                default:
+                    break;
+            }
+
+            canvas.DrawBitmap(raw, 0, 0);
+        }
+
+        raw.Dispose();
+        return oriented;
+    }
+
+    /// <summary>
+    /// 按像素矩形裁出一张新图落到同一本笔记的 images 目录，返回新文件名。
+    ///
+    /// <para>为什么另存新文件而不是覆盖原图：撤销要能回到裁剪前，而存档里只记文件名；
+    /// 旧文件留在目录里不动，撤销时把文件名换回去就行。笔记被删时整个目录一起清掉。</para>
+    ///
+    /// <para>坐标是「转正后」图片的像素坐标（和界面里看到的一致）。JPEG 仍存 JPEG，
+    /// 其它格式统一转成 PNG，免得遇上不支持的编码器。</para>
+    /// </summary>
+    public static string Crop(string noteId, string sourceFile, int x, int y, int width, int height)
+    {
+        if (string.IsNullOrEmpty(noteId) || string.IsNullOrEmpty(sourceFile))
+            throw new InvalidOperationException("找不到要裁剪的图片。");
+
+        var sourcePath = PathOf(noteId, sourceFile);
+        if (!File.Exists(sourcePath))
+            throw new FileNotFoundException("找不到原图文件。", sourcePath);
+
+        using var bitmap = DecodeOriented(sourcePath, out var naturalW, out var naturalH)
+            ?? throw new InvalidOperationException("这张图片读不出来。");
+
+        if (width <= 0 || height <= 0)
+            throw new ArgumentException("裁剪区域无效。");
+
+        x = Math.Clamp(x, 0, Math.Max(0, naturalW - 1));
+        y = Math.Clamp(y, 0, Math.Max(0, naturalH - 1));
+        width = Math.Clamp(width, 1, naturalW - x);
+        height = Math.Clamp(height, 1, naturalH - y);
+
+        var srcExt = Path.GetExtension(sourceFile).ToLowerInvariant();
+        var jpeg = srcExt is ".jpg" or ".jpeg";
+        var ext = jpeg ? srcExt : ".png";
+        var format = jpeg ? SKEncodedImageFormat.Jpeg : SKEncodedImageFormat.Png;
+
+        using var cropped = new SKBitmap(new SKImageInfo(width, height, bitmap.ColorType, bitmap.AlphaType));
+        using (var canvas = new SKCanvas(cropped))
+        {
+            canvas.Clear(jpeg ? SKColors.White : SKColors.Transparent);
+            canvas.DrawBitmap(
+                bitmap,
+                new SKRect(x, y, x + width, y + height),
+                new SKRect(0, 0, width, height));
+        }
+
+        var dir = DirFor(noteId);
+        Directory.CreateDirectory(dir);
+        var name = Guid.NewGuid().ToString("N")[..12] + ext;
+        var target = Path.Combine(dir, name);
+        var temp = target + ".part";
+
+        try
+        {
+            using (var image = SKImage.FromBitmap(cropped))
+            using (var data = image.Encode(format, jpeg ? 92 : 100))
+            {
+                if (data is null) throw new InvalidOperationException("裁剪结果编码失败。");
+                using var fs = File.Create(temp);
+                data.SaveTo(fs);
+            }
+
+            File.Move(temp, target, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            throw;
+        }
+
+        return name;
     }
 }

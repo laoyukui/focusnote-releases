@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.UI.Xaml;
@@ -32,6 +32,12 @@ public static class PaperKind
     public static bool IsValid(string? kind) => kind is Blank or Lined or Grid;
 
     public static string Clean(string? kind) => IsValid(kind) ? kind! : Grid;
+
+    /// <summary>
+    /// 留白区纸型（1.1.0）：只认横线 / 方格，其它（含空串、老存档）一律当空白 ——
+    /// 留白本来就是白的，兜底成网格会在纸上凭空长出一片格子。
+    /// </summary>
+    public static string CleanMargin(string? kind) => kind is Lined or Grid ? kind! : Blank;
 }
 
 /// <summary>
@@ -156,9 +162,10 @@ public sealed class NoteEntry
     public string? ThumbFile { get; set; }
 
     /// <summary>
-    /// 用户手选的封面 Id：<b>-1 = 没选过，按 Id 自动分配纯色块</b>；
-    /// 0..6 = 7 个鲜艳纯色块；100..123 = 老四组照片；200..223 = 新增照片（A~D 补图 + E/F 两组）。见 CoverPhotos。
-    /// 老数据没有这个字段，反序列化后保留初值 -1，所以升级后封面不会突然全变。
+    /// 用户手选的封面 Id：<b>-1 = 不用封面图，显示首页缩略图</b>
+    ///（缩略图未生成时按 Id 自动配色占位）；0..6 = 7 个手选纯色块；
+    /// 100..123 = 老四组照片；200..223 = 新增照片（A~D 补图 + E/F 两组）。见 CoverPhotos。
+    /// 老数据没有这个字段，反序列化后保留初值 -1；升级后若还没缩略图，会先显示自动纯色块。
     /// 100 起的三位数是后来加的，特意和老值拉开空档，避免旧存档里的意外值被误认成照片。
     /// </summary>
     public int CoverId { get; set; } = -1;
@@ -204,6 +211,27 @@ public sealed class NoteEntry
     /// 老数据没有这一项，反序列化后保留下面的初值，观感和以前完全一致。
     /// </summary>
     public string Tint { get; set; } = PaperTint.Default;
+
+    // ---- 页面留白（1.1.0）----
+    //
+    // 每条页面自己的留白存在 .fnote 里（v7）；这里这四个值只服务「以后新加的页」：
+    // 用户在「页面留白调整」里勾了「包含新增页面」，新页就按这套留白出生。
+    // 老数据没有这几项 → 全 0，页面和以前完全一样。
+
+    public double MarginL { get; set; }
+    public double MarginT { get; set; }
+    public double MarginR { get; set; }
+    public double MarginB { get; set; }
+
+    /// <summary>新页留白区的纸型：blank / lined / grid。</summary>
+    public string MarginPaper { get; set; } = PaperKind.Blank;
+
+    /// <summary>新页默认留白（打包成一个对象，方便直接塞给 CreatePageView）。</summary>
+    [JsonIgnore]
+    public PageMargin MarginSeed => new()
+    {
+        L = MarginL, T = MarginT, R = MarginR, B = MarginB
+    };
 
     public bool Trashed { get; set; }
 
@@ -315,6 +343,14 @@ public sealed class NoteLibrary
 
     public static NoteLibrary Current { get; } = new();
 
+    /// <summary>
+    /// index.json 现在可能由后台保存任务写入，也可能由 UI 线程上的
+    /// 「改封面 / 改标签」直接 Save()。两边都走这把锁，避免同时写同一个 .tmp。
+    /// </summary>
+    private static readonly object IndexIoGate = new();
+    private static long _indexGeneration;
+    private static long _indexWrittenGeneration;
+
     public string RootDir { get; }
     public string NotesDir { get; }
     public string PdfDir { get; }
@@ -343,6 +379,9 @@ public sealed class NoteLibrary
     /// 改结构会让老数据读不出来，而文件夹列表本来就可以为空。
     /// </summary>
     public ObservableCollection<string> Folders { get; } = [];
+
+    private readonly Dictionary<string, string> _folderColors = new(StringComparer.OrdinalIgnoreCase);
+    private string FolderColorsPath => Path.Combine(RootDir, "folder-colors.json");
 
     private NoteLibrary()
     {
@@ -400,6 +439,11 @@ public sealed class NoteLibrary
         }
 
         LoadFolders();
+        LoadFolderColors();
+
+        // 1.2.5：老库 folders.json 里是创建顺序，先按名字排一次，保持升级前后看到的一样；
+        // 之后就完全按用户在首页「上移/下移」调出来的顺序（见 MoveFolder）。
+        EnsureFolderOrderMigrated();
 
         // 纸底默认改成米黄（0.9.128）：老库全是 white，一次性转过来，否则升级后还是满屏白纸。
         MigratePaperTint();
@@ -411,14 +455,43 @@ public sealed class NoteLibrary
     {
         try
         {
-            var json = JsonSerializer.Serialize(Notes.ToList(), Json);
-            var temp = IndexPath + ".tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, IndexPath, overwrite: true);
+            var snapshot = CreateIndexSnapshot();
+            SaveIndexSnapshot(snapshot.Json, snapshot.Generation);
         }
         catch
         {
             // 落盘失败不影响本次使用
+        }
+    }
+
+    /// <summary>在 UI 线程把索引序列化成快照，交给后台写盘用。</summary>
+    public (string Json, long Generation) CreateIndexSnapshot()
+    {
+        var generation = Interlocked.Increment(ref _indexGeneration);
+        return (JsonSerializer.Serialize(Notes.ToList(), Json), generation);
+    }
+
+    /// <summary>把已经序列化好的索引原子写入。可由后台线程调用。</summary>
+    public void SaveIndexSnapshot(string json, long generation)
+    {
+        try
+        {
+            lock (IndexIoGate)
+            {
+                // 后台写盘期间 UI 可能已经保存了更新的索引（改标题/标签/封面）。
+                // 旧快照绝不能覆盖新索引。
+                if (generation < _indexWrittenGeneration) return;
+
+                Directory.CreateDirectory(RootDir);
+                var temp = IndexPath + ".tmp";
+                File.WriteAllText(temp, json);
+                File.Move(temp, IndexPath, overwrite: true);
+                _indexWrittenGeneration = generation;
+            }
+        }
+        catch
+        {
+            // 索引落盘失败不影响本次使用；下一次保存会重试
         }
     }
 
@@ -435,6 +508,62 @@ public sealed class NoteLibrary
             UpdatedAt = DateTime.Now
         });
         Save();
+    }
+
+    /// <summary>
+    /// 1.2.17：首次启动把随包发货的图文说明书当作一份普通 PDF 笔记导入库。
+    /// 之后它和用户自己导入的 PDF 没有任何区别 —— 改名、移动、批注、删除都走标准流程，
+    /// 点开就在软件自己的 PDF 界面里，不借助任何外部阅读器。
+    ///
+    /// <para>只导一次：标记放在库目录之外（同级 LocalAppData\FocusNote 下），
+    /// 备份/还原笔记库不会动它。用户把说明书删了也不会在下次启动又冒回来，
+    /// 只有清空整个 FocusNote 用户数据才算全新。</para>
+    /// </summary>
+    /// <param name="sourcePath">安装包 Assets\Help 里的 PDF 全路径。</param>
+    /// <returns>本次新建的条目；已经导过或源文件不存在时返回 null。</returns>
+    public NoteEntry? SeedManualPdf(string sourcePath)
+    {
+        var flag = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FocusNote", ".manual-seeded-v1217");
+        try
+        {
+            if (File.Exists(flag)) return null;
+
+            // 源缺失就不打标记：等装包正常了还能补上，不把一次性机会浪费在坏包上
+            if (!File.Exists(sourcePath))
+            {
+                InkProbe.Log("MANUAL seed skip: source pdf missing " + sourcePath);
+                return null;
+            }
+
+            var id = NewId();
+            var relative = $"pdfs/{id}.pdf";
+            var target = Path.Combine(RootDir, "pdfs", id + ".pdf");
+            File.Copy(sourcePath, target, overwrite: true);
+
+            var entry = new NoteEntry
+            {
+                Id = id,
+                Title = "使用说明书",
+                Kind = NoteKind.Pdf,
+                PdfFile = relative,
+                Folder = "",
+                PageCount = 0,
+                CreatedAt = DateTime.Now,
+                UpdatedAt = DateTime.Now
+            };
+            Notes.Insert(0, entry);
+            Save();
+            File.WriteAllText(flag, DateTime.Now.ToString("O"));
+            InkProbe.Log($"MANUAL seed ok id={id} title={entry.Title}");
+            return entry;
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("MANUAL seed failed " + ex.Message);
+            return null;
+        }
     }
 
     // ==================== 增删改 ====================
@@ -550,7 +679,9 @@ public sealed class NoteLibrary
         var relative = $"pdfs/{id}.pdf";
         var target = Path.Combine(RootDir, "pdfs", id + ".pdf");
 
-        await Task.Run(() => File.Copy(sourcePath, target, overwrite: true));
+        // 水印版试卷常带「空用户密码 + 所有者密码」，PDFium 能看但 PDFsharp 导不出。
+        // 入库前先洗成无加密副本，老老实实复制只会把雷埋到导出那一刻。
+        await Task.Run(() => PdfSecuritySanitizer.CopySanitized(sourcePath, target));
 
         folder = NormalizeFolder(folder);
         if (folder.Length > 0) EnsureFolderPath(folder);
@@ -618,6 +749,116 @@ public sealed class NoteLibrary
     public void Touch(NoteEntry entry)
     {
         entry.UpdatedAt = DateTime.Now;
+    }
+
+    public const int MaxTagsPerNote = 8;
+    public const int MaxTagLength = 16;
+
+    /// <summary>标签规范化：去 # 前缀、合并空白、限制长度；空串表示无效标签。</summary>
+    public static string NormalizeTag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var text = raw.Trim();
+        while (text.StartsWith('#')) text = text[1..].TrimStart();
+        text = string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (text.Length > MaxTagLength) text = text[..MaxTagLength].TrimEnd();
+        return text;
+    }
+
+    public static List<string> NormalizeTags(IEnumerable<string>? tags)
+    {
+        var result = new List<string>();
+        if (tags is null) return result;
+        foreach (var raw in tags)
+        {
+            var tag = NormalizeTag(raw);
+            if (tag.Length == 0) continue;
+            if (result.Any(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase))) continue;
+            result.Add(tag);
+            if (result.Count >= MaxTagsPerNote) break;
+        }
+        return result;
+    }
+
+    /// <summary>设置一本笔记的标签并落盘。</summary>
+    public void SetTags(NoteEntry entry, IEnumerable<string> tags)
+    {
+        entry.Tags = NormalizeTags(tags);
+        Save();
+    }
+
+    /// <summary>重命名标签；目标名已存在时所有笔记自动合并到目标标签。</summary>
+    public int RenameTag(string oldName, string newName)
+    {
+        var from = NormalizeTag(oldName);
+        var to = NormalizeTag(newName);
+        if (from.Length == 0 || to.Length == 0
+            || string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
+            return 0;
+
+        var changed = 0;
+        foreach (var entry in Notes)
+        {
+            if (!entry.Tags.Any(t => string.Equals(t, from, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            var next = new List<string>();
+            foreach (var raw in entry.Tags)
+            {
+                var tag = string.Equals(raw, from, StringComparison.OrdinalIgnoreCase) ? to : raw;
+                if (next.Any(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase))) continue;
+                next.Add(tag);
+            }
+            entry.Tags = NormalizeTags(next);
+            changed++;
+        }
+
+        if (changed > 0) Save();
+        return changed;
+    }
+
+    /// <summary>删除标签：只移除笔记上的这个标签，不删除任何笔记。</summary>
+    public int DeleteTag(string name)
+    {
+        var target = NormalizeTag(name);
+        if (target.Length == 0) return 0;
+
+        var changed = 0;
+        foreach (var entry in Notes)
+        {
+            if (!entry.Tags.Any(t => string.Equals(t, target, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            entry.Tags = entry.Tags
+                .Where(t => !string.Equals(t, target, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            changed++;
+        }
+
+        if (changed > 0) Save();
+        return changed;
+    }
+
+    /// <summary>全库标签使用统计（按使用次数降序、同次数按名称），供左栏和标签选择器共用。</summary>
+    public List<(string Name, int Count)> GetTagUsage()
+    {
+        var map = new Dictionary<string, (string Name, int Count)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in Notes.Where(n => !n.Trashed))
+        {
+            foreach (var raw in entry.Tags)
+            {
+                var tag = NormalizeTag(raw);
+                if (tag.Length == 0) continue;
+                if (map.TryGetValue(tag, out var current))
+                    map[tag] = (current.Name, current.Count + 1);
+                else
+                    map[tag] = (tag, 1);
+            }
+        }
+        return map.Values
+            .OrderByDescending(x => x.Count)
+            .ThenBy(x => x.Name, StringComparer.CurrentCulture)
+            .ToList();
     }
 
     public void MoveToTrash(NoteEntry entry)
@@ -716,9 +957,9 @@ public sealed class NoteLibrary
     }
 
     /// <summary>
-    /// 0.9.73 一次性升级：纸只留纯白（米黄下线）以后，首页卡片上那些老缩略图还是按米黄画的快照，
-    /// 留着会让首页继续一片米黄、看起来像没生效。这里把旧缩略图整体作废（只是缓存，
-    /// 内容在 fnote 里一个字节都不动），卡片下次出现时按新纸色重画。
+    /// 1.0.0 一次性升级：以前的缩略图复用 PDF 导出通道，导出为了省墨把纸底写死成纯白，
+    /// 于是米黄笔记的卡片还是白纸快照。这里把老的手写笔记缩略图作废（只是缓存，
+    /// fnote 一个字节都不动），下次首页加载时按屏幕纸色重画。
     ///
     /// **PDF 笔记的缩略图一律不动**：它的底是 PDF 自己的页面图，跟纸色无关，
     /// 而且原件要是哪天丢了，这张缩略图就是唯一还能看见它长什么样的东西 —— 不能当成可丢的缓存。
@@ -726,13 +967,13 @@ public sealed class NoteLibrary
     /// 用哨兵文件而不是设置项：不需要给 settings.json 加字段、也不需要处理老文件的缺省值，
     /// 跑过一次就再也不会删用户后来重画的缩略图。重画几十本要几秒，所以只能跑一次。
     /// </summary>
-    public void InvalidateThumbsForWhitePaper()
+    public void InvalidateNoteThumbsForPaperTint()
     {
         try
         {
-            // 0.9.128：纸底又变了（白 → 米黄 #FCF7E4），哨兵换名让作废再跑一遍，
-            // 否则首页卡片还停在白纸快照上。
-            var stamp = Path.Combine(ThumbsDir, ".paper-cream-v9130");
+            // 哨兵按「这次修的问题」命名，和 .paper-cream-v9130 各管各的：
+            // 只重画手写笔记，PDF 缩略图不碰。
+            var stamp = Path.Combine(ThumbsDir, ".thumb-paper-tint-v100");
             if (File.Exists(stamp)) return;
 
             var removed = 0;
@@ -747,7 +988,7 @@ public sealed class NoteLibrary
             }
 
             File.WriteAllText(stamp, DateTime.Now.ToString("o"));
-            InkProbe.Log($"THUMB cleanup 米黄缩略图作废 {removed} 张（PDF 跳过）");
+            InkProbe.Log($"THUMB cleanup 白纸缩略图作废 {removed} 张，按笔记纸色重画（PDF 跳过）");
         }
         catch (Exception ex)
         {
@@ -956,6 +1197,7 @@ public sealed class NoteLibrary
                 note.Folder = target + note.Folder[path.Length..];
         }
 
+        RenameFolderColorKeys(path, target);
         SaveFolders();
         Save();
     }
@@ -983,8 +1225,99 @@ public sealed class NoteLibrary
                 note.Folder = parent;
         }
 
+        RemoveFolderColorKeys(path);
         SaveFolders();
         Save();
+    }
+
+    // ==================== 文件夹排序（1.2.5） ====================
+
+    /// <summary>
+    /// 首次引入「文件夹可自由排序」时做的一次性迁移：老库的 folders.json 里存的是创建顺序，
+    /// 界面此前一直强制按名字排序。这里把它按路径排一次，升级前后看到的顺序一致；
+    /// 之后就完全听用户在首页调出来的顺序。用哨兵文件，只跑一次。
+    /// </summary>
+    public void EnsureFolderOrderMigrated()
+    {
+        try
+        {
+            var stamp = Path.Combine(RootDir, ".folder-order-v1250");
+            if (File.Exists(stamp)) return;
+
+            var sorted = Folders.OrderBy(f => f, StringComparer.CurrentCulture).ToList();
+            if (!sorted.SequenceEqual(Folders, StringComparer.Ordinal))
+            {
+                Folders.Clear();
+                foreach (var f in sorted) Folders.Add(f);
+                SaveFolders();
+            }
+            File.WriteAllText(stamp, DateTime.Now.ToString("O"));
+            InkProbe.Log($"FOLDER-ORDER migrate 按名字初始化 {Folders.Count} 个文件夹");
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("FOLDER-ORDER migrate failed " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 把文件夹在「同级兄弟」里上移 / 下移一位。只改 Folders 里的相对位置并落盘，
+    /// 不动笔记、不动路径。界面侧（左栏树 + 首页卡片）都按 Folders 的先后顺序渲染。
+    /// <para>
+    /// 移动的是整棵子树：比如 <c>教学/物理</c> 上移，它下面所有子文件夹一起跟过去，
+    /// 不会被拆开。实现上先把每一层按当前顺序记下来，交换目标层里 path 和相邻兄弟的位置，
+    /// 再按深度优先重建整个 Folders —— 这样父永远在子前面，树的层级不会乱。
+    /// </para>
+    /// </summary>
+    /// <param name="path">文件夹完整路径。</param>
+    /// <param name="up">true 上移，false 下移。</param>
+    /// <returns>确实挪动了才 true（已经在最上/最下时 false）。</returns>
+    public bool MoveFolder(string path, bool up)
+    {
+        path = NormalizeFolder(path);
+        if (path.Length == 0 || !Folders.Contains(path)) return false;
+
+        var parent = ParentOf(path);
+
+        // 每一层的子项，顺序取自当前 Folders（界面看到的就是这个顺序）
+        var layers = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var f in Folders)
+        {
+            var p = ParentOf(f);
+            if (!layers.TryGetValue(p, out var list)) layers[p] = list = [];
+            list.Add(f);
+        }
+
+        if (!layers.TryGetValue(parent, out var siblings)) return false;
+        var i = siblings.IndexOf(path);
+        var j = i + (up ? -1 : 1);
+        if (i < 0 || j < 0 || j >= siblings.Count) return false;
+
+        (siblings[i], siblings[j]) = (siblings[j], siblings[i]);
+
+        // 深度优先重建：父在前、子紧随，同级顺序就是刚交换过的 siblings
+        var rebuilt = new List<string>(Folders.Count);
+        void Walk(string p)
+        {
+            if (!layers.TryGetValue(p, out var list)) return;
+            foreach (var child in list)
+            {
+                rebuilt.Add(child);
+                Walk(child);
+            }
+        }
+        Walk("");
+
+        // 兜底：异常数据若有路径没被遍历到，追加在末尾，别把文件夹弄丢
+        foreach (var f in Folders)
+            if (!rebuilt.Contains(f, StringComparer.Ordinal)) rebuilt.Add(f);
+
+        Folders.Clear();
+        foreach (var f in rebuilt) Folders.Add(f);
+        SaveFolders();
+
+        InkProbe.Log($"FOLDER-ORDER move {(up ? "up" : "down")} {path} => [{string.Join("|", Folders)}]");
+        return true;
     }
 
     /// <summary>把一本笔记移到某个文件夹（空串 = 未分类）。</summary>
@@ -1062,6 +1395,92 @@ public sealed class NoteLibrary
         }
     }
 
+    public string GetFolderColorKey(string path)
+    {
+        path = NormalizeFolder(path);
+        return _folderColors.TryGetValue(path, out var key)
+            ? FolderColors.Normalize(key)
+            : FolderColors.DefaultKey;
+    }
+
+    public void SetFolderColor(string path, string key)
+    {
+        path = NormalizeFolder(path);
+        if (path.Length == 0) return;
+
+        key = FolderColors.Normalize(key);
+        if (key == FolderColors.DefaultKey) _folderColors.Remove(path);
+        else _folderColors[path] = key;
+        SaveFolderColors();
+    }
+
+    private void LoadFolderColors()
+    {
+        _folderColors.Clear();
+        if (!File.Exists(FolderColorsPath)) return;
+        try
+        {
+            var data = JsonSerializer.Deserialize<Dictionary<string, string>>(
+                File.ReadAllText(FolderColorsPath), Json);
+            if (data is null) return;
+            foreach (var (path, key) in data)
+            {
+                var normalized = NormalizeFolder(path);
+                if (normalized.Length == 0) continue;
+                var color = FolderColors.Normalize(key);
+                if (color != FolderColors.DefaultKey) _folderColors[normalized] = color;
+            }
+        }
+        catch
+        {
+            // 颜色文件坏了只影响图标颜色，不能挡住笔记库加载
+        }
+    }
+
+    private void SaveFolderColors()
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(
+                _folderColors.ToDictionary(x => x.Key, x => x.Value), Json);
+            var temp = FolderColorsPath + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, FolderColorsPath, overwrite: true);
+        }
+        catch
+        {
+            // 与 folders.json 一样：落盘失败不影响本次使用
+        }
+    }
+
+    private void RenameFolderColorKeys(string oldPath, string newPath)
+    {
+        if (_folderColors.Count == 0) return;
+        var prefix = oldPath + "/";
+        var moved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (path, key) in _folderColors)
+        {
+            if (path == oldPath) moved[newPath] = key;
+            else if (path.StartsWith(prefix, StringComparison.Ordinal))
+                moved[newPath + path[oldPath.Length..]] = key;
+            else moved[path] = key;
+        }
+        _folderColors.Clear();
+        foreach (var (path, key) in moved) _folderColors[path] = key;
+        SaveFolderColors();
+    }
+
+    private void RemoveFolderColorKeys(string path)
+    {
+        if (_folderColors.Count == 0) return;
+        var prefix = path + "/";
+        foreach (var key in _folderColors.Keys
+                     .Where(p => p == path || p.StartsWith(prefix, StringComparison.Ordinal))
+                     .ToList())
+            _folderColors.Remove(key);
+        SaveFolderColors();
+    }
+
     private string NextUntitled(string baseName)
     {
         var candidate = baseName;
@@ -1089,6 +1508,12 @@ public static class AppSettings
 
     /// <summary>上次用的是第几档（0 细 / 1 中 / 2 粗）。</summary>
     public static int WidthStep { get; private set; } = 1;
+
+    /// <summary>
+    /// 橡皮半径（页内 DIP），独立于笔的三档粗细。四档：6 / 12 / 22 / 40，
+    /// 老设置文件没有这一项时按 12（相当于原来的中档）走。
+    /// </summary>
+    public static double EraserRadius { get; private set; } = 12;
 
     /// <summary>工具栏三个色位的颜色。0.9.24 起可以由调色盘自由改，改完要记住。</summary>
     public static string[] ColorDots { get; private set; } = ["#1E1B17", "#C0392B", "#2F5876"];
@@ -1141,6 +1566,35 @@ public static class AppSettings
     public static bool BeautifySingle { get; private set; } = true;
 
     /// <summary>
+    /// 1.8.1 起默认开启的“可靠美化”模式：
+    /// 不再让未经校准的单字 ONNX 首选、数字几何规则和孤立图形识别覆盖系统整词结果。
+    /// 这些路径曾制造大量“认错成常用字/数字”的问题；关闭本开关只用于对比排查，
+    /// 不是推荐配置。旧设置没有此字段时默认为 true，升级后自动止损。
+    /// </summary>
+    public static bool BeautifySafeMode { get; private set; } = true;
+
+    /// <summary>
+    /// 是否允许抬笔后无人确认地自动把笔迹改成印刷体。
+    /// 1.8.1：系统 InkAnalyzer 没有提供经过校准的置信度；真机试用仍出现把连笔片段认成
+    /// “力学/基础/人力学”等的替换。因此默认关闭自动提交，只保留用户主动圈选的“美化”。
+    /// 等行级模型接入并通过独立校准集验收后，才由新路径重新开启。
+    /// </summary>
+    public static bool BeautifyAutoCommit { get; private set; }
+
+    /// <summary>
+    /// 1.8.1：使用离线行级 PP-OCRv5 + 保守置信闸门的自动美化（与旧未校准 InkAnalyzer 自动提交分离）。
+    /// 默认开启；只自动提交高置信、含汉字的短书写块，低置信保持手写。旧 BeautifyAutoCommit 仍默认关闭。
+    /// </summary>
+    public static bool BeautifyLineOcrAuto { get; private set; } = true;
+
+    /// <summary>
+    /// 1.8.11：纯数字/纯序号块（整块不含汉字，如「1.」「（2）」「12」「3.14」「①」）也自动美化。
+    /// 默认关闭：只在行级 OCR 闸门里额外放行 IsPureDigitOrdinal 白名单文法，且门槛抬高到
+    /// 平均 ≥0.99 / 最低 ≥0.95；单个裸数字（"5"）不自动转。关着时行为与旧版完全一致。
+    /// </summary>
+    public static bool BeautifyDigitsAuto { get; private set; }
+
+    /// <summary>
     /// 0.9.87：个人字形记忆。老设置文件里没有这一项，默认开（新功能不该悄悄不生效）。
     /// </summary>
     public static bool PersonalGlyphsEnabled { get; private set; } = true;
@@ -1164,11 +1618,27 @@ public static class AppSettings
     /// <summary>备份目录。空表示还没选过，用 <see cref="Services.BackupService.DefaultDir"/>。</summary>
     public static string BackupDir { get; private set; } = "";
 
-    /// <summary>备份时要不要连 PDF 原件一起打包（默认不带：教材 PDF 动辄几百兆）。</summary>
-    public static bool BackupWithPdf { get; private set; }
+    /// <summary>
+    /// 备份时要不要连 PDF 原件一起放进备份库。**默认开**（1.9.0）：
+    /// 对象库只传一次，之后改笔记不再重复上传 PDF；换机 / 重装才拿得回教材。
+    /// 老设置文件里的 false 是旧默认值不是用户主动关过，所以用 <see cref="BackupWithPdfSet"/> 区分。
+    /// </summary>
+    public static bool BackupWithPdf { get; private set; } = true;
+
+    /// <summary>用户有没有在新版本里显式改过「连 PDF 备份」这个勾选。</summary>
+    private static bool BackupWithPdfSet { get; set; }
 
     /// <summary>自动备份开关（默认关：首次使用要用户自己开，不绑架）。</summary>
     public static bool AutoBackup { get; private set; }
+
+    /// <summary>最近一次校验备份库里某份快照的时间（UTC，ISO 8601）。空表示没校验过。</summary>
+    public static string BackupLastVerifyAtUtc { get; private set; } = "";
+
+    /// <summary>最近一次校验的是哪份快照（清单 id）。</summary>
+    public static string BackupLastVerifyId { get; private set; } = "";
+
+    /// <summary>最近一次校验结果一句话（通过 / 未通过），给还原页在没选中快照时显示。</summary>
+    public static string BackupLastVerifyText { get; private set; } = "";
 
     /// <summary>自动备份间隔（分钟），默认 15，范围 5~120。</summary>
     public static int AutoBackupMinutes { get; private set; } = 15;
@@ -1179,8 +1649,11 @@ public static class AppSettings
     /// <summary>界面主题。"System" / "Light" / "Dark"，其余值一律按跟随系统处理。</summary>
     public static string Theme { get; private set; } = "System";
 
-    /// <summary>首页左栏宽度（像素）。默认 258，范围 200~380。落盘后由设置文件恢复。</summary>
-    public static double SidebarWidth { get; private set; } = 258;
+    /// <summary>首页左栏宽度（像素）。默认 236，范围 200~380。落盘后由设置文件恢复。</summary>
+    public static double SidebarWidth { get; private set; } = 236;
+
+    /// <summary>最近一次打开的笔记 Id；首页「继续上次」用它选主卡，空或已删除时退回最近编辑。</summary>
+    public static string LastOpenedId { get; private set; } = "";
 
     /// <summary>首启迁移向导是否已执行过（避免每次启动都问是否导入旧库）。</summary>
     public static bool LegacyImportDone { get; private set; }
@@ -1190,6 +1663,15 @@ public static class AppSettings
     /// 0.7.0 新增，默认封面视图（老用户升级后看到的样子不变）。
     /// </summary>
     public static string HomeView { get; private set; } = "cover";
+
+    /// <summary>
+    /// 首页大标题里逗号后的欢迎语（默认「欢迎回来」）。前半句时间段问候（夜深了 / 上午好 / 下午好 / 晚上好）始终自动变。
+    /// 最长 <see cref="HomeGreetingMaxLength"/> 个字。
+    /// </summary>
+    public static string HomeGreetingCustom { get; private set; } = "";
+
+    /// <summary>自定义欢迎语的字符上限（首页大标题是衬线大字，太长会撑出栏宽）。</summary>
+    public const int HomeGreetingMaxLength = 24;
 
     /// <summary>
     /// 0.9.78：首页文件夹板块里被折叠的文件夹路径。
@@ -1217,12 +1699,23 @@ public static class AppSettings
     /// <summary>免费试用条款的首启告知是否已看过（只看一次，避免每天开机都弹）。</summary>
     public static bool TrialNoticeShown { get; private set; }
 
+    /// <summary>上次检查更新的 UTC 时间（ISO 8601）。空表示从没查过。</summary>
+    public static string LastUpdateCheckUtc { get; private set; } = "";
+
+    /// <summary>用户点过「跳过此版」的版本号；该版本不再自动提醒，出更新的版本照常提醒。</summary>
+    public static string SkippedUpdate { get; private set; } = "";
+
+    /// <summary>用户点过「稍后」的版本和 snooze 到期时间；到期后恢复提醒。</summary>
+    public static string SnoozedUpdateVersion { get; private set; } = "";
+    public static string SnoozedUpdateUntilUtc { get; private set; } = "";
+
     /// <summary>落盘的形状。字段名就是 json 里的键名，别随便改。</summary>
     private sealed class Data
     {
         public int LaserSeconds { get; set; } = 3;
         public double[] InkWidths { get; set; } = [2, 4, 8];
         public int WidthStep { get; set; } = 1;
+        public double EraserRadius { get; set; } = 12;
         public string[] ColorDots { get; set; } = ["#1E1B17", "#C0392B", "#2F5876"];
         public Dictionary<string, string> ToolColors { get; set; } = [];
         public Dictionary<string, int> ToolWidthSteps { get; set; } = [];
@@ -1237,20 +1730,34 @@ public static class AppSettings
         public string BeautifyFont { get; set; } = "";
         public bool BeautifySingle { get; set; }
         public bool BeautifySingleChosen { get; set; }
+        public bool BeautifySafeMode { get; set; } = true;
+        public bool BeautifyAutoCommit { get; set; }
+        public bool BeautifyLineOcrAuto { get; set; } = true;
+        public bool BeautifyDigitsAuto { get; set; }
         public bool PersonalGlyphsEnabled { get; set; } = true;
         public bool OchwHwrEnabled { get; set; } = true;
         public bool SnapShapes { get; set; } = true;
         public string BackupDir { get; set; } = "";
-        public bool BackupWithPdf { get; set; }
+        public bool BackupWithPdf { get; set; } = true;
+        public bool BackupWithPdfSet { get; set; }
+        public string BackupLastVerifyAtUtc { get; set; } = "";
+        public string BackupLastVerifyId { get; set; } = "";
+        public string BackupLastVerifyText { get; set; } = "";
         public bool AutoBackup { get; set; }
         public int AutoBackupMinutes { get; set; } = 15;
         public int AutoKeepCount { get; set; } = 10;
         public string Theme { get; set; } = "System";
         public double SidebarWidth { get; set; }
+        public string LastOpenedId { get; set; } = "";
         public bool LegacyImportDone { get; set; }
         public string HomeView { get; set; } = "cover";
+        public string HomeGreetingCustom { get; set; } = "";
         public string[] CollapsedFolders { get; set; } = [];
         public bool TrialNoticeShown { get; set; }
+        public string LastUpdateCheckUtc { get; set; } = "";
+        public string SkippedUpdate { get; set; } = "";
+        public string SnoozedUpdateVersion { get; set; } = "";
+        public string SnoozedUpdateUntilUtc { get; set; } = "";
     }
 
     public static void Load()
@@ -1270,6 +1777,7 @@ public static class AppSettings
             }
 
             WidthStep = Math.Clamp(data.WidthStep, 0, 2);
+            EraserRadius = Math.Clamp(data.EraserRadius, 6, 40);
 
             // 老设置文件里没有这两项（0.9.23 及以前），保持默认配色即可
             if (data.ColorDots is { Length: 3 })
@@ -1313,12 +1821,20 @@ public static class AppSettings
             // 选过就一律按新默认（开）走，避免升级后单字还是不美化。
             BeautifySingleChosen = data.BeautifySingleChosen;
             BeautifySingle = BeautifySingleChosen ? data.BeautifySingle : true;
+            BeautifySafeMode = data.BeautifySafeMode;
+            BeautifyAutoCommit = data.BeautifyAutoCommit;
+            BeautifyLineOcrAuto = data.BeautifyLineOcrAuto;
+            BeautifyDigitsAuto = data.BeautifyDigitsAuto;
             // 老文件反序列化得到的是字段初值 true；显式关过才为 false。
             PersonalGlyphsEnabled = data.PersonalGlyphsEnabled;
             OchwHwrEnabled = data.OchwHwrEnabled;
             SnapShapes = data.SnapShapes;
             BackupDir = data.BackupDir ?? "";
-            BackupWithPdf = data.BackupWithPdf;
+            BackupWithPdfSet = data.BackupWithPdfSet;
+            BackupWithPdf = BackupWithPdfSet ? data.BackupWithPdf : true;
+            BackupLastVerifyAtUtc = data.BackupLastVerifyAtUtc ?? "";
+            BackupLastVerifyId = data.BackupLastVerifyId ?? "";
+            BackupLastVerifyText = data.BackupLastVerifyText ?? "";
             AutoBackup = data.AutoBackup;
             AutoBackupMinutes = Math.Clamp(data.AutoBackupMinutes, 5, 120);
             AutoKeepCount = Math.Clamp(data.AutoKeepCount, 3, 50);
@@ -1326,9 +1842,11 @@ public static class AppSettings
 
             if (data.SidebarWidth is >= 200 and <= 380)
                 SidebarWidth = data.SidebarWidth;
+            LastOpenedId = data.LastOpenedId ?? "";
 
             LegacyImportDone = data.LegacyImportDone;
             HomeView = data.HomeView == "list" ? "list" : "cover";
+            HomeGreetingCustom = CleanHomeGreeting(data.HomeGreetingCustom);
 
             if (data.CollapsedFolders is { Length: > 0 })
             {
@@ -1341,6 +1859,10 @@ public static class AppSettings
             }
 
             TrialNoticeShown = data.TrialNoticeShown;
+            LastUpdateCheckUtc = data.LastUpdateCheckUtc ?? "";
+            SkippedUpdate = data.SkippedUpdate ?? "";
+            SnoozedUpdateVersion = data.SnoozedUpdateVersion ?? "";
+            SnoozedUpdateUntilUtc = data.SnoozedUpdateUntilUtc ?? "";
         }
         catch
         {
@@ -1386,6 +1908,28 @@ public static class AppSettings
         Save();
     }
 
+    /// <summary>记一次更新检查的时间（现在主要用于诊断；是否查更新看每次启动）。</summary>
+    public static void MarkUpdateChecked()
+    {
+        LastUpdateCheckUtc = DateTime.UtcNow.ToString("O");
+        Save();
+    }
+
+    /// <summary>记住用户跳过的版本；出更新的版本照常提醒。</summary>
+    public static void SkipUpdate(string version)
+    {
+        SkippedUpdate = version ?? "";
+        Save();
+    }
+
+    /// <summary>「稍后」：同一版本在指定时间内不再提醒，过了时间再提示。</summary>
+    public static void SnoozeUpdate(string version, TimeSpan duration)
+    {
+        SnoozedUpdateVersion = version ?? "";
+        SnoozedUpdateUntilUtc = DateTime.UtcNow.Add(duration).ToString("O");
+        Save();
+    }
+
     public static void SetLaserSeconds(int seconds)
     {
         LaserSeconds = Math.Clamp(seconds, 0, 120);
@@ -1408,6 +1952,13 @@ public static class AppSettings
                 .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value is >= 0 and <= 2)
                 .ToDictionary(kv => kv.Key, kv => kv.Value);
 
+        Save();
+    }
+
+    /// <summary>保存橡皮半径。页内 DIP，限 6~40，和笔的三档粗细互不影响。</summary>
+    public static void SetEraserRadius(double radius)
+    {
+        EraserRadius = Math.Clamp(radius, 6, 40);
         Save();
     }
 
@@ -1463,6 +2014,33 @@ public static class AppSettings
         Save();
     }
 
+    /// <summary>可靠美化模式。默认开；仅保留作对比/回归开关，关掉会恢复旧的高风险自动覆盖。</summary>
+    public static void SetBeautifySafeMode(bool on)
+    {
+        BeautifySafeMode = on;
+        Save();
+    }
+
+    /// <summary>仅供校准模型接入后的验收/回滚开关；未校准时不要打开。</summary>
+    public static void SetBeautifyAutoCommit(bool on)
+    {
+        BeautifyAutoCommit = on;
+        Save();
+    }
+
+    public static void SetBeautifyLineOcrAuto(bool on)
+    {
+        BeautifyLineOcrAuto = on;
+        Save();
+    }
+
+    /// <summary>纯数字/纯序号块自动美化开关（默认关）。只加行级 OCR 闸门白名单，不影响手动圈选路径。</summary>
+    public static void SetBeautifyDigitsAuto(bool on)
+    {
+        BeautifyDigitsAuto = on;
+        Save();
+    }
+
     public static void SetPersonalGlyphsEnabled(bool on)
     {
         PersonalGlyphsEnabled = on;
@@ -1481,6 +2059,31 @@ public static class AppSettings
         // 否则设置里存的值和实际用的路径不一致，下次排查得猜。
         BackupDir = Services.BackupService.NormalizeBackupDir(dir ?? "");
         BackupWithPdf = withPdf;
+        BackupWithPdfSet = true;
+        Save();
+    }
+
+    /// <summary>只改备份库位置（PDF 勾选保持原样）。</summary>
+    public static void SetBackupDir(string dir)
+    {
+        BackupDir = Services.BackupService.NormalizeBackupDir(dir ?? "");
+        Save();
+    }
+
+    /// <summary>记「连 PDF 原件一起进备份库」的勾选（显式改过才算用户选择）。</summary>
+    public static void SetBackupWithPdf(bool on)
+    {
+        BackupWithPdf = on;
+        BackupWithPdfSet = true;
+        Save();
+    }
+
+    /// <summary>记最近一次校验结果（本机设置，不进仓库）。</summary>
+    public static void SetBackupVerify(string snapshotId, string summary)
+    {
+        BackupLastVerifyAtUtc = DateTime.UtcNow.ToString("O");
+        BackupLastVerifyId = snapshotId ?? "";
+        BackupLastVerifyText = summary ?? "";
         Save();
     }
 
@@ -1533,6 +2136,32 @@ public static class AppSettings
         Save();
     }
 
+    /// <summary>记首页大标题逗号后的欢迎语（空 = 用默认的「欢迎回来」）。</summary>
+    public static void SetHomeGreeting(string? text)
+    {
+        var clean = CleanHomeGreeting(text);
+        if (HomeGreetingCustom == clean) return;
+        HomeGreetingCustom = clean;
+        Save();
+    }
+
+    /// <summary>去掉首尾空白、开头多余的逗号、换行折成空格，并按 <see cref="HomeGreetingMaxLength"/> 截断。</summary>
+    private static string CleanHomeGreeting(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var oneLine = string.Join(" ", text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Trim();
+        oneLine = oneLine.TrimStart('，', ',', '、', ' ');
+        return oneLine.Length > HomeGreetingMaxLength ? oneLine[..HomeGreetingMaxLength] : oneLine;
+    }
+
+    /// <summary>记最近打开的笔记 Id，首页「继续上次」下次启动仍能接着写。</summary>
+    public static void SetLastOpened(string id)
+    {
+        if (string.IsNullOrEmpty(id) || LastOpenedId == id) return;
+        LastOpenedId = id;
+        Save();
+    }
+
     /// <summary>0.9.78：记住文件夹板块的折叠状态（传空集合＝全部展开）。</summary>
     public static void SetCollapsedFolders(IEnumerable<string> paths)
     {
@@ -1556,11 +2185,12 @@ public static class AppSettings
     {
         try
         {
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(new Data
+            var json = JsonSerializer.Serialize(new Data
             {
                 LaserSeconds = LaserSeconds,
                 InkWidths = InkWidths,
                 WidthStep = WidthStep,
+                EraserRadius = EraserRadius,
                 ColorDots = ColorDots,
                 ToolColors = ToolColors,
                 ToolWidthSteps = ToolWidthSteps,
@@ -1575,20 +2205,38 @@ public static class AppSettings
                 BeautifyFont = BeautifyFont,
                 BeautifySingle = BeautifySingle,
                 BeautifySingleChosen = BeautifySingleChosen,
+                BeautifySafeMode = BeautifySafeMode,
+                BeautifyAutoCommit = BeautifyAutoCommit,
+                BeautifyLineOcrAuto = BeautifyLineOcrAuto,
+                BeautifyDigitsAuto = BeautifyDigitsAuto,
                 PersonalGlyphsEnabled = PersonalGlyphsEnabled,
+                OchwHwrEnabled = OchwHwrEnabled,
                 SnapShapes = SnapShapes,   // 漏写会把「关掉一笔成型」在重启后悄悄恢复成开
                 BackupDir = BackupDir,
                 BackupWithPdf = BackupWithPdf,
+                BackupWithPdfSet = BackupWithPdfSet,
+                BackupLastVerifyAtUtc = BackupLastVerifyAtUtc,
+                BackupLastVerifyId = BackupLastVerifyId,
+                BackupLastVerifyText = BackupLastVerifyText,
                 AutoBackup = AutoBackup,
                 AutoBackupMinutes = AutoBackupMinutes,
                 AutoKeepCount = AutoKeepCount,
                 Theme = Theme,
                 SidebarWidth = SidebarWidth,
+                LastOpenedId = LastOpenedId,
                 LegacyImportDone = LegacyImportDone,
                 HomeView = HomeView,
+                HomeGreetingCustom = HomeGreetingCustom,
                 CollapsedFolders = CollapsedFolders,
-                TrialNoticeShown = TrialNoticeShown
-            }));
+                TrialNoticeShown = TrialNoticeShown,
+                LastUpdateCheckUtc = LastUpdateCheckUtc,
+                SkippedUpdate = SkippedUpdate,
+                SnoozedUpdateVersion = SnoozedUpdateVersion,
+                SnoozedUpdateUntilUtc = SnoozedUpdateUntilUtc
+            });
+            var temp = FilePath + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, FilePath, overwrite: true);
         }
         catch
         {

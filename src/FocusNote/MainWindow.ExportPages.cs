@@ -116,7 +116,9 @@ public sealed partial class MainWindow
         {
             Text = PageRange.Format(Enumerable.Range(0, total)),
             PlaceholderText = "全部页；例：1, 3, 5-8, 12-",
-            FontSize = 13
+            FontSize = 14,
+            Height = 42,
+            CornerRadius = new CornerRadius(10)
         };
 
         var status = new TextBlock
@@ -130,7 +132,7 @@ public sealed partial class MainWindow
 
         var grid = new GridView
         {
-            Height = 276,
+            Height = 248,
             Padding = new Thickness(0, 4, 0, 4),
             SelectionMode = ListViewSelectionMode.None,
             IsItemClickEnabled = true,
@@ -210,33 +212,46 @@ public sealed partial class MainWindow
             Say(selected.Count == 0 ? "未选择页面" : $"已选 {selected.Count} 页", mutedBrush);
         };
 
-        // 虚拟化滚到哪页才渲哪页；PDF 页拿真实缩略图，空白笔记只显示页码白纸。
+        // 虚拟化滚到哪页才渲哪页：PDF 页拿真实缩略图，手写笔记把单页导成临时 PDF 再栅格化。
         var pending = new HashSet<int>();
         grid.ContainerContentChanging += async (_, args) =>
         {
             if (args.Item is not ExportPageItem item || item.Source is not null) return;
-            if (session.Doc is null) return;
             if (!pending.Add(item.PageIndex)) return;
 
             try
             {
-                await _thumbGate.WaitAsync();
-                try
+                SoftwareBitmap? bitmap;
+                if (session.Doc is { } doc)
                 {
-                    if (item.Source is not null) return;
-
-                    var ink = await CollectPageInkAsync(item.PageIndex);
-                    var bitmap = await Task.Run(() =>
-                        session.Doc.RenderPage(item.PageIndex, ThumbRenderWidth / 2, ink));
-
-                    var source = new SoftwareBitmapSource();
-                    await source.SetBitmapAsync(bitmap);
-                    item.Source = source;
+                    // PDF 页：底图 + 批注，和侧栏缩略图共用那把 PDFium 信号量
+                    await _thumbGate.WaitAsync();
+                    try
+                    {
+                        if (item.Source is not null) return;
+                        var ink = await CollectPageInkAsync(item.PageIndex);
+                        bitmap = await Task.Run(() =>
+                            doc.RenderPage(item.PageIndex, ThumbRenderWidth / 2, ink));
+                    }
+                    finally
+                    {
+                        _thumbGate.Release();
+                    }
                 }
-                finally
+                else
                 {
-                    _thumbGate.Release();
+                    // 手写笔记：没有原 PDF 可叠，走「单页 → 临时 PDF → 栅格化」。
+                    // 这条路径和首页封面 / 真导出同源，纸纹、笔锋、文字、图片都在。
+                    // PDFium 只在栅格化那一下要串行化，导 PDF 是 PDFsharp，不占锁。
+                    bitmap = await RenderNotePageThumbAsync(session, item.PageIndex,
+                        ThumbRenderWidth / 2);
                 }
+
+                if (bitmap is null) return;
+                var source = new SoftwareBitmapSource();
+                try { await source.SetBitmapAsync(bitmap); }
+                finally { bitmap.Dispose(); }
+                item.Source = source;
             }
             catch (Exception ex)
             {
@@ -280,25 +295,96 @@ public sealed partial class MainWindow
             Margin = new Thickness(0, 10, 0, 0)
         };
 
-        var stack = new StackPanel { Width = 420 };
+        // 步骤条：1 选择页面 · 2 导出设置 · 3 完成
+        var steps = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0, Margin = new Thickness(0, 0, 0, 2) };
+        void AddStep(string label, bool done, bool active, bool last)
+        {
+            var circle = new Border
+            {
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                Background = active ? Res("Accent") : done ? Res("OkSoftBg") : Res("HoverBg"),
+                BorderBrush = active || done ? Res("Accent") : Res("Divider"),
+                BorderThickness = new Thickness(active ? 0 : 1),
+                Child = done
+                    ? new FontIcon
+                    {
+                        Glyph = "\uF28E", FontFamily = IconFace, FontSize = 10,
+                        Foreground = Res("OkSoftText"),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                    : new TextBlock
+                    {
+                        Text = label[..1],
+                        FontSize = 10.5,
+                        Foreground = active ? new SolidColorBrush(Microsoft.UI.Colors.White) : Res("TextTertiary"),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+            };
+            var text = new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = active ? Res("AccentDeep") : done ? Res("TextSecondary") : Res("TextTertiary"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var item = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            item.Children.Add(circle);
+            item.Children.Add(text);
+            steps.Children.Add(item);
+            if (!last)
+            {
+                steps.Children.Add(new Border
+                {
+                    Width = 28,
+                    Height = 1,
+                    Background = Res("Divider"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 8, 0)
+                });
+            }
+        }
+        AddStep("选择页面", false, true, false);
+        AddStep("导出设置", false, false, false);
+        AddStep("完成", false, false, true);
+
+        var stack = new StackPanel { Width = 476, Spacing = 8 };
+        stack.Children.Add(steps);
         stack.Children.Add(new TextBlock
         {
             Text = $"{session.Entry.Title} · 共 {total} 页",
-            FontSize = 12,
-            Foreground = mutedBrush,
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
             TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 0, 0, 8)
+            Margin = new Thickness(0, 2, 0, 0)
         });
-        stack.Children.Add(new TextBlock { Text = "页码范围", FontSize = 13, Margin = new Thickness(0, 0, 0, 4) });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "选择要导出的页面",
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextSecondary"),
+            Margin = new Thickness(0, 4, 0, 0)
+        });
         stack.Children.Add(rangeBox);
         stack.Children.Add(quick);
         stack.Children.Add(status);
-        stack.Children.Add(new TextBlock
+        stack.Children.Add(new Border
         {
-            Text = "点缩略图也能勾选；导出顺序始终按页码升序。",
-            FontSize = 12,
-            Foreground = mutedBrush,
-            Margin = new Thickness(0, 8, 0, 0)
+            Padding = new Thickness(11, 9, 11, 9),
+            CornerRadius = new CornerRadius(11),
+            Background = Res("AccentFaint"),
+            Child = new TextBlock
+            {
+                Text = "点缩略图也能勾选；导出顺序始终按页码升序。",
+                FontSize = 11.5,
+                Foreground = Res("TextSecondary"),
+                TextWrapping = TextWrapping.Wrap
+            }
         });
         stack.Children.Add(grid);
         stack.Children.Add(skip);
@@ -308,8 +394,10 @@ public sealed partial class MainWindow
         var dialog = new FocusDialog
         {
             Title = "导出选中页",
+            Subtitle = $"第 1 步，共 3 步 · 已选 {total} 页",
             Content = stack,
             PrimaryButtonText = "下一步",
+            PrimaryButtonIcon = "\uF2B1",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot
@@ -348,6 +436,117 @@ public sealed partial class MainWindow
 
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
         return choice;
+    }
+
+    /// <summary>
+    /// 手写笔记某一页的缩略图。没有原 PDF 可叠，先把这一页导成单页临时 PDF，
+    /// 再交给 PDFium 栅格化——和首页封面（<see cref="NoteThumbRenderer"/>）走同一条路，
+    /// 纸型底纹、笔锋、美化后的文字、插入的图片全都复用导出那套代码，
+    /// 不会像 RenderTargetBitmap 那样抓不到合成层上的墨迹。
+    ///
+    /// <para>纸色按屏幕走（matchScreenPaper）：弹窗是给用户认页用的，
+    /// 米黄本就该显示米黄；真导出仍按白纸省墨，两条路互不影响。</para>
+    /// </summary>
+    private async Task<SoftwareBitmap?> RenderNotePageThumbAsync(
+        EditorSession session, int index, int pixelWidth)
+    {
+        if (index < 0 || index >= session.Pages.Count) return null;
+
+        var papers = new List<string>(session.Pages.Count);
+        foreach (var p in session.Pages) papers.Add(p.Paper);
+        var tint = PaperTint.Clean(session.Entry.Tint);
+
+        // 墨迹层是按视口懒加载的；缩略图可能请求一个从没滚到过的页。
+        // 先补装再 CollectInk，否则那一页的笔迹还在存档里没进容器，缩略图又是一张白纸。
+        await EnsurePageInkAsync(session, session.Pages[index]);
+        var pages = CollectInk([index]);
+        if (pages.Count == 0) return null;
+
+        var tempPdf = Path.Combine(
+            Path.GetTempPath(), $"fn-export-thumb-{session.Entry.Id}-{index}-{Guid.NewGuid():N}.pdf");
+        try
+        {
+            await Task.Run(() => PdfExporter.ExportNote(
+                tempPdf, pages, papers, tint, matchScreenPaper: true));
+
+            // PDFium 不能并行，栅格化那一下也必须过 _thumbGate
+            await _thumbGate.WaitAsync();
+            try
+            {
+                using var doc = Services.PdfDocument.Open(tempPdf);
+                if (doc.PageCount == 0) return null;
+                return doc.RenderPage(0, pixelWidth);
+            }
+            finally
+            {
+                _thumbGate.Release();
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempPdf)) File.Delete(tempPdf); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 自检：给每页写一条明显的墨迹并存盘，再打开选页弹窗截图。
+    /// 专门验「手写笔记的导出缩略图能看见墨迹」——这条路径以前被整个跳过，
+    /// 截图里三页全白，正是用户报的现象。
+    /// </summary>
+    public async Task ExportThumbInkProbeForTestAsync(string outDir)
+    {
+        if (_active is not { } session)
+        {
+            InkProbe.Log("EXPORT-THUMB-INK no session");
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(outDir);
+
+            // 每页写一条横线 + 一条竖线，粗到缩略图里也一定看得见
+            for (var i = 0; i < session.Pages.Count; i++)
+            {
+                var page = session.Pages[i];
+                await EnsurePageInkAsync(session, page);
+                AddProbeStroke(page, 40, 120, page.W - 40, 120);
+                AddProbeStroke(page, 80, 60, 80, page.H - 60);
+            }
+
+            await SaveActiveAsync();
+            InkProbe.Log($"EXPORT-THUMB-INK wrote strokes to {session.Pages.Count} pages");
+
+            FrameworkElement? host = null;
+            var task = ShowExportRangeDialogAsync(session, h => host = h);
+            await Task.Delay(2200);
+
+            var shot = "none";
+            if (host is not null)
+            {
+                var bitmap = new RenderTargetBitmap();
+                await bitmap.RenderAsync(host);
+                var pixels = (await bitmap.GetPixelsAsync()).ToArray();
+                var path = Path.Combine(outDir, "export-ink.png");
+                using (var file = File.Create(path))
+                {
+                    var encoder = await BitmapEncoder.CreateAsync(
+                        BitmapEncoder.PngEncoderId, file.AsRandomAccessStream());
+                    encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                        (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels);
+                    await encoder.FlushAsync();
+                }
+                shot = path;
+            }
+
+            FocusDialog.CloseAll();
+            await task;
+            InkProbe.Log($"EXPORT-THUMB-INK ok shot={shot}");
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("EXPORT-THUMB-INK fail " + ex);
+        }
     }
 
     /// <summary>

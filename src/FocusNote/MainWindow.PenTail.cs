@@ -61,12 +61,14 @@ public sealed partial class MainWindow
     /// </summary>
     private bool PenTailActive =>
         _active is not null
-        && !_canvasHostBlocked          // 弹窗盖着时不能擦（笔会写进弹窗底下）
+        && !_canvasHostBlocked          // 模态弹窗盖着时不能擦（笔会写进弹窗底下）
         && !HasOpenContentDialog()      // 对话框同理
-        && !HasOpenEditorPanel()        // 计算器 / 点名 / AI 面板压在纸上，别擦到面板底下的字
+        // 1.8.14：不再因为计算器 / 点名开着就停掉笔尾。
+        // 1.8.13 起这两块面板是紧贴自身区域的窗口级 Popup，只压在各自那一块上，
+        // 其余画布照常可写；笔尾在面板外应该同样能擦。笔落在面板上时指针属于
+        // 那个 Popup 窗口，本来也不会走到画布的擦除逻辑。
         && Services.LicenseGate.CanEdit
         && _tool != ToolKind.Eraser     // 橡皮工具自己就在擦，别擦两份
-        && _bandMode == BandMode.None   // 插空白区时那根指针归 BandPressed
         && ThumbPanel.Visibility != Visibility.Visible;
 
     /// <summary>

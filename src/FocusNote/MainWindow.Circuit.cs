@@ -85,7 +85,7 @@ public sealed partial class MainWindow
         }
 
         _circuitOpen = true;
-        CircuitPanel.Visibility = Visibility.Visible;
+        ShowOverlayPopup(CircuitPanel);
         if (!_circuitIconsBuilt)
         {
             BuildCircuitButtonIcons();
@@ -102,7 +102,7 @@ public sealed partial class MainWindow
     {
         if (!_circuitOpen && CircuitPanel.Visibility != Visibility.Visible) return;
         _circuitOpen = false;
-        CircuitPanel.Visibility = Visibility.Collapsed;
+        HideOverlayPopup(CircuitPanel);
         ResetCircuitPreview();
         SelectCircuitKind(CircuitKind.None);
         SyncCanvasInput();
@@ -240,6 +240,7 @@ public sealed partial class MainWindow
         var p = e.GetCurrentPoint(CircuitPanel).Position;
         CircuitOffset.X += p.X - _circuitDragX;
         CircuitOffset.Y += p.Y - _circuitDragY;
+        SyncOverlayPopup(CircuitPanel);   // 面板在 Popup 里，拖动 = 挪弹窗位置
     }
 
     private void CircuitPanel_Released(object sender, PointerRoutedEventArgs e)

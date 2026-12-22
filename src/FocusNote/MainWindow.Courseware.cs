@@ -44,12 +44,19 @@ public sealed partial class MainWindow
 
     private bool _cwFull;
 
-    /// <summary>笔模式：true = canvas 吃指针（能写），false = 指针交给网页（点按钮、拖进度）。</summary>
-    private bool _cwPen = true;
+    /// <summary>
+    /// 是否书写：true = 手写笔可落笔；false = 不书写，鼠标 / 手指 / 笔都只操作网页。
+    /// 默认不书写——光标保持系统鼠标样式，要写的人自己点一下「笔」。
+    /// 注意书写开启后也只认手写笔，鼠标和手指仍旧是点击 / 翻页 / 滚动。
+    /// </summary>
+    private bool _cwPen = false;
 
     private bool _cwEraser;
     private string _cwColor = "#E23B3B";
     private double _cwWidth = 3.6;
+
+    /// <summary>课件橡皮直径（CSS 像素）。笔宽和橡皮大小分开记，切换工具不串档。</summary>
+    private double _cwEraserWidth = 32;
 
     /// <summary>代码在同步单选按钮时置位，避免 Checked 反过来又去改网页状态（来回打乒乓）。</summary>
     private bool _cwSyncing;
@@ -88,12 +95,8 @@ public sealed partial class MainWindow
         CoursewareBoard.Visibility = Visibility.Visible;
         _coursewareMode = true;
 
-        if (NavCoursewareIcon is not null)
-        {
-            NavCoursewareIcon.Foreground = Res("Accent");
-            NavCoursewareText.Foreground = Res("Accent");
-            NavCoursewareText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        }
+        SyncBoardNavHighlights();
+        UpdateNavSelection();
 
         RefreshCoursewareUi();
     }
@@ -110,13 +113,7 @@ public sealed partial class MainWindow
 
         CoursewareBoard.Visibility = Visibility.Collapsed;
         _coursewareMode = false;
-
-        if (NavCoursewareIcon is not null)
-        {
-            NavCoursewareIcon.Foreground = Res("IconMuted");
-            NavCoursewareText.Foreground = Res("TextPrimary");
-            NavCoursewareText.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
-        }
+        SyncBoardNavHighlights();
     }
 
     private void RefreshCoursewareUi()
@@ -486,10 +483,13 @@ public sealed partial class MainWindow
         // 播放条的右端要让开系统的最小化 / 关闭按钮；窗口没变尺寸，只能自己补一次
         ApplyTitleBarInsets();
 
-        // 每次进来都从「笔 + 上次的颜色粗细」开始：上次可能停在「手」上，
-        // 那样一落笔什么都不出现，最容易被当成「写不了字」
-        _cwPen = true;
+        // 每次进来都从「不书写」开始：光标保持鼠标样式、鼠标和手指照常操作课件，
+        // 要写的人点一下「笔」或「橡皮」即可。写字节奏、颜色粗细仍沿用上次的选择，
+        // 只是不再默认进入书写——避免一打开十字光标就去抢网页的点击。
+        _cwPen = false;
         _cwEraser = false;
+        // 继承编辑器里选好的橡皮大小（课件里的三档是细 / 中 / 粗）
+        _cwEraserWidth = AppSettings.EraserRadius * 2;
         SyncCoursewareToolUi();
 
         try
@@ -688,8 +688,11 @@ public sealed partial class MainWindow
             // 浏览器自己的 F11 / Ctrl+F 全部让路：F11 归我们用（全屏播放），
             // 其它组合键留给课件自己的快捷键
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            // Ctrl+滚轮 / +- 键缩放关掉（免得误触），但双指捏合放开通——老师上课
+            // 常用两根手指放大课件某个区域。pinch 缩放属于浏览器视觉视口缩放，
+            // 笔迹层和网页一起缩放，天然对齐，不需要 C# 参与。
             core.Settings.IsZoomControlEnabled = false;
-            core.Settings.IsPinchZoomEnabled = false;
+            core.Settings.IsPinchZoomEnabled = true;
             core.Settings.IsSwipeNavigationEnabled = false;
 
             core.WebMessageReceived += OnCoursewareWebMessage;
@@ -873,8 +876,8 @@ public sealed partial class MainWindow
 
     private async void CoursewareTool_Checked(object sender, RoutedEventArgs e)
     {
-        // XAML 里 CwToolPen 的 IsChecked="True" 会在解析到它自己那一刻就触发 Checked，
-        // 此时后面的 CwToolEraser 还没被创建 —— 必须挡住，否则构造函数里就 NRE。
+        // XAML 里 CwToolHand 的 IsChecked="True" 会在解析到它自己那一刻就触发 Checked，
+        // 此时工具按钮可能还没全部建好 —— 必须挡住，否则构造函数里就 NRE。
         if (_cwSyncing || CwToolPen is null || CwToolEraser is null) return;
 
         _cwEraser = CwToolEraser.IsChecked == true;
@@ -898,6 +901,8 @@ public sealed partial class MainWindow
             double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var width))
         {
             _cwWidth = width;
+            // 同一个圆点：笔模式下调笔宽，橡皮模式下调橡皮直径
+            _cwEraserWidth = width <= 2.5 ? 20 : width <= 5 ? 32 : 56;
         }
         await ApplyCoursewarePenStateAsync();
         FocusCoursewareWeb();
@@ -995,11 +1000,28 @@ public sealed partial class MainWindow
             if (_cwPen && _cwEraser) CwToolEraser.IsChecked = true;
             else if (_cwPen) CwToolPen.IsChecked = true;
             else CwToolHand.IsChecked = true;
+
+            SyncCoursewareWidthUi();
         }
         finally
         {
             _cwSyncing = false;
         }
+    }
+
+    /// <summary>播放条上的三档圆点显示当前橡皮大小（全屏里点过大小按钮也要对得上）。</summary>
+    private void SyncCoursewareWidthUi()
+    {
+        if (CwWidthThin is null || CwWidthMid is null || CwWidthThick is null) return;
+
+        _cwSyncing = true;
+        try
+        {
+            var dots = new[] { CwWidthThin, CwWidthMid, CwWidthThick };
+            var idx = _cwEraserWidth <= 26 ? 0 : _cwEraserWidth <= 44 ? 1 : 2;
+            for (var i = 0; i < dots.Length; i++) dots[i].IsChecked = i == idx;
+        }
+        finally { _cwSyncing = false; }
     }
 
     // ==================== 播放器：全屏 ====================
@@ -1073,9 +1095,10 @@ public sealed partial class MainWindow
 
         var js = string.Format(
             CultureInfo.InvariantCulture,
-            "try{{var k=window.__fnInk;if(k){{k.color({0});k.width({1});k.eraser({2});k.pen({3});k.full({4});k.sync();}}}}catch(e){{}}",
+            "try{{var k=window.__fnInk;if(k){{k.color({0});k.width({1});k.eraserWidth({2});k.eraser({3});k.pen({4});k.full({5});k.sync();}}}}catch(e){{}}",
             JsonSerializer.Serialize(_cwColor),
             _cwWidth.ToString("0.##", CultureInfo.InvariantCulture),
+            _cwEraserWidth.ToString("0.##", CultureInfo.InvariantCulture),
             _cwEraser ? "true" : "false",
             _cwPen ? "true" : "false",
             _cwFull ? "true" : "false");
@@ -1120,6 +1143,14 @@ public sealed partial class MainWindow
                         _cwPen = pen.GetBoolean();
                         _cwEraser = eraser.GetBoolean();
                         SyncCoursewareToolUi();
+                    }
+
+                    // 全屏浮动条上的「橡皮大小」按钮改了直径，回到播放条后圆点要跟着对上
+                    if (root.TryGetProperty("eraserWidth", out var ew) &&
+                        ew.TryGetDouble(out var eraserWidth) && eraserWidth > 0)
+                    {
+                        _cwEraserWidth = eraserWidth;
+                        SyncCoursewareWidthUi();
                     }
 
                     if (root.TryGetProperty("canUndo", out var canUndo) && CwUndoButton is not null)
@@ -1173,6 +1204,8 @@ public sealed partial class MainWindow
         (function(){
           var c = document.getElementById('__fn_ink');
           if (!c) return 'no-canvas';
+          // 课件默认进来是「不书写」（手模式），自检要画就得先开书写
+          if (window.__fnInk) window.__fnInk.pen(true);
           var W = window.innerWidth, H = window.innerHeight;
           function ev(t, x, y) {
             return new PointerEvent(t, { bubbles: true, cancelable: true,

@@ -29,9 +29,11 @@ public sealed partial class NoteRow : UserControl
 
     public event Action<NoteEntry>? Open;
     public event Action<NoteEntry>? Rename;
+    public event Action<NoteEntry>? Tag;
     public event Action<NoteEntry>? ChangeCover;
     public event Action<NoteEntry>? Move;
     public event Action<NoteEntry>? Duplicate;
+    public event Action<NoteEntry>? History;
     public event Action<NoteEntry>? Trash;
     public event Action<NoteEntry>? Restore;
     public event Action<NoteEntry>? Delete;
@@ -153,9 +155,11 @@ public sealed partial class NoteRow : UserControl
         NoteMenu.Show(MoreButton, Entry, new NoteMenu.Actions
         {
             Rename = n => Rename?.Invoke(n),
+            Tag = n => Tag?.Invoke(n),
             ChangeCover = n => ChangeCover?.Invoke(n),
             Move = n => Move?.Invoke(n),
             Duplicate = n => Duplicate?.Invoke(n),
+            History = n => History?.Invoke(n),
             Trash = n => Trash?.Invoke(n),
             Restore = n => Restore?.Invoke(n),
             Delete = n => Delete?.Invoke(n)

@@ -384,18 +384,6 @@ public sealed partial class MainWindow
         // 否则 Viewport 会 CapturePointer 抢走 GridView 的触摸手势（滑不动、点不到）。
         if (ThumbPanel is { Visibility: Visibility.Visible }) return;
 
-        // 插入空白书写区（0.9.47）：画线 / 拖线期间这一下只用来定位置和调高度，
-        // 不写字、不平移、不橡皮。笔输入此时已被摘掉（见 SyncCanvasInput）。
-        if (_bandMode != BandMode.None)
-        {
-            if (BandPressed(e.GetCurrentPoint(Viewport).Position, e.Pointer.PointerId))
-            {
-                try { Viewport.CapturePointer(e.Pointer); } catch { }
-                e.Handled = true;
-                return;
-            }
-        }
-
         // 计算器浮层（0.4.14）：点它身上（含拖动标题栏）不能触发画布平移/书写/橡皮。
         // OnViewportPressed 用 handledEventsToo 注册，必须用「命中浮层就早退」来挡。
         // 同时记下这根指针的 id：移动/抬起阶段用它直接排除，避免手指拖动时画布一起平移。
@@ -406,7 +394,12 @@ public sealed partial class MainWindow
         }
 
         var device = e.Pointer.PointerDeviceType;
-        var pos = e.GetCurrentPoint(Viewport).Position;
+        var pointerPoint = e.GetCurrentPoint(Viewport);
+        var pos = pointerPoint.Position;
+
+        // 橡皮光标圈：只有笔按下才画（PointerPressed 本身就意味着接触，不用信 IsInContact）。
+        // 手指 / 鼠标 pressing 不画圈。笔尾在 page.Frame 被接管的情形也能经 handledEventsToo 收到。
+        UpdateEraserCursor(pos, device, inContact: true, e.Pointer.PointerId);
 
         // 电路图：面板开着且已经选了元件时，这根指针交给电路绘制。
         // 必须排在 PressInOverlay 之后——面板本身压在纸面上，不挡住的话点按钮会变成落笔。
@@ -704,13 +697,8 @@ public sealed partial class MainWindow
         // 0.9.58：正在拖 Snap 端点手柄——这根指针归手柄，别触发画布平移/缩放/画形状。
         if (e.Pointer.PointerId == _snapConsumedPointer)
         {
-            e.Handled = true;
-            return;
-        }
-
-        // 画线 / 拖线：这根指针归空白书写区所有
-        if (BandMoved(e.GetCurrentPoint(Viewport).Position, e.Pointer.PointerId))
-        {
+            if (_snapDrag)
+                SnapHandleMoveFromViewport(e.GetCurrentPoint(Viewport).Position);
             e.Handled = true;
             return;
         }
@@ -740,7 +728,25 @@ public sealed partial class MainWindow
         }
 
         var device = e.Pointer.PointerDeviceType;
-        var pos = e.GetCurrentPoint(Viewport).Position;
+        var pointerPoint = e.GetCurrentPoint(Viewport);
+        var pos = pointerPoint.Position;
+
+        // 系统湿墨（钢笔 / 书法笔）书写时，page.Frame 的 PointerMoved 往往收不到；
+        // Viewport 这边 handledEventsToo 仍能拿到笔尖坐标，用同一条实时点串喂给
+        // 一笔成型。否则按住判定只能依赖 Ink 事件的中间点，真机上经常不成立。
+        if (device == Microsoft.UI.Input.PointerDeviceType.Pen
+            && !ProgramInkTakeover
+            && _snapStrokePage is { } snapPenPage)
+        {
+            var before = _livePenPts.Count;
+            RecordLivePenPoint(snapPenPage, e);
+            if (before == 0 && _livePenPts.Count > 0)
+                Services.InkProbe.Log("SNAP viewport-pen sample");
+        }
+
+        // 光标圈必须放在各工具的早退之前：橡皮工具下笔尖跟手、笔尾擦除也要实时更新。
+        // 只有 Pen 会被画圈；笔悬停（IsInContact=false）时把圈收掉。
+        UpdateEraserCursor(pos, device, pointerPoint.IsInContact, e.Pointer.PointerId);
 
         if (device == Microsoft.UI.Input.PointerDeviceType.Touch) DropStaleTouches();
 
@@ -769,7 +775,27 @@ public sealed partial class MainWindow
         if (device == Microsoft.UI.Input.PointerDeviceType.Pen
             && _rulerDrawing && e.Pointer.PointerId == _rulerPenId)
         {
-            RulerPenMove(pos, e.GetCurrentPoint(Viewport).Properties.Pressure);
+            // 1.8.1：自绘笔以前只吃当前点，一次移动跨过的中间轨迹被丢掉。
+            // GetIntermediatePoints 按“最新在前”返回合并后的高频采样：倒序喂给内核，
+            // 圆珠笔的 0.15 DIP 阈值/Chaikin 平滑才真正有原材料。取不到时退回当前点，不断笔。
+            var fedIntermediate = false;
+            try
+            {
+                var intermediate = e.GetIntermediatePoints(Viewport);
+                if (intermediate is { Count: > 0 })
+                {
+                    for (var i = intermediate.Count - 1; i >= 0; i--)
+                    {
+                        var sample = intermediate[i];
+                        RulerPenMove(sample.Position, sample.Properties.Pressure, deferRender: true);
+                    }
+                    // 整帧只重建一次预览；旧写法每个中间点都重建整条变宽路径/Chaikin，长笔画会成倍变慢。
+                    FlushRulerPenMoveBatch();
+                    fedIntermediate = true;
+                }
+            }
+            catch { /* 个别驱动不支持中间点，下面仍用当前点继续 */ }
+            if (!fedIntermediate) RulerPenMove(pos, pointerPoint.Properties.Pressure);
             e.Handled = true;
             return;
         }
@@ -901,10 +927,17 @@ public sealed partial class MainWindow
     {
         if (ThumbPanel is { Visibility: Visibility.Visible }) return;
 
+        // 只有笔才画圈，所以也只有笔抬起时才收圈；手指 / 鼠标的抬手不碰它。
+        // 橡皮工具抬笔后不再留最后一圈——圈只在笔接触纸面时显示。
+        if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Pen)
+            HideEraserCursor();
+
         // 0.9.58：这根指针被 Snap 端点手柄消费了——host 的 released 已提交拖动，
         // 这里只清登记并早退，绝不当成图形工具抬笔去落新形状。
         if (e.Pointer.PointerId == _snapConsumedPointer)
         {
+            // 手柄 host 收不到 PointerMoved/Released 时，拖动的收尾由视口兜底。
+            if (_snapDrag) EndSnapDrag(commit: true);
             _snapConsumedPointer = uint.MaxValue;
             e.Handled = true;
             return;
@@ -912,14 +945,6 @@ public sealed partial class MainWindow
 
         // 计算器浮层上的手指：抬手时清掉登记并跳过，不触发平移结束/惯性滑动。
         if (_overlayPointerIds.Remove(e.Pointer.PointerId)) return;
-
-        // 画线 / 拖线抬手
-        if (BandReleased(e.Pointer.PointerId))
-        {
-            try { Viewport.ReleasePointerCapture(e.Pointer); } catch { }
-            e.Handled = true;
-            return;
-        }
 
         // 电路图：抬起时把元件 / 导线写成真笔迹，并清掉预览
         if (_circuitDrawing && e.Pointer.PointerId == _circuitPointerId)
@@ -1914,9 +1939,11 @@ public sealed partial class MainWindow
     /// </summary>
     private int RasterPixelWidth(PageView page, double zoom)
     {
-        if (page.W <= 0) return 1;
+        // 1.1.0：底图只画「原纸」那一块，宽度要用 BaseW ——
+        // 用 page.W 的话，加过留白的页会白白多渲一圈空白像素（最多 3600 封顶，白烧显存）。
+        if (page.BaseW <= 0) return 1;
         var raster = Math.Min(zoom, EffRasterZoom) * RasterScale;
-        return Math.Min(MaxPagePixelWidth, Math.Max(1, (int)Math.Round(page.W * raster)));
+        return Math.Min(MaxPagePixelWidth, Math.Max(1, (int)Math.Round(page.BaseW * raster)));
     }
 
     /// <summary>

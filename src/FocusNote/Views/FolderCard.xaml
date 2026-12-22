@@ -1,86 +1,75 @@
-﻿<UserControl
+<UserControl
     x:Class="FocusNote.Views.FolderCard"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-  <!--
-    首页的「文件夹卡」（0.9.49）。
-
-    和 NoteCard 长得一样（高 72、圆角 14、缩略图 + 标题 + 副标题 + ⋯），
-    只有缩略图不同：里面是 2×2 的四格拼贴，铺这个文件夹里最近更新的
-    最多四本笔记的封面 —— 一眼能看出「这夹子里大概是什么」。
-    空文件夹就退回一个文件夹图标。
-  -->
-  <Grid x:Name="RootCard" Height="72" Background="Transparent">
-
+  <!-- 「纸间」首页的列表视图文件夹行：与 NoteCard 同高 90，左侧是 59×74 的 2×2 拼贴。 -->
+  <Grid x:Name="RootCard" Height="90" Background="Transparent" CornerRadius="14">
     <Border x:Name="CardBg" CornerRadius="14"
-            Background="{ThemeResource Surface}"
-            BorderBrush="{ThemeResource Divider}" BorderThickness="1" />
+            Background="{ThemeResource HomeRowBg}"
+            BorderBrush="{ThemeResource HomeRowBorder}" BorderThickness="1" />
 
     <Border x:Name="HoverVeil" CornerRadius="14" Opacity="0"
-            Background="{ThemeResource HoverBg}"
-            IsHitTestVisible="False" />
+            Background="{ThemeResource HomeRowHoverBg}" IsHitTestVisible="False" />
 
-    <Grid Padding="13,0,7,0">
+    <Grid Padding="8,0,12,0" ColumnSpacing="14">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="*" />
         <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
 
-      <!-- 缩略图：46×46 的圆角方块，里面 2×2 四格 -->
-      <Border Grid.Column="0" Width="46" Height="46" VerticalAlignment="Center"
-              CornerRadius="10" Background="{ThemeResource NewEntryBg}"
-              BorderBrush="#12000000" BorderThickness="1">
-        <Grid Padding="3">
-          <Grid.RowDefinitions>
-            <RowDefinition Height="*" />
-            <RowDefinition Height="*" />
-          </Grid.RowDefinitions>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="*" />
-          </Grid.ColumnDefinitions>
+      <Grid Grid.Column="0" Width="59" Height="74" VerticalAlignment="Center">
+        <Border CornerRadius="5" Background="{ThemeResource HomeMatFallback}" />
+        <Border CornerRadius="5" Background="{ThemeResource HomeRowBg}">
+          <Grid Padding="3">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="*" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
 
-          <Border x:Name="Thumb0" Grid.Row="0" Grid.Column="0" Margin="1" CornerRadius="3" />
-          <Border x:Name="Thumb1" Grid.Row="0" Grid.Column="1" Margin="1" CornerRadius="3" />
-          <Border x:Name="Thumb2" Grid.Row="1" Grid.Column="0" Margin="1" CornerRadius="3" />
-          <Border x:Name="Thumb3" Grid.Row="1" Grid.Column="1" Margin="1" CornerRadius="3" />
+            <Border x:Name="Thumb0" Grid.Row="0" Grid.Column="0" Margin="1" CornerRadius="3" />
+            <Border x:Name="Thumb1" Grid.Row="0" Grid.Column="1" Margin="1" CornerRadius="3" />
+            <Border x:Name="Thumb2" Grid.Row="1" Grid.Column="0" Margin="1" CornerRadius="3" />
+            <Border x:Name="Thumb3" Grid.Row="1" Grid.Column="1" Margin="1" CornerRadius="3" />
 
-          <!-- 空文件夹：四格全部收起，中间放一个淡文件夹图标 -->
-          <FontIcon x:Name="EmptyIcon" Glyph="&#xF419;" FontSize="19"
-                    FontFamily="{StaticResource IconFont}"
-                    Foreground="{ThemeResource IconMuted}"
-                    HorizontalAlignment="Center" VerticalAlignment="Center"
-                    Visibility="Collapsed"
-                    Grid.RowSpan="2" Grid.ColumnSpan="2" />
-        </Grid>
-      </Border>
+            <FontIcon x:Name="EmptyIcon" Glyph="&#xF419;" FontSize="22"
+                      FontFamily="{StaticResource IconFont}"
+                      Foreground="{ThemeResource HomeTextMuted}"
+                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                      Visibility="Collapsed"
+                      Grid.RowSpan="2" Grid.ColumnSpan="2" />
+          </Grid>
+        </Border>
+      </Grid>
 
-      <StackPanel Grid.Column="1" Margin="12,0,8,0" VerticalAlignment="Center" Spacing="3">
+      <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
         <TextBlock x:Name="TitleText"
                    Text="文件夹"
-                   FontSize="14.5"
-                   FontWeight="Bold"
-                   Foreground="{ThemeResource TextPrimary}"
+                   FontSize="14" FontWeight="SemiBold"
+                   Foreground="{ThemeResource HomeCardTitle}"
                    TextTrimming="CharacterEllipsis"
                    MaxLines="1" />
         <TextBlock x:Name="MetaText"
                    Text="空文件夹"
-                   FontSize="12"
-                   Foreground="{ThemeResource TextTertiary}"
+                   FontSize="11.5"
+                   Foreground="{ThemeResource HomeCardMeta}"
                    TextTrimming="CharacterEllipsis"
                    MaxLines="1" />
       </StackPanel>
 
       <Button x:Name="MoreButton" Grid.Column="2"
-              Style="{StaticResource SmallIconButton}"
-              Width="30" Height="30"
+              Style="{StaticResource HomeToolButton}"
+              Width="30" Height="30" Padding="0"
               VerticalAlignment="Center"
               AutomationProperties.Name="文件夹操作"
               ToolTipService.ToolTip="文件夹操作">
-        <FontIcon Glyph="&#xE825;" FontSize="14" FontFamily="{StaticResource IconFont}"
-                  Foreground="{ThemeResource IconMuted}" />
+        <FontIcon Glyph="&#xE825;" FontSize="15" FontFamily="{StaticResource IconFont}"
+                  Foreground="{ThemeResource HomeToolbarText}" />
       </Button>
     </Grid>
   </Grid>

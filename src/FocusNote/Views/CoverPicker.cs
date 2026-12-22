@@ -10,49 +10,44 @@ using Windows.UI;
 namespace FocusNote.Views;
 
 /// <summary>
-/// 封面选择器：顶上一排分组按钮（纯色 / A 纸感 / B 光景 / C 教室 / D 升级），
-/// 下面一行是这一组的封面小样，点一张即选中；右边另有「首页缩略图」（不用封面图）。
+/// 封面选择器：顶部是「封面」标题与当前选择，下面是分组按钮和 4 列 × 2 行的封面小样。
+/// 每组 8 张（纯色组 7 张）；第一格点选即选中，右上角出现主色勾选标记。
 ///
 /// 两处复用同一份构建逻辑：
 /// <list type="bullet">
-///   <item>「新建笔记」对话框里内嵌一块（跟着名字、纸张一起确认）；</item>
+///   <item>「新建笔记」对话框里内嵌一块（跟着名称、纸张一起确认）；</item>
 ///   <item>卡片菜单「更换封面」弹独立对话框。</item>
 /// </list>
 ///
-/// 2026-11-15：新增 A/B/C/D 四组真实照片封面；0.9.44 扩容到 A~F 六组、每组 8 张共 48 张
-/// （见 <see cref="CoverPhotos"/>），原来的 7 个纯色块和「自动」原样保留，老笔记的封面不会变。
-/// 小样统一 60×54，就是首页卡片 168×150 的等比缩小。
-///
-/// 返回值语义：<c>-1</c> = 不用封面图，卡片显示文件首页缩略图；<c>0..6</c> = 纯色块；
-/// <c>100..123</c> = 老四组照片；<c>200..223</c> = 新增照片（含 E/F 两组）。
-/// 2026-11-23：首页卡片改成「手选封面优先、首页缩略图兜底」，所以 -1 的叫法从「自动」
-/// 改成「首页缩略图」，让用户一眼看懂选它是要显示文件内容首页而不是色块。
+/// 返回值语义：<c>-1</c> = 首页缩略图；<c>0..6</c> = 纯色块；<c>300..331</c> = 4 组设计封面；
+/// 旧版 <c>100..123 / 200..223</c> 按顺序映射到新封面。
 /// </summary>
 internal static class CoverPicker
 {
-    private const double CellW = 60;
-    private const double CellH = 54;
-    private const double Pad = 4;
-    private const double Gap = 4;
+    private const double CellW = 84;
+    private const double CellH = 105;
+    private const double CellGapX = 10;
+    private const double CellGapY = 10;
+    private const double LabelGap = 5;
+    private const int Columns = 4;
 
-    /// <summary>一行小样的高度（兼容旧调用方的命名）。</summary>
+    /// <summary>一张小样的高度（兼容旧调用方的命名）。</summary>
     public const double CellHeight = CellH;
 
-    /// <summary>整个选择器占的高度：分组按钮 + 说明 + 一行小样，留一点余量。</summary>
-    public const double RowHeight = 140;
+    /// <summary>整个选择器占的高度：标题 + 分组 + 说明 + 两行小样。</summary>
+    public const double RowHeight = 390;
 
     /// <summary>纯色块数量（橙黄/珊瑚红/海蓝/翡翠绿/紫罗兰/玫红/阳光黄）。</summary>
     public const int TintCount = 7;
 
     /// <summary>
-    /// 网格总宽：按照片组 8 张算（8 格 + 7 个间距）。
-    /// 纯色组只有 7 张，列数按实际张数重建，照样精确居中。
+    /// 选择器在对话框里的推荐内容宽度。小样网格宽 4×84 + 3×10 = 366，留出边距后取 420；
+    /// 窗口很窄时调用方会自行收窄，小样区域有横向滚动兜底。
     /// </summary>
-    public const double GridWidth =
-        CoverPhotos.PerGroup * (CellW + Pad) + (CoverPhotos.PerGroup - 1) * Gap;
+    public const double GridWidth = 420;
 
     /// <summary>
-    /// 纯色块封面的鲜艳色板。NoteCard / NoteRow 的封面底色都从这里取，改色只改这一份。
+    /// 纯色块封面的鲜艳色板。NoteCard / NoteRow / CoverPicker 的底色都从这里取，改色只改这一份。
     /// </summary>
     public static readonly Color[] SolidTints =
     [
@@ -65,67 +60,101 @@ internal static class CoverPicker
         Color.FromArgb(255, 242, 194, 75),  // #F2C24B 阳光黄
     ];
 
-    /// <summary>按索引取封面色（已做负数取模保护）。自动值（-1）交给调用方处理。</summary>
+    /// <summary>按索引取封面色（已做负数取模保护）。首页缩略图（-1）交给调用方处理。</summary>
     public static Color TintAt(int index)
         => SolidTints[((index % TintCount) + TintCount) % TintCount];
 
     /// <summary>
     /// 构建封面选择器。<paramref name="selected"/> 是初始选中值：
-    /// -1 = 首页缩略图，0..6 = 纯色块，100..123 = 老照片，200..223 = 新增照片。
-    /// <paramref name="maxWidth"/> 是可用宽度上限；窗口特别窄时两行都能横向滚，
-    /// 不会像 0.9.42 那样把「纯色 / 自动 / 首尾小样」直接裁掉看不见。
+    /// -1 = 首页缩略图，0..6 = 纯色块，300..331 = 4 组设计封面，旧版照片 Id 会自动映射。
     /// 返回的 getter 用来在确认时取用户最终选中的那张。
     /// </summary>
     public static (Grid Grid, Func<int> Selected) Build(
-        int selected, Action<int>? onPick = null, double maxWidth = GridWidth)
+        int selected, Action<int>? onPick = null, double maxWidth = GridWidth,
+        bool embedded = false, bool hideAuto = false)
     {
-        // 自动分配留下的 0..23 不是用户手选，归到纯色组去显示对应的那一格；
-        // 照片 Id 原样保留，绝不取模，否则一张 B4 会莫名其妙变成色块 2。
+        // 旧版照片 Id（100..223）在换封面后仍要能落到一张有效的新封面；
+        // 这里先把它们归一化成当前段 Id，选中框才能对上格子。
+        if (selected >= 0 && CoverPhotos.IsPhoto(selected))
+        {
+            var index = CoverPhotos.IndexOf(selected);
+            selected = CoverPhotos.IdOf(index / CoverPhotos.PerGroup, index % CoverPhotos.PerGroup);
+        }
+
         var current = selected < 0 ? -1
             : CoverPhotos.IsPhoto(selected) ? selected
             : selected % TintCount;
 
         // 0 = 纯色组，1..4 = A/B/C/D。
-        // 「自动」时默认停在 A 组：新建笔记一打开就能看见新加的照片封面；
-        // 老笔记如果手选过纯色，打开「更换封面」仍回到纯色组并高亮原来那一格。
+        // -1 默认停在 A 组；老笔记如果手选过纯色，打开「更换封面」仍回到纯色组。
         var activeTab = CoverPhotos.IsPhoto(current) ? CoverPhotos.GroupOf(current) + 1
             : current >= 0 ? 0
             : 1;
 
         var root = new Grid
         {
-            // 不写死 Width：窗口窄时允许跟着容器收缩，配合下面两行的横向滚动，
-            // 保证 5 个分组按钮、7 张小样和「自动」永远都能看到（0.9.43 修裁切）。
             MaxWidth = maxWidth,
             HorizontalAlignment = HorizontalAlignment.Center,
-            RowSpacing = 6
+            RowSpacing = 10
         };
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (var i = 0; i < 4; i++)
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // ---- 第 0 行：分组按钮 + 「自动」 ----
+        // ---- 第 0 行：标题 + 当前选择（嵌进「新建笔记」时由外层提供标题，这里不重复画） ----
+        var chosen = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = ThemeService.Brush("TextSecondary"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        if (!embedded)
+        {
+            var header = new Grid();
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var title = new TextBlock
+            {
+                Text = "封面",
+                FontSize = 13.5,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = ThemeService.Brush("TextPrimary"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            chosen.Visibility = Visibility.Visible;
+            Grid.SetColumn(title, 0);
+            Grid.SetColumn(chosen, 1);
+            header.Children.Add(title);
+            header.Children.Add(chosen);
+            Grid.SetRow(header, 0);
+            root.Children.Add(header);
+        }
+
+        // ---- 第 1 行：分组按钮 + 首页缩略图 ----
         var tabRow = new Grid();
         tabRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         tabRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var tabPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        var tabPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         var tabs = new List<Button>();
         for (var i = 0; i < CoverPhotos.TabLabels.Length; i++)
         {
             var tab = new Button
             {
                 Content = CoverPhotos.TabLabels[i],
-                FontSize = 11.5,
-                Padding = new Thickness(9, 3, 9, 3),
-                MinHeight = 28,
-                MinWidth = 0
+                FontSize = 12.5,
+                Padding = new Thickness(12, 4, 12, 4),
+                MinHeight = 32,
+                MinWidth = 0,
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(0)
             };
             AutomationProperties.SetName(tab, "封面分组 " + CoverPhotos.GroupNames[i]);
             tabs.Add(tab);
             tabPanel.Children.Add(tab);
         }
-        // 包一层横向滚动：窗口窄到放不下 5 个组名时，可以滑过去看，不会被裁掉。
+
         var tabScroller = new ScrollViewer
         {
             Content = tabPanel,
@@ -134,62 +163,59 @@ internal static class CoverPicker
             VerticalScrollMode = ScrollMode.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        Grid.SetColumn(tabScroller, 0);
-        tabRow.Children.Add(tabScroller);
+        var tabHost = new Border
+        {
+            Background = ThemeService.Brush("HoverBg"),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(3),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = tabScroller
+        };
+        Grid.SetColumn(tabHost, 0);
+        tabRow.Children.Add(tabHost);
 
         var autoButton = new Button
         {
             Content = "首页缩略图",
-            FontSize = 11.5,
-            Padding = new Thickness(10, 3, 10, 3),
-            MinHeight = 28,
-            MinWidth = 0
+            FontSize = 12.5,
+            Padding = new Thickness(11, 4, 11, 4),
+            MinHeight = 32,
+            MinWidth = 0,
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(0)
         };
         AutomationProperties.SetName(autoButton, "首页缩略图封面");
         ToolTipService.SetToolTip(autoButton, "不用封面图片，卡片直接显示文件的第一页（PDF 或手写笔记首页）");
         Grid.SetColumn(autoButton, 1);
         tabRow.Children.Add(autoButton);
+        if (hideAuto) autoButton.Visibility = Visibility.Collapsed;
 
-        Grid.SetRow(tabRow, 0);
+        Grid.SetRow(tabRow, 1);
         root.Children.Add(tabRow);
 
-        // ---- 第 1 行：分组说明 + 当前选中 ----
-        var hintRow = new Grid();
-        hintRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        hintRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
+        // ---- 第 2 行：分组说明 ----
         var hint = new TextBlock
         {
             FontSize = 11.5,
             Foreground = ThemeService.Brush("TextTertiary"),
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Visibility = embedded ? Visibility.Collapsed : Visibility.Visible
         };
-        Grid.SetColumn(hint, 0);
-        hintRow.Children.Add(hint);
+        Grid.SetRow(hint, 2);
+        root.Children.Add(hint);
 
-        var chosen = new TextBlock
-        {
-            FontSize = 11.5,
-            Foreground = ThemeService.Brush("TextSecondary"),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(chosen, 1);
-        hintRow.Children.Add(chosen);
-
-        Grid.SetRow(hintRow, 1);
-        root.Children.Add(hintRow);
-
-        // ---- 第 2 行：这一组的封面小样 ----
+        // ---- 第 3 行：4 列 × 2 行封面小样 ----
         var cellsGrid = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Center,
-            ColumnSpacing = Gap
+            ColumnSpacing = CellGapX,
+            RowSpacing = CellGapY
         };
-        // 列数在 RebuildCells 里按这一组实际张数重建（纯色 7 列 / 照片 8 列），
-        // 不预留空列，免得多出一个空间距把整行推偏。
+        for (var c = 0; c < Columns; c++)
+            cellsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (var r = 0; r < 2; r++)
+            cellsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // 八张小样最宽 540；容器比它窄时给一条横向滚动，绝不硬裁掉首尾两张。
         var cellsScroller = new ScrollViewer
         {
             Content = cellsGrid,
@@ -198,66 +224,142 @@ internal static class CoverPicker
             VerticalScrollMode = ScrollMode.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        Grid.SetRow(cellsScroller, 2);
+        Grid.SetRow(cellsScroller, 3);
         root.Children.Add(cellsScroller);
 
-        var cells = new List<(Border Frame, int Value)>();
+        var cells = new List<(Border SelectionRing, Border CheckBadge, TextBlock Label, int Value)>();
 
-        void PaintButton(Button b, bool on)
+        void PaintTab(Button b, bool on)
         {
-            b.Background = on ? ThemeService.Brush("Accent") : ThemeService.Brush("AccentFaint");
+            b.Background = on ? ThemeService.Brush("Surface") : ThemeService.Brush("Transparent");
             b.Foreground = on
-                ? new SolidColorBrush(Microsoft.UI.Colors.White)
+                ? ThemeService.Brush("AccentDeep")
                 : ThemeService.Brush("TextSecondary");
-            b.BorderBrush = on ? ThemeService.Brush("Accent") : ThemeService.Brush("Divider");
-            b.BorderThickness = new Thickness(1);
+            b.BorderThickness = new Thickness(0);
+        }
+
+        void PaintOption(Button b, bool on)
+        {
+            b.Background = on ? ThemeService.Brush("AccentSoft") : ThemeService.Brush("AccentFaint");
+            b.Foreground = on
+                ? ThemeService.Brush("AccentDeep")
+                : ThemeService.Brush("TextSecondary");
+            b.BorderThickness = new Thickness(0);
         }
 
         void RebuildCells()
         {
-            cellsGrid.ColumnDefinitions.Clear();
             cellsGrid.Children.Clear();
             cells.Clear();
 
             var isPlain = activeTab == 0;
             var count = isPlain ? TintCount : CoverPhotos.PerGroup;
-            for (var c = 0; c < count; c++)
-                cellsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var cellW = embedded ? 94 : CellW;
+            var cellH = embedded ? 118 : CellH;
 
             for (var i = 0; i < count; i++)
             {
                 var value = isPlain ? i : CoverPhotos.IdOf(activeTab - 1, i);
 
-                // 纯色组就是一块颜色；照片组用统一的 Sample（自带圆角裁切和平均色兜底）
+                // 纯色组是一块圆角色；设计封面组用 Sample（平均色兜底 + 圆角 ImageBrush）。
                 var inner = isPlain
                     ? new Border
                     {
-                        Width = CellW,
-                        Height = CellH,
-                        CornerRadius = new CornerRadius(4),
+                        Width = cellW,
+                        Height = cellH,
+                        CornerRadius = new CornerRadius(11),
                         Background = new SolidColorBrush(SolidTints[i])
                     }
-                    : CoverPhotos.Sample(value, CellW, CellH);
+                    : CoverPhotos.Sample(value, cellW, cellH, 11);
 
-                var frame = new Border
+                var image = new Grid
                 {
-                    Width = CellW + Pad,
-                    Height = CellH + Pad,
-                    CornerRadius = new CornerRadius(5),
-                    Child = inner
+                    Width = cellW,
+                    Height = cellH
                 };
+                image.Children.Add(inner);
+
+                var baseRing = new Border
+                {
+                    Width = cellW,
+                    Height = cellH,
+                    CornerRadius = new CornerRadius(11),
+                    BorderBrush = ThemeService.Brush("Divider"),
+                    BorderThickness = new Thickness(1),
+                    IsHitTestVisible = false
+                };
+                image.Children.Add(baseRing);
+
+                var selectionRing = new Border
+                {
+                    Width = cellW,
+                    Height = cellH,
+                    CornerRadius = new CornerRadius(11),
+                    BorderBrush = ThemeService.Brush("Accent"),
+                    BorderThickness = new Thickness(2.5),
+                    Visibility = Visibility.Collapsed,
+                    IsHitTestVisible = false
+                };
+                image.Children.Add(selectionRing);
+
+                var checkBadge = new Border
+                {
+                    Width = 22,
+                    Height = 22,
+                    CornerRadius = new CornerRadius(12),
+                    Background = ThemeService.Brush("Accent"),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Margin = new Thickness(0, 0, 6, 6),
+                    Visibility = Visibility.Collapsed,
+                    IsHitTestVisible = false,
+                    Child = new TextBlock
+                    {
+                        Text = "\uF28E",
+                        FontFamily = ThemeService.Find("IconFont") as FontFamily ?? new FontFamily("Segoe Fluent Icons"),
+                        FontSize = 11,
+                        FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                        Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                image.Children.Add(checkBadge);
+
+                var label = isPlain ? $"纯色 {i + 1}" : CoverPhotos.NameOf(value);
+                var labelBlock = new TextBlock
+                {
+                    Text = label,
+                    Width = cellW,
+                    FontSize = 12.5,
+                    Foreground = ThemeService.Brush("TextSecondary"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    TextAlignment = TextAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxLines = 1,
+                    Margin = new Thickness(0, LabelGap, 0, 0),
+                    Visibility = embedded ? Visibility.Collapsed : Visibility.Visible
+                };
+
+                var tile = new Grid();
+                tile.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                tile.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                Grid.SetRow(image, 0);
+                Grid.SetRow(labelBlock, 1);
+                tile.Children.Add(image);
+                tile.Children.Add(labelBlock);
 
                 var cellValue = value;
                 var button = new Button
                 {
-                    Width = CellW + Pad,
-                    Height = CellH + Pad,
+                    Width = cellW,
+                    Height = embedded ? cellH : cellH + 28,
                     Style = ThemeService.Find("CoverCellButton") as Style,
-                    Content = frame
+                    Content = tile
                 };
 
-                var label = isPlain ? $"纯色 {i + 1}" : CoverPhotos.NameOf(value);
-                AutomationProperties.SetName(button, label);
+                AutomationProperties.SetName(button,
+                    isPlain ? label : $"{CoverPhotos.GroupNames[activeTab]} · {label}");
                 ToolTipService.SetToolTip(button,
                     isPlain ? label : $"{CoverPhotos.GroupNames[activeTab]} · {label}");
 
@@ -268,23 +370,28 @@ internal static class CoverPicker
                     onPick?.Invoke(cellValue);
                 };
 
-                Grid.SetColumn(button, i);
+                Grid.SetColumn(button, i % Columns);
+                Grid.SetRow(button, i / Columns);
                 cellsGrid.Children.Add(button);
-                cells.Add((frame, cellValue));
+                cells.Add((selectionRing, checkBadge, labelBlock, cellValue));
             }
         }
 
         void Refresh()
         {
-            foreach (var (frame, value) in cells)
+            foreach (var (selectionRing, checkBadge, label, value) in cells)
             {
                 var on = value == current;
-                frame.BorderBrush = ThemeService.Brush(on ? "Accent" : "Divider");
-                frame.BorderThickness = new Thickness(on ? 2.5 : 1);
+                selectionRing.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                checkBadge.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                label.Foreground = ThemeService.Brush(on ? "Accent" : "TextSecondary");
+                label.FontWeight = on
+                    ? Microsoft.UI.Text.FontWeights.SemiBold
+                    : Microsoft.UI.Text.FontWeights.Normal;
             }
 
-            for (var i = 0; i < tabs.Count; i++) PaintButton(tabs[i], i == activeTab);
-            PaintButton(autoButton, current < 0);
+            for (var i = 0; i < tabs.Count; i++) PaintTab(tabs[i], i == activeTab);
+            PaintOption(autoButton, current < 0);
 
             hint.Text = $"{CoverPhotos.GroupNames[activeTab]} · {CoverPhotos.GroupTags[activeTab]}";
             chosen.Text = current < 0 ? "已选：首页缩略图"
@@ -318,12 +425,10 @@ internal static class CoverPicker
     }
 
     /// <summary>
-    /// 把选中那格滚进视野。改成分组后每组最多 7 张、单行一屏看全，用不着滚；
-    /// 保留签名以兼容两处调用方。
+    /// 四列两行的小样在 390 高度内全部可见；保留签名以兼容两处调用方。
     /// </summary>
     public static void EnsureVisible(ScrollViewer scroll, int index)
     {
-        // 分组切换后所有小样都在第一行，本来就可见。
     }
 
     /// <summary>
@@ -331,42 +436,47 @@ internal static class CoverPicker
     /// </summary>
     public static async Task<int?> ShowAsync(XamlRoot root, int current)
     {
-        // 0.9.43 修「更换封面显示不全」：FocusDialog 按 Content.Width 决定卡片宽度，
-        // 这个独立弹窗的 Content 只有一块选择器，原先没写宽度 → 按默认 420 开卡，
-        // 而选择器要 476，左右各被裁掉约 50：「纯色」「自动」和首尾两张小样全看不见。
-        // 这里显式给出内容宽度，让卡片跟着撑到 526（和「新建笔记」那条路径一致）。
-        // 反推可用宽度：卡片上限 min(640, 窗口宽-32)，卡片 = 内容宽 + 内边距 48 + 边框 2。
-        double hostW = (root.Content as FrameworkElement)?.ActualWidth ?? 0;
-        if (hostW <= 0) hostW = root.Size.Width;
-        if (hostW <= 0) hostW = 1280;
-        var ceiling = Math.Min(640d, hostW - 32);
-        var contentWidth = Math.Clamp(GridWidth, 320, Math.Max(320, ceiling - 50));
+        var (grid, selected) = Build(current, null, 420, embedded: true);
+        var body = new StackPanel { Width = 420, Spacing = 12 };
+        body.Children.Add(grid);
 
-        var (grid, selected) = Build(current, null, contentWidth);
-
-        var scroll = new ScrollViewer
+        var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        noteRow.Children.Add(new TextBlock
         {
-            Content = grid,
-            Width = contentWidth,
-            // 分组按钮 + 说明 + 一行小样，给足余量，说明文字不会再被切掉
-            MaxHeight = RowHeight + 40,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollMode = ScrollMode.Auto,
-            HorizontalScrollMode = ScrollMode.Disabled
-        };
+            Text = "ⓘ",
+            FontFamily = new FontFamily("Segoe UI Symbol"),
+            FontSize = 14,
+            Foreground = ThemeService.Brush("Accent"),
+            VerticalAlignment = VerticalAlignment.Top
+        });
+        noteRow.Children.Add(new TextBlock
+        {
+            Text = "封面只影响首页卡片与列表中的预览，不会改变笔记内容。",
+            FontSize = 12,
+            Foreground = ThemeService.Brush("TextSecondary"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 362
+        });
+        body.Children.Add(new Border
+        {
+            Padding = new Thickness(11, 10, 11, 10),
+            CornerRadius = new CornerRadius(11),
+            Background = ThemeService.Brush("AccentFaint"),
+            Child = noteRow
+        });
 
         var dialog = new FocusDialog
         {
             Title = "选择封面",
-            Content = scroll,
+            Subtitle = "挑一张和内容气质相配的封面",
+            Content = body,
             PrimaryButtonText = "使用这张",
+            PrimaryButtonIcon = "\uF28E",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = root,
             RequestedTheme = ThemeService.IsDark ? ElementTheme.Dark : ElementTheme.Light
         };
-
-        dialog.Opened += (_, _) => EnsureVisible(scroll, selected());
 
         return await dialog.ShowAsync() == ContentDialogResult.Primary ? selected() : null;
     }

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Threading.Channels;
 using Windows.UI.Input.Inking;
 
 namespace FocusNote.Services;
@@ -11,7 +12,8 @@ namespace FocusNote.Services;
 ///   B. 当前笔划被系统取消 —— 日志里出现 stroke CANCELED（掌压、输入抢占、设备切换）。
 /// 不区分这两者，改代码就只能靠猜。
 ///
-/// 日志只在落笔 / 抬笔 / 取消时写，每笔一条，对书写性能没有影响。
+/// 日志在落笔 / 抬笔 / 取消时写。写文件已挪到后台单写者，不再占着墨迹线程或 UI 线程；
+/// 需要逐条同步落盘（例如排查原生崩溃）时可用环境变量 FOCUSNOTE_SYNC_LOG=1 切回同步。
 /// </summary>
 internal static class InkProbe
 {
@@ -46,6 +48,21 @@ internal static class InkProbe
 
     private static readonly object Gate = new();
 
+    private static readonly Channel<string> Pending = Channel.CreateBounded<string>(
+        new BoundedChannelOptions(8192)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+
+    private static readonly bool SyncLog =
+        Environment.GetEnvironmentVariable("FOCUSNOTE_SYNC_LOG") == "1";
+
+    private static int _writerStarted;
+    private static int _sessionStarted;
+    private static int _processExitHooked;
+
     /// <summary>本次会话的落笔编号，用来在日志里串起一笔的完整生命周期。</summary>
     private static int _strokeNo;
 
@@ -54,6 +71,7 @@ internal static class InkProbe
     public static void BeginSession()
     {
         _strokeNo = 0;
+        HookProcessExit();
         try
         {
             // 0.9.80：崩溃是原生 fail-fast，进程直接消失，下次启动会把现场日志覆盖掉——
@@ -75,6 +93,7 @@ internal static class InkProbe
             }
 
             File.WriteAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} === session start ===\n");
+            Volatile.Write(ref _sessionStarted, 1);
         }
         catch
         {
@@ -84,13 +103,64 @@ internal static class InkProbe
 
     public static void Log(string message)
     {
+        var line = $"{DateTime.Now:HH:mm:ss.fff} {message}\n";
+
+        // 会话开始前、同步调试模式，以及致命错误走直写：崩溃后仍要留下最后现场。
+        // 逐笔诊断走后台队列，不阻塞墨迹线程。
+        if (SyncLog || Volatile.Read(ref _sessionStarted) == 0
+            || message.StartsWith("FATAL", StringComparison.Ordinal)
+            || message.StartsWith("UNHANDLED", StringComparison.Ordinal))
+        {
+            WriteText(line);
+            return;
+        }
+
+        if (Pending.Writer.TryWrite(line))
+        {
+            EnsureWriter();
+            return;
+        }
+
+        WriteText(line);
+    }
+
+    /// <summary>把队列里已经攒下的日志同步写出去；进程退出时调用。</summary>
+    public static void Flush()
+    {
+        while (Pending.Reader.TryRead(out var line)) WriteText(line);
+    }
+
+    private static void HookProcessExit()
+    {
+        if (Interlocked.Exchange(ref _processExitHooked, 1) != 0) return;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => Flush();
+    }
+
+    private static void EnsureWriter()
+    {
+        if (Interlocked.Exchange(ref _writerStarted, 1) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            var reader = Pending.Reader;
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                var batch = new StringBuilder();
+                while (reader.TryRead(out var line)) batch.Append(line);
+                if (batch.Length > 0) WriteText(batch.ToString());
+            }
+        });
+    }
+
+    private static void WriteText(string text)
+    {
         try
         {
-            lock (Gate)
-                File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {message}\n");
+            lock (Gate) File.AppendAllText(LogPath, text);
         }
         catch
         {
+            // 日志失败绝不能影响书写
         }
     }
 

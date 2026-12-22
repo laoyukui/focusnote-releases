@@ -56,4 +56,8 @@ rm -f "$ROOT/发布/焦点笔记-Setup-"*.exe
 "$ISCC" "$ROOT/installer/焦点笔记.iss" | grep -E "Successful|Error|aborted" | tail -3
 
 ls -lh "$ROOT/发布/焦点笔记-Setup-"*.exe
+
+echo "[5/5] 生成在线更新清单 update.json（上传前把 url 换成真实直链）"
+"$PY" "$ROOT/tools/make-update-manifest.py" | sed -n '1,7p'
+
 echo "完成"

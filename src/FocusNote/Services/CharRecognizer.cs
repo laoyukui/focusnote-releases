@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 using Windows.Foundation;
 using Windows.UI.Input.Inking;
 
@@ -71,6 +72,57 @@ public static class CharRecognizer
 		}
 		InkProbe.Log($"RECO char {stopwatch.ElapsedMilliseconds}ms strokes={strokes.Count} cands=[{string.Join(",", from c in list.Take(6)
 			select c.Item1)}]");
+		return list;
+	}
+
+	public static async Task<IReadOnlyList<string>> RecognizeCharAsync(IReadOnlyList<InkStroke> strokes, bool digitHint = false)
+	{
+		IReadOnlyList<(string, double)> scored = await RecognizeScoredAsync(strokes, digitHint);
+		if (scored.Count == 0) return Array.Empty<string>();
+		List<string> list = new List<string>(scored.Count);
+		foreach (var item in scored) list.Add(item.Item1);
+		return list;
+	}
+
+	/// <summary>
+	/// 异步版本：InkStroke 在调用线程（UI）上处理，ONNX 推理由 StrokeRecognizer 放到线程池。
+	/// 美化流程里的逐字候选走这里，避免把 UI 线程卡在推理上。
+	/// </summary>
+	public static async Task<IReadOnlyList<(string Char, double Prob)>> RecognizeScoredAsync(IReadOnlyList<InkStroke> strokes, bool digitHint = false)
+	{
+		if (strokes.Count == 0) return Array.Empty<(string, double)>();
+
+		string personal = PersonalGlyphs.TryMatch(strokes);
+		if (!AppSettings.OchwHwrEnabled)
+		{
+			if (personal != null) return new[] { (personal, 1.0) };
+			return Array.Empty<(string, double)>();
+		}
+
+		Stopwatch stopwatch = Stopwatch.StartNew();
+		IReadOnlyList<(string, double)> recognized =
+			await StrokeRecognizer.RecognizeAsync(strokes, 8, null, keepOrder: false, digitHint: digitHint);
+		stopwatch.Stop();
+
+		if (recognized.Count == 0)
+		{
+			InkProbe.Log($"RECO char empty strokes={strokes.Count} {stopwatch.ElapsedMilliseconds}ms" + (StrokeRecognizer.Available ? "" : " (model not available)"));
+			if (personal != null) return new[] { (personal, 1.0) };
+			return Array.Empty<(string, double)>();
+		}
+
+		List<(string, double)> list = new List<(string, double)>(recognized.Count + 1);
+		foreach (var item in recognized)
+		{
+			string text = item.Item1.Trim();
+			if (!string.IsNullOrWhiteSpace(text)) list.Add((text, item.Item2));
+		}
+		if (personal != null)
+		{
+			list.RemoveAll(c => c.Item1 == personal);
+			list.Insert(0, (personal, 1.0));
+		}
+		InkProbe.Log($"RECO char {stopwatch.ElapsedMilliseconds}ms strokes={strokes.Count} cands=[{string.Join(",", list.Take(6).Select(c => c.Item1))}]");
 		return list;
 	}
 

@@ -12,11 +12,14 @@
 #   唯一能过的是 VS 的 MSBuild.exe，但它被安全策略当 LOLBin 拦掉。
 #   → 所以：publish 拿 layout，剩下三步（资源索引 / 封包 / 签名）自己来。
 #
-# 为什么 resources.pri 用模板而不是现生成：
-#   对整个 layout 跑 makepri 会 PRI277（<indexer-config type="PRI"/> 把框架 pri 展开，
-#   与同名物理文件冲突）；而只拿自己的 xbf+Assets 建索引，虽然不冲突但缺框架资源，
-#   **启动必崩 0xC000027B**（实测过）。正规做法由 MSBuild 的 MrtCore 任务完成，
-#   命令行复现不了 → 复用一次真打包产出的 pri，并校验新 layout 的 xbf 都被索引。
+# resources.pri 的来源（1.2.5 修正）：
+#   必须用【本次 dotnet publish 自己生成的 FocusNote.pri】（由 MrtCore 任务产出，
+#   包含框架资源和当前 xbf 的正确索引），拷成 resources.pri 进包。
+#   曾经这里复用 tools/msix/resources.pri 这个 2025-10-29 的旧模板，索引内容陈旧，
+#   与新版 MainWindow.xbf 的控件连接表对不上 → 启动时 XAML Connect 强转 RadioButton
+#   失败 → 0xC000027B 上线即崩（正是商店审核 10.1.2.10 的失败原因，实测复现）。
+#   只按文件名校验「xbf 在索引里」不够，索引内容必须与本次编译同步，所以用实时生成的 pri。
+#   注意：不要手跑 makepri 对 layout 建索引 —— 会 PRI277 或丢框架资源，同样崩。
 #
 # 出包后必须核对（脚本已内置）：包里要有 App.xbf / MainWindow.xbf。
 #   0.6.0 那个「打包成功」的包就是少了这两个，装上即崩——makeappx 返回 0 只代表压缩成功。
@@ -37,7 +40,7 @@ PRI_TEMPLATE="$ROOT/tools/msix/resources.pri"
 SDKX="$HOME/.nuget/packages/microsoft.windows.sdk.buildtools/10.0.26100.4654/bin/10.0.26100.0/x64"
 # 签名证书：Subject 必须与 Package.appxmanifest 的 Publisher 完全一致，否则 APPX0107
 CERT_SUBJ="CN=243886B3-8707-41C1-9A0A-DB10324A61CA"
-THUMB="${MSIX_CERT_THUMB:-AFB90CA69FF76E5C69AA123351496BC6D4BA4ED3}"
+THUMB="${MSIX_CERT_THUMB:-A5F3A4D3B575717966A19C2DE4FA7B99BE378418}"
 
 ICONS="StoreLogo Logo SmallLogo WideLogo LargeTile SplashScreen BadgeLogo"
 
@@ -96,35 +99,25 @@ XBF_COUNT=$(find "$PUB" -maxdepth 1 -name '*.xbf' | wc -l | tr -d ' ')
 ok "layout: exe + $XBF_COUNT 个 xbf"
 
 # ---------------------------------------------------------------- 2. resources.pri
-say "2/5 resources.pri（模板复用 + 索引校验）"
-if [ ! -f "$PRI_TEMPLATE" ]; then
-  if [ -f "$OUT" ]; then
-    warn "模板缺失，尝试从上一个成品包提取"
-    rm -rf "$WORK/pri_extract"
-    "$SDKX/makeappx.exe" unpack /p "$OUT" /d "$WORK/pri_extract" /o > /dev/null 2>&1
-    [ -f "$WORK/pri_extract/resources.pri" ] || die "上一个包也取不出 resources.pri"
-    mkdir -p "$(dirname "$PRI_TEMPLATE")"
-    cp "$WORK/pri_extract/resources.pri" "$PRI_TEMPLATE"
-  else
-    die "缺 pri 模板 tools/msix/resources.pri：需先用 VS/MSBuild 真打一次包取得（见脚本头注释）"
-  fi
-fi
-cp "$PRI_TEMPLATE" "$PUB/resources.pri"
-ok "resources.pri ← 模板 $(ls -lh "$PRI_TEMPLATE" | awk '{print $5}')"
+say "2/5 resources.pri（本次 publish 实时生成 + 索引校验）"
+# 1.2.5：改用本次 publish 出的 FocusNote.pri。旧的 tools/msix/resources.pri 模板
+# 索引内容陈旧，会导致 XAML Connect 类型错配、启动即崩 0xC000027B（见脚本头注释）。
+[ -f "$PUB/FocusNote.pri" ] || die "publish 没生成 FocusNote.pri（MrtCore 未跑），不能用旧模板代替"
+cp "$PUB/FocusNote.pri" "$PUB/resources.pri"
+ok "resources.pri ← 本次 publish 的 FocusNote.pri $(ls -lh "$PUB/resources.pri" | awk '{print $5}')"
 
-# 校验：layout 里每个 xbf 都必须在模板索引里，否则新增的 XAML 页面运行时找不到
-"$SDKX/makepri.exe" dump /if "$PRI_TEMPLATE" /of "$WORK/pri_dump.xml" /o > /dev/null 2>&1
+# 校验：layout 里每个 xbf 都必须在 pri 索引里，否则新增的 XAML 页面运行时找不到
+"$SDKX/makepri.exe" dump /if "$PUB/resources.pri" /of "$WORK/pri_dump.xml" /o > /dev/null 2>&1
 if [ -f "$WORK/pri_dump.xml" ]; then
   UNINDEXED=0
   for xbf in "$PUB"/*.xbf; do
     n="$(basename "$xbf")"
-    grep -q "name=\"$n\"" "$WORK/pri_dump.xml" || { bad "模板未索引 $n"; UNINDEXED=1; }
+    grep -q "name=\"$n\"" "$WORK/pri_dump.xml" || { bad "pri 未索引 $n"; UNINDEXED=1; }
   done
   if [ $UNINDEXED -ne 0 ]; then
-    warn "模板 pri 已过期：新增了 XAML 页面。需重新真打一次包取 resources.pri 覆盖模板"
-    die "pri 模板与 layout 不匹配，别上传（运行时会找不到 xbf）"
+    die "本次 pri 未覆盖全部 xbf，别上传"
   fi
-  ok "模板覆盖全部 $XBF_COUNT 个 xbf"
+  ok "pri 覆盖全部 $XBF_COUNT 个 xbf"
 else
   warn "pri dump 失败，跳过索引校验"
 fi

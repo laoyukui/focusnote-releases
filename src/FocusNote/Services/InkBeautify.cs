@@ -47,14 +47,17 @@ public static class InkBeautify
 		return Math.Max(2.5, dip / Math.Clamp(ViewZoom, 1.0, 8.0));
 	}
 
-	public static Task<BeautifyResult> RunAsync(Microsoft.UI.Xaml.Controls.InkStrokeContainer container, string font, IReadOnlyCollection<uint>? onlyIds = null, int minHan = 2, IReadOnlyCollection<uint>? excludeIds = null, IReadOnlyCollection<uint>? hardExcludeIds = null)
+	public static Task<BeautifyResult> RunAsync(Microsoft.UI.Xaml.Controls.InkStrokeContainer container, string font, IReadOnlyCollection<uint>? onlyIds = null, int minHan = 2, IReadOnlyCollection<uint>? excludeIds = null, IReadOnlyCollection<uint>? hardExcludeIds = null, bool selectedByUser = false)
 	{
-		return RunAsync(container.GetStrokes(), font, onlyIds, minHan, excludeIds, hardExcludeIds);
+		return RunAsync(container.GetStrokes(), font, onlyIds, minHan, excludeIds, hardExcludeIds, selectedByUser);
 	}
 
-	public static async Task<BeautifyResult> RunAsync(IReadOnlyList<InkStroke> strokes, string font, IReadOnlyCollection<uint>? onlyIds = null, int minHan = 2, IReadOnlyCollection<uint>? excludeIds = null, IReadOnlyCollection<uint>? hardExcludeIds = null)
+	public static async Task<BeautifyResult> RunAsync(IReadOnlyList<InkStroke> strokes, string font, IReadOnlyCollection<uint>? onlyIds = null, int minHan = 2, IReadOnlyCollection<uint>? excludeIds = null, IReadOnlyCollection<uint>? hardExcludeIds = null, bool selectedByUser = false)
 	{
 		BeautifyResult result = new BeautifyResult();
+		// 默认的可靠模式：不再允许未校准的单字首选/数字几何/孤立图形覆盖系统整词结果。
+		// selectedByUser 只放宽单字门槛，不恢复那些硬覆盖。
+		bool safeMode = AppSettings.BeautifySafeMode;
 		bool rowAllowsSingle = false;
 		if (strokes.Count == 0)
 		{
@@ -119,6 +122,7 @@ public static class InkBeautify
 			if (inkAnalysisResult.Status != InkAnalysisStatus.Updated)
 			{
 				result.Notes.Add($"analyze={inkAnalysisResult.Status}");
+				result.TransientFailure = true;
 				return result;
 			}
 			analysisRoot = analyzer.AnalysisRoot;
@@ -126,11 +130,13 @@ public static class InkBeautify
 		catch (Exception ex)
 		{
 			result.Notes.Add("analyze-fail=" + ex.GetType().Name);
+			result.TransientFailure = true;
 			return result;
 		}
 		if ((object)analysisRoot == null)
 		{
 			result.Notes.Add("root=null");
+			result.TransientFailure = true;
 			return result;
 		}
 		Dictionary<InkAnalysisNodeKind, int> dictionary = new Dictionary<InkAnalysisNodeKind, int>();
@@ -199,7 +205,17 @@ public static class InkBeautify
 						break;
 					}
 				}
-				List<(Rect, char, List<uint>)> list3 = ExtractRings(list2, byId, lineHasHan);
+				// 环形数字识别依赖单字模型的原始 top-1，没有经过置信度校准；
+				// 可靠模式下不得把一段圈形笔画直接变成 ①②③。
+				// 1.8.11：只有用户主动套索圈选（selectedByUser）才在可靠模式下恢复圈码提取，
+				// 并且只处理整圈都在圈选内的笔画，圈选外的圈码原样保留。
+				List<(Rect, char, List<uint>)> list3 = safeMode && !selectedByUser
+					? new List<(Rect, char, List<uint>)>()
+					: await ExtractRingsAsync(list2, byId, lineHasHan);
+				if (selectedByUser && only != null && list3.Count > 0)
+				{
+					list3 = list3.Where(r => r.Item3.Count > 0 && r.Item3.All(only.Contains)).ToList();
+				}
 				if (list3.Count > 0)
 				{
 					foreach (var item13 in list3)
@@ -288,7 +304,7 @@ public static class InkBeautify
 				}
 				foreach (Segment item18 in list5)
 				{
-					HashSet<InkAnalysisInkWord> hashSet3 = MarkUntrusted(item18.Words, item18.Rect, byId, NoteWord);
+					HashSet<InkAnalysisInkWord> hashSet3 = MarkUntrusted(item18.Words, item18.Rect, byId, NoteWord, selectedByUser);
 					int num2 = 0;
 					foreach (InkAnalysisInkWord word in item18.Words)
 					{
@@ -309,14 +325,15 @@ public static class InkBeautify
 						foreach (InkAnalysisInkWord word2 in item18.Words)
 						{
 							Rect boundingRect = word2.BoundingRect;
-							if (!(boundingRect.Height <= 1.0))
+							if (boundingRect.Height <= 1.0)
 							{
-								if (!IsSeqPunctText(word2.RecognizedText))
-								{
-									list7.Add(boundingRect.Height);
-								}
-								list8.Add(boundingRect.Top + boundingRect.Height / 2.0);
+								continue;
 							}
+							if (!IsHeightExemptPunct(word2.RecognizedText))
+							{
+								list7.Add(boundingRect.Height);
+							}
+							list8.Add(boundingRect.Top + boundingRect.Height / 2.0);
 						}
 						if (list7.Count > 0)
 						{
@@ -331,7 +348,7 @@ public static class InkBeautify
 					}
 					foreach (Segment item19 in list6)
 					{
-						TryEmit(item19.Words, item19.Rect, flag, rowFont, rowCenterY);
+						await TryEmit(item19.Words, item19.Rect, flag, rowFont, rowCenterY);
 					}
 				}
 			}
@@ -386,7 +403,7 @@ public static class InkBeautify
 		}
 		foreach (var item22 in list9)
 		{
-			TryDrawingGroup(item22.Item1, item22.Item2);
+			await TryDrawingGroup(item22.Item1, item22.Item2);
 		}
 		return result;
 		void Note(string s)
@@ -440,8 +457,13 @@ public static class InkBeautify
 			}
 			return PersonalGlyphs.TryMatch(list11) ?? text;
 		}
-		void TryDrawingGroup(List<uint> ids, Rect box)
+		async Task TryDrawingGroup(List<uint> ids, Rect box)
 		{
+			// InkAnalyzer 已判成“图画”的孤立图形最容易和数字混淆。
+			// 旧路径用 loose 几何/单字 top-1 硬转数字甚至规整笔迹；可靠模式一律保持原图。
+			// 1.8.11：手动套索时只恢复「几何判定是数字」这一条，且整组笔画都必须在圈选内；
+			// 单字 ONNX top-1 覆盖与数字笔迹规整仍只在旧的非可靠模式里可用。
+			if (safeMode && (!selectedByUser || (only != null && !ids.All(only.Contains)))) return;
 			int num7 = (AppSettings.BeautifySingle ? 16 : 4);
 			if (ids.Count >= 1 && ids.Count <= num7)
 			{
@@ -503,7 +525,7 @@ public static class InkBeautify
 						}
 						if (!flag6)
 						{
-							IReadOnlyList<(string, double)> readOnlyList = CharRecognizer.RecognizeScored(list11);
+							IReadOnlyList<(string, double)> readOnlyList = await CharRecognizer.RecognizeScoredAsync(list11);
 							List<string> list12 = readOnlyList.Select<(string, double), string>(((string Char, double Prob) c) => c.Char).ToList();
 							DigitGeometry.Verdict verdict;
 							char? value5 = DigitGeometry.Recognize(list11, list12, out verdict, loose: true);
@@ -532,7 +554,7 @@ public static class InkBeautify
 							}
 							else
 							{
-								if (AppSettings.BeautifySingle)
+								if (!safeMode && AppSettings.BeautifySingle)
 								{
 									string text = CharRecognizer.PickFrom(list12, IsOddHanChar, null);
 									double num11 = CharRecognizer.ProbOf(readOnlyList, text);
@@ -566,7 +588,7 @@ public static class InkBeautify
 										return;
 									}
 								}
-								if (verdict.LooksLikeDigit)
+								if (!safeMode && verdict.LooksLikeDigit)
 								{
 									List<InkStroke> list13 = new List<InkStroke>(list11.Count);
 									foreach (InkStroke item27 in list11)
@@ -597,7 +619,7 @@ public static class InkBeautify
 				}
 			}
 		}
-		void TryEmit(List<InkAnalysisInkWord> segWords, Rect rect, bool sharedRow, double num34, double num40)
+		async Task TryEmit(List<InkAnalysisInkWord> segWords, Rect rect, bool sharedRow, double num34, double num40)
 		{
 			List<InkAnalysisInkWord> segWords2 = segWords;
 			string text = NormalizeText(string.Concat(segWords2.Select(RecognizedWithMemory)));
@@ -632,10 +654,14 @@ public static class InkBeautify
 					return;
 				}
 			}
-			bool flag6 = HasOrdinalPrefix(text);
+			bool flag6 = Ink.OrdinalText.HasOrdinalPrefix(text, selectedByUser);
 			bool flag7 = false;
 			bool flag8 = false;
-			if (segWords2.Count == 1 && text.Length == 1 && !flag6)
+			// 可靠模式：以下三条都是“系统说是 A，单字 ONNX 或几何说是 B，于是直接采用 B”的高风险覆盖。
+			// 原始 softmax 没有在真实设备/用户分布上校准，统一停用；单字仍可由系统整词/行上下文直接给出。
+			// 1.8.11：手动套索（selectedByUser）只恢复「几何定族 + 识别器候选定字」严格同族的数字几何；
+			// 数字笔迹规整（flag8）与单字 ONNX 首选覆盖仍只在旧的非可靠模式下可用。
+			if ((!safeMode || selectedByUser) && segWords2.Count == 1 && text.Length == 1 && !flag6)
 			{
 				List<InkStroke> list12 = new List<InkStroke>(list11.Count);
 				foreach (uint item31 in list11)
@@ -648,7 +674,7 @@ public static class InkBeautify
 				int count = list12.Count;
 				if (count >= 1 && count <= 4)
 				{
-					IReadOnlyList<(string, double)> readOnlyList = CharRecognizer.RecognizeScored(list12, text.Length == 1 && char.IsDigit(text[0]));
+					IReadOnlyList<(string, double)> readOnlyList = await CharRecognizer.RecognizeScoredAsync(list12, text.Length == 1 && char.IsDigit(text[0]));
 					List<string> list13 = readOnlyList.Select<(string, double), string>(((string Char, double Prob) tuple5) => tuple5.Char).ToList();
 					DigitGeometry.Verdict verdict;
 					char? c = DigitGeometry.Recognize(list12, list13, out verdict);
@@ -662,7 +688,7 @@ public static class InkBeautify
 						}
 						flag7 = true;
 					}
-					else if (verdict.LooksLikeDigit && !LooksLikeWord(readOnlyList, text))
+					else if (!safeMode && verdict.LooksLikeDigit && !LooksLikeWord(readOnlyList, text))
 					{
 						List<InkStroke> list14 = new List<InkStroke>(list12.Count);
 						foreach (InkStroke item32 in list12)
@@ -696,9 +722,9 @@ public static class InkBeautify
 				return;
 			}
 			bool flag9 = flag7;
-			if (!flag7)
+			if (!flag7 && !safeMode)
 			{
-				string text2 = ShortPreferredText(text, segWords2, list11, byId);
+				string? text2 = await ShortPreferredText(text, segWords2, list11, byId);
 				if (text2 != null)
 				{
 					if (text2 != text)
@@ -710,10 +736,12 @@ public static class InkBeautify
 				}
 				else
 				{
-					flag9 = DoubleCheckedShort(text, list11, byId);
+					flag9 = await DoubleCheckedShort(text, list11, byId);
 				}
 			}
-			int num7 = ((only != null || flag6 || rowAllowsSingle || flag9) ? 1 : minHan);
+			// onlyIds 现在也用于自动模式的“目标笔迹”（其余笔迹只作行上下文），
+			// 不能再因此把单字门槛放宽到 1；只有用户主动圈选才放宽。
+			int num7 = ((selectedByUser || flag6 || rowAllowsSingle || flag9) ? 1 : minHan);
 			bool num8 = AppSettings.BeautifySingle && flag9 && segWords2.Count == 1;
 			string why = "";
 			if (!num8 && ShouldSkipForFormula(segWords2, list11, byId, num7, out why))
@@ -791,11 +819,11 @@ public static class InkBeautify
 							value5 = $"'{item33.RecognizedText}' {boundingRect3.Width:F0}x{boundingRect3.Height:F0} ar={num23:F2} n={num24}";
 							break;
 						}
-						if (!IsSeqPunctText(item33.RecognizedText) && boundingRect3.Height < num17)
+						if (!IsHeightExemptPunct(item33.RecognizedText) && boundingRect3.Height < num17)
 						{
 							num17 = boundingRect3.Height;
 						}
-						if (!flag13 && !IsSeqPunctText(item33.RecognizedText) && (!(num18 > 0.0) || !(boundingRect3.Height < num18 * 0.5)))
+						if (!flag13 && !IsHeightExemptPunct(item33.RecognizedText) && (!(num18 > 0.0) || !(boundingRect3.Height < num18 * 0.5)))
 						{
 							if (boundingRect3.Height > num19)
 							{
@@ -810,7 +838,7 @@ public static class InkBeautify
 				}
 				double num25 = ((num20 > 0.0 && num20 < double.MaxValue) ? (num19 / num20) : 0.0);
 				double num26 = (flag12 ? 2.4 : 3.2);
-				if (!flag9 && ((flag12 && flag11) || num25 > num26))
+				if (!flag9 && !(flag6 && selectedByUser) && ((flag12 && flag11) || num25 > num26))
 				{
 					Note($"skip-shape text='{text}' han={num9} odd={flag11} {value5} ratio={num25:F2} :: {Detail()}");
 				}
@@ -853,6 +881,12 @@ public static class InkBeautify
 							{
 								flag15 = true;
 							}
+							// 1.8.11：手动套索圈中的序号前缀（"1."、"（1）"、"一、"）已由 HasOrdinalPrefix
+							// 做过结构确认；系统把它切成单个词时凑不出「富笔画」，不能再一票否决。
+							if (flag6 && selectedByUser)
+							{
+								flag15 = true;
+							}
 							if (flag14 || !flag15)
 							{
 								Note($"skip-thin text='{text}' thin={flag14} rich={flag15}");
@@ -881,6 +915,12 @@ public static class InkBeautify
 					{
 						double num30 = (double)list15.Count / (double)num11;
 						double num31 = (flag9 ? 1.0 : ((num10 <= 0) ? ((num9 <= 2) ? 3.0 : 2.2) : ((num11 <= 2) ? 1.0 : 1.4)));
+						// 1.8.11：套索圈中的序号前缀按「每实字 1 笔」起算（「一、」只有 2 笔，
+						// 原先按汉字 3 笔/字的下限会被 skip-strokes 误杀）。
+						if (flag6 && selectedByUser)
+						{
+							num31 = 1.0;
+						}
 						if (num30 < num31 || num30 > 40.0)
 						{
 							Note($"skip-strokes text='{text}' perChar={num30:F1} min={num31:F1} :: {Detail()}");
@@ -933,7 +973,7 @@ public static class InkBeautify
 									List<double> list17 = new List<double>(segWords2.Count);
 									foreach (InkAnalysisInkWord item39 in segWords2)
 									{
-										if (item39.BoundingRect.Height > 1.0 && !IsSeqPunctText(item39.RecognizedText))
+										if (item39.BoundingRect.Height > 1.0 && !IsHeightExemptPunct(item39.RecognizedText))
 										{
 											list17.Add(item39.BoundingRect.Height);
 										}
@@ -943,15 +983,20 @@ public static class InkBeautify
 										list17.Sort();
 										double num32 = list17[list17.Count / 2];
 										double num33 = ((sharedRow && num34 > 0.0) ? num34 : Math.Clamp(num32 / 0.86, 9.0, 160.0));
-										double num35 = 0.0;
-										string text4 = text;
-										foreach (char c2 in text4)
+										// 用实际字体度量排版，不再把 Latin/数字一律当 0.5em、汉字一律当 1em。
+										// 度量失败（非 UI 线程/字体服务暂不可用）才退回旧的 em 估算。
+										string resolvedFont = BeautifyFonts.Resolve(font);
+										double Measure(string probeText, double probeSize)
 										{
-											num35 += ((c2 < '⺀') ? 0.5 : 1.0);
+											double measured = MeasureTextWidth(probeText, resolvedFont, probeSize);
+											if (measured > 0.0) return measured;
+											double em = 0.0;
+											foreach (char c2 in probeText) em += ((c2 < '⺀') ? 0.5 : 1.0);
+											return em * probeSize;
 										}
-										if (!(num35 <= 0.0))
+										double num36 = Measure(text, num33);
+										if (num36 > 0.0)
 										{
-											double num36 = num35 * num33;
 											if (sharedRow && rect.Width > 0.0)
 											{
 												double num37 = rect.Width * 0.97;
@@ -964,7 +1009,8 @@ public static class InkBeautify
 														return;
 													}
 													num33 *= num38;
-													num36 = num35 * num33;
+													// 缩放后重新量真实宽度；线性缩放只作判定，最终仍以字体度量回填。
+													num36 = Measure(text, num33);
 													Note($"fit-seg text='{text}' scale={num38:F2} fs={num33:F1}");
 												}
 											}
@@ -978,8 +1024,10 @@ public static class InkBeautify
 												Width = num36,
 												Height = num33,
 												FontSize = num33,
-												Font = BeautifyFonts.Resolve(font),
-												Argb = DominantArgb(list16)
+												Font = resolvedFont,
+												Argb = DominantArgb(list16),
+												FitWidth = Math.Max(1.0, rect.Width * 0.97),
+												FitFontSize = num33
 											});
 											result.Taken.AddRange(list16);
 											result.Rows.Add(list16);
@@ -1593,7 +1641,9 @@ public static class InkBeautify
 				num++;
 			}
 		}
-		return num * 5 >= strokeIds.Count * 3;
+		// 必须整词的全部笔画都在圈选内。旧版 60% 就通过，随后又只删圈中的笔画，
+		// 会得到“整词印刷体 + 未圈残笔”的重影；TidyPairs 还可能改到圈外笔迹。
+		return num == strokeIds.Count;
 	}
 
 	private static double MedianHeight(List<InkAnalysisInkWord> words)
@@ -1824,6 +1874,15 @@ public static class InkBeautify
 		}
 	}
 
+	/// <summary>序号/顿号这类纯标点不参与字高统计：系统把「1、」「一、」切成单独的「、」词时，
+	/// 它微小的字框会把最小字高拉到 8DIP 以下，让整段被 skip-short 误杀。
+	/// 只用于字高统计，不能用于 SplitSegments 的成词拼接判据（那里仍是 IsSeqPunctText）。</summary>
+	private static bool IsHeightExemptPunct(string? t)
+	{
+		if (IsSeqPunctText(t)) return true;
+		return t == "、";
+	}
+
 	private static bool IsLightText(string? t)
 	{
 		if (!IsDigitText(t))
@@ -1833,7 +1892,7 @@ public static class InkBeautify
 		return true;
 	}
 
-	private static List<(Rect Box, char Ch, List<uint> Ids)> ExtractRings(List<uint> lineIds, Dictionary<uint, InkStroke> byId, bool lineHasHan)
+	private static async Task<List<(Rect Box, char Ch, List<uint> Ids)>> ExtractRingsAsync(List<uint> lineIds, Dictionary<uint, InkStroke> byId, bool lineHasHan)
 	{
 		List<(Rect, char, List<uint>)> list = new List<(Rect, char, List<uint>)>();
 		List<(uint Id, Rect Box, List<(float X, float Y)> Pts)> list2 = new();
@@ -1947,7 +2006,7 @@ public static class InkBeautify
 				{
 					continue;
 				}
-				IReadOnlyList<(string, double)> readOnlyList = StrokeRecognizer.Recognize(list11, 3);
+				IReadOnlyList<(string, double)> readOnlyList = await StrokeRecognizer.RecognizeAsync(list11, 3);
 				if (readOnlyList.Count == 0)
 				{
 					continue;
@@ -2045,7 +2104,7 @@ public static class InkBeautify
 				item = item6.Item2;
 				num9 = Math.Max(val5, item.Bottom);
 			}
-			IReadOnlyList<(string, double)> readOnlyList2 = StrokeRecognizer.Recognize(list10, 5, 20);
+			IReadOnlyList<(string, double)> readOnlyList2 = await StrokeRecognizer.RecognizeAsync(list10, 5, 20);
 			if (readOnlyList2.Count == 0)
 			{
 				continue;
@@ -2186,7 +2245,7 @@ public static class InkBeautify
 		return num5 / num10 >= 2.9;
 	}
 
-	private static string? ShortPreferredText(string text, List<InkAnalysisInkWord> segWords, List<uint> segIds, Dictionary<uint, InkStroke> byId)
+	private static async Task<string?> ShortPreferredText(string text, List<InkAnalysisInkWord> segWords, List<uint> segIds, Dictionary<uint, InkStroke> byId)
 	{
 		if (text.Length != 1)
 		{
@@ -2233,7 +2292,7 @@ public static class InkBeautify
 		{
 			return null;
 		}
-		IReadOnlyList<(string, double)> readOnlyList = CharRecognizer.RecognizeScored(list, char.IsDigit(c));
+		IReadOnlyList<(string, double)> readOnlyList = await CharRecognizer.RecognizeScoredAsync(list, char.IsDigit(c));
 		if (readOnlyList.Count == 0)
 		{
 			return null;
@@ -2287,7 +2346,7 @@ public static class InkBeautify
 		return false;
 	}
 
-	private static bool DoubleCheckedShort(string text, List<uint> segIds, Dictionary<uint, InkStroke> byId)
+	private static async Task<bool> DoubleCheckedShort(string text, List<uint> segIds, Dictionary<uint, InkStroke> byId)
 	{
 		// 0.9.128：字母也算实字，否则单个字母永远拿不到「双引擎确认」这条路，
 		// 落到 minHan 判据上直接被当成太短的噪声。
@@ -2309,7 +2368,7 @@ public static class InkBeautify
 		{
 			return false;
 		}
-		foreach (string item in CharRecognizer.RecognizeChar(list2))
+		foreach (string item in await CharRecognizer.RecognizeCharAsync(list2))
 		{
 			if (item.Length == 1)
 			{
@@ -2336,7 +2395,7 @@ public static class InkBeautify
 		}
 	}
 
-	private static HashSet<InkAnalysisInkWord> MarkUntrusted(List<InkAnalysisInkWord> words, Rect rect, Dictionary<uint, InkStroke> byId, Action<string>? note)
+	private static HashSet<InkAnalysisInkWord> MarkUntrusted(List<InkAnalysisInkWord> words, Rect rect, Dictionary<uint, InkStroke> byId, Action<string>? note, bool selectedByUser = false)
 	{
 		HashSet<InkAnalysisInkWord> hashSet = new HashSet<InkAnalysisInkWord>();
 		double medH = MedianHeight(words);
@@ -2361,7 +2420,12 @@ public static class InkBeautify
 			{
 				if (!IsDigitTrustworthy(word, medH, boundingRect, n, ar, out string why2))
 				{
-					text2 = why2;
+					// 1.8.11：手动套索时，系统那套「笔画数/细高比/备选表」判据不再一票否决；
+					// 几何 + 单字识别器候选「严格同族」确认是数字的，放行进 TryEmit 的数字几何路径。
+					if (!(selectedByUser && GeometryConfirmsDigit(word, byId)))
+					{
+						text2 = why2;
+					}
 				}
 			}
 			else if (text.Any((char ch) => ch >= '一' && ch <= '鿿') && IsSuspiciousHan(word, boundingRect, n, ar, out why3))
@@ -2383,6 +2447,11 @@ public static class InkBeautify
 
 	private static void RescueSingleChars(HashSet<InkAnalysisInkWord> bad, Dictionary<uint, InkStroke> byId, Action<string>? note)
 	{
+		// 可靠模式：不拿另一个未校准单字模型的 top-1 去给不可信片段“翻案”。
+		if (AppSettings.BeautifySafeMode)
+		{
+			return;
+		}
 		if (bad.Count == 0)
 		{
 			return;
@@ -2429,6 +2498,27 @@ public static class InkBeautify
 				}
 			}
 		}
+	}
+
+	/// <summary>
+	/// 1.8.11：手动套索时给「系统认成数字、但被 IsDigitTrustworthy 判为不可信」的单词一次复核：
+	/// 几何判它像数字，且单字识别器的候选表里真有同族的数字（几何定族 + 候选定字，严格同族）。
+	/// 两条同时成立才放行——纯几何不算数（「十」像 4、「口」像 0，必须靠候选表挡住）。
+	/// </summary>
+	private static bool GeometryConfirmsDigit(InkAnalysisInkWord word, Dictionary<uint, InkStroke> byId)
+	{
+		IReadOnlyList<uint> strokeIds = word.GetStrokeIds();
+		if (strokeIds == null || strokeIds.Count == 0 || strokeIds.Count > 4) return false;
+		List<InkStroke> strokes = new List<InkStroke>(strokeIds.Count);
+		foreach (uint id in strokeIds)
+		{
+			if (!byId.TryGetValue(id, out InkStroke s)) return false;
+			strokes.Add(s);
+		}
+		IReadOnlyList<(string Char, double Prob)> scored = CharRecognizer.RecognizeScored(strokes);
+		if (scored.Count == 0) return false;
+		List<string> cands = scored.Select<(string Char, double Prob), string>(((string Char, double Prob) c) => c.Char).ToList();
+		return DigitGeometry.Recognize(strokes, cands, out _, loose: false).HasValue;
 	}
 
 	private static bool IsDigitTrustworthy(InkAnalysisInkWord w, double medH, Rect r, int n, double ar, out string why)
@@ -2657,94 +2747,6 @@ public static class InkBeautify
 		return false;
 	}
 
-	private static bool HasOrdinalPrefix(string text)
-	{
-		if (text.Length == 0)
-		{
-			return false;
-		}
-		char c = text[0];
-		if (c >= '①' && c <= '⒇')
-		{
-			return true;
-		}
-		c = text[0];
-		bool flag = ((c == '(' || c == '（') ? true : false);
-		int i = (flag ? 1 : 0);
-		if (i == 1)
-		{
-			int j;
-			for (j = i; j < text.Length && IsFullOrHalfDigit(text[j]); j++)
-			{
-			}
-			flag = j > i && j < text.Length;
-			if (flag)
-			{
-				c = text[j];
-				bool flag2 = ((c == ')' || c == '）') ? true : false);
-				flag = flag2;
-			}
-			return flag;
-		}
-		for (; i < text.Length && IsFullOrHalfDigit(text[i]); i++)
-		{
-		}
-		if (i == 0)
-		{
-			return false;
-		}
-		flag = i < text.Length;
-		if (flag)
-		{
-			bool flag2;
-			switch (text[i])
-			{
-			case ')':
-			case '.':
-			case '、':
-			case '）':
-			case '．':
-				flag2 = true;
-				break;
-			default:
-				flag2 = false;
-				break;
-			}
-			flag = flag2;
-		}
-		return flag;
-	}
-
-	private static bool IsFullOrHalfDigit(char ch)
-	{
-		switch (ch)
-		{
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '０':
-		case '１':
-		case '２':
-		case '３':
-		case '４':
-		case '５':
-		case '６':
-		case '７':
-		case '８':
-		case '９':
-			return true;
-		default:
-			return false;
-		}
-	}
-
 	private static string NormalizeText(string text)
 	{
 		if (text.Length == 0)
@@ -2776,6 +2778,34 @@ public static class InkBeautify
 			}
 		}
 		return stringBuilder.ToString();
+	}
+
+	/// <summary>
+	/// 按 RenderTexts 完全相同的字体、字号、行高设置量一次 DesiredSize.Width。
+	/// WinUI 字体回退/比例字距/kerning 都由同一套排版器处理，估计算法不再参与最终定位。
+	/// 返回 0 表示当前线程不能建立文本度量，由调用方退回保守估算。
+	/// </summary>
+	internal static double MeasureTextWidth(string text, string family, double fontSize)
+	{
+		try
+		{
+			var probe = new TextBlock
+			{
+				Text = text,
+				FontFamily = new Microsoft.UI.Xaml.Media.FontFamily(BeautifyFonts.XamlFamily(family)),
+				FontSize = fontSize,
+				LineHeight = fontSize,
+				LineStackingStrategy = Microsoft.UI.Xaml.LineStackingStrategy.BlockLineHeight,
+				TextWrapping = Microsoft.UI.Xaml.TextWrapping.NoWrap
+			};
+			probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+			double width = probe.DesiredSize.Width;
+			return double.IsFinite(width) && width > 0.0 ? width : 0.0;
+		}
+		catch
+		{
+			return 0.0;
+		}
 	}
 
 	private static uint DominantArgb(List<InkStroke> strokes)

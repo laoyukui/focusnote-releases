@@ -18,9 +18,11 @@ internal static class NoteMenu
     internal sealed class Actions
     {
         public Action<NoteEntry>? Rename { get; init; }
+        public Action<NoteEntry>? Tag { get; init; }
         public Action<NoteEntry>? ChangeCover { get; init; }
         public Action<NoteEntry>? Move { get; init; }
         public Action<NoteEntry>? Duplicate { get; init; }
+        public Action<NoteEntry>? History { get; init; }
         public Action<NoteEntry>? Trash { get; init; }
         public Action<NoteEntry>? Restore { get; init; }
         public Action<NoteEntry>? Delete { get; init; }
@@ -38,12 +40,14 @@ internal static class NoteMenu
         else
         {
             Add(flyout, "重命名", () => actions.Rename?.Invoke(entry));
+            Add(flyout, "标签…", () => actions.Tag?.Invoke(entry));
 
             // 现在所有卡片都是纯色块封面，手写笔记和 PDF 都能选色块
             Add(flyout, "更换封面…", () => actions.ChangeCover?.Invoke(entry));
 
             Add(flyout, "移动到文件夹…", () => actions.Move?.Invoke(entry));
             Add(flyout, "复制一份", () => actions.Duplicate?.Invoke(entry));
+            Add(flyout, "历史版本…", () => actions.History?.Invoke(entry));
             Add(flyout, "移到回收站", () => actions.Trash?.Invoke(entry), danger: true);
         }
 

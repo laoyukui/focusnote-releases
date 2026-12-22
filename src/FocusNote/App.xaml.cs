@@ -116,8 +116,11 @@ public partial class App : Application
             ("--settings-dialog",  4, "SETTINGS-DIALOG scheduled",   () => _ = window.SettingsDialogProbeForTestAsync()),
             ("--touch-probe",      3, "TOUCH-PROBE scheduled",       () => window.TouchProbeForTest()),
             ("--backup-probe",     5, "BACKUP-PROBE scheduled",      () => _ = window.BackupProbeForTestAsync()),
-            ("--autobackup-probe", 5, "AUTOBACKUP-PROBE scheduled",  () => _ = window.AutoBackupProbeForTestAsync()),
+            ("--timeline-probe",   4, "TIMELINE-PROBE scheduled",   () => _ = window.TimelineProbeForTestAsync()),
+            ("--repo-probe",       4, "REPO-PROBE scheduled",       () => _ = window.RepoProbeForTestAsync()),
+            ("--restore-probe2",   4, "RESTORE2-PROBE scheduled",   () => _ = window.RestoreProbe2ForTestAsync()),
             ("--backup-dialog",    5, "BACKUP-DIALOG scheduled",     () => _ = window.ShowBackupDialogForTestAsync()),
+            ("--backupcenter-probe", 5, "BACKUPCENTER scheduled",   () => _ = window.ShowBackupDialogForTestAsync()),
             ("--laser-probe",      5, "LASER-PROBE scheduled",       () => _ = window.LaserProbeForTestAsync()),
             ("--laser-live-probe", 5, "LASER-LIVE scheduled",        () => _ = window.LaserLiveProbeForTestAsync()),
             ("--many-pdf-probe",   4, "MANY-PDF-PROBE scheduled",    () => _ = window.ManyPdfProbeForTestAsync()),
@@ -161,6 +164,7 @@ public partial class App : Application
             ("--live-ink-probe",   5, "LIVE-INK scheduled",            () => _ = window.LiveInkProbeForTestAsync()),
             ("--pen-feel-probe",   5, "PEN-FEEL scheduled",            () => _ = window.PenFeelProbeForTestAsync()),
             ("--live-ink-preview", 5, "LIVE-INK-PREVIEW scheduled",     () => _ = window.LiveInkPreviewForTestAsync()),
+            ("--ink-width-calib", 5, "INK-WIDTH-CALIB scheduled",       () => _ = window.InkWidthCalibrationForTestAsync()),
             ("--live-ink-e2e",     5, "LIVE-INK-E2E scheduled",         () => _ = window.LiveInkE2EForTestAsync()),
             ("--tile-demo",         4, "TILE-DEMO scheduled",         () => _ = window.TileDemoForTestAsync()),
             ("--zoom-perf",         4, "ZOOM-PERF scheduled",         () => _ = window.ZoomPerfForTestAsync()),
@@ -173,6 +177,8 @@ public partial class App : Application
             ("--tape-demo",          6, "TAPE-DEMO scheduled",          () => _ = window.TapeDemoForTestAsync()),
             ("--dialog-ink-demo",     7, "DIALOG-INK-DEMO scheduled",     () => _ = window.DialogInkDemoForTestAsync()),
             ("--folder-probe",        5, "FOLDER-PROBE scheduled",        () => _ = window.FolderCollapseProbeForTestAsync()),
+            ("--folder-order-probe",  5, "FOLDER-ORDER-PROBE scheduled",  () => _ = window.FolderOrderProbeForTestAsync()),
+            ("--home-probe",          4, "HOME-PROBE scheduled",          () => _ = window.HomeRedesignProbeForTestAsync()),
             ("--tool-width-probe",    5, "TOOL-WIDTH-PROBE scheduled",    () => _ = window.ToolWidthProbeForTestAsync()),
             ("--highlighter-probe",   5, "HL-PROBE scheduled",            () => _ = window.HighlighterProbeForTestAsync()),
             ("--reopen-probe",        5, "REOPEN-PROBE scheduled",        () => _ = window.ReopenProbeForTestAsync()),
@@ -180,6 +186,7 @@ public partial class App : Application
             ("--pagerange-probe",     1, "PAGERANGE scheduled",            () => window.PageRangeProbeForTest()),
             ("--exam-analysis-probe", 5, "EXAM-ANALYSIS scheduled",        () => _ = window.ExamAnalysisProbeForTestAsync()),
             ("--image-drop-probe",    4, "IMAGE-DROP scheduled",            () => _ = window.ImageDropProbeForTestAsync(DropProbeImagePath(cli))),
+            ("--update-probe",        2, "UPDATE-PROBE scheduled",          () => window.UpdateProbeForTest()),
         };
 
         foreach (var (arg, delay, tag, run) in simple)
@@ -418,6 +425,14 @@ public partial class App : Application
             });
             return;
         }
+
+        // 普通启动（没有 probe 参数）才检查更新：所有 probe / 打开文档的分支都已
+        // 提前 return，能走到这里的就是正常启动。放到这里是因为它以前被写在
+        // HandleOpenTitle 末尾，而那个方法只在 cli.Length > 2 时才会进入，
+        // 里面的 cli.Length == 1 永远为假，启动检查实际上从未执行。
+        // 仓库没配 / 20 小时内查过，方法内部会静默跳过。
+        ScheduleProbe(window, 6, "UPDATE-CHECK scheduled",
+            () => _ = window.CheckUpdateOnStartupAsync());
     }
 
     /// <summary>--open-first：跳过首页直接进最近的笔记，后面可跟 --ruler-probe / --beautify-probe 等子 probe。</summary>
@@ -466,20 +481,20 @@ public partial class App : Application
             ScheduleProbe(window, 8, "BEAUTIFY-MENU-PROBE scheduled",
                 () => _ = window.BeautifyMenuProbeForTestAsync());
 
-        // --band-probe：空白书写区
-        if (cli.Length > 2 && cli[2] == "--band-probe")
-            ScheduleProbe(window, 9, "BAND-PROBE scheduled",
-                () => _ = window.BandProbeForTestAsync());
+        // --margin-probe：页面留白（加留白 / 内容跟着挪 / 存盘 / 撤销 / 导出 / 清除）
+        if (cli.Length > 2 && cli[2] == "--margin-probe")
+            ScheduleProbe(window, 9, "MARGIN-PROBE scheduled",
+                () => _ = window.MarginProbeForTestAsync());
 
         // --page-probe：本页菜单（插入 / 删除 / 换纸）逐项核对
         if (cli.Length > 2 && cli[2] == "--page-probe")
             ScheduleProbe(window, 6, "PAGE-PROBE scheduled",
                 () => _ = window.PageProbeForTestAsync());
 
-        // --band-probe：空白书写区（加空白 / 写在空白里 / 存盘 / 撤销 / 导出 / 移除）
-        if (cli.Length > 2 && cli[2] == "--band-probe")
-            ScheduleProbe(window, 6, "BAND-PROBE scheduled",
-                () => _ = window.BandProbeForTestAsync());
+        // --margin-probe：页面留白（同上的短路径）
+        if (cli.Length > 2 && cli[2] == "--margin-probe")
+            ScheduleProbe(window, 6, "MARGIN-PROBE scheduled",
+                () => _ = window.MarginProbeForTestAsync());
 
         // --exam-probe：试卷库（照片合成 / 分类 / 左栏树 / 卡片 / 导出 / 备份包含）
         if (cli.Length > 2 && cli[2] == "--exam-probe")
@@ -520,34 +535,17 @@ public partial class App : Application
             return;
         }
 
-        if (pageArg is not null && pageArg.StartsWith("--band-demo"))
+        if (pageArg is not null && pageArg == "--line-ocr-probe")
         {
-            var demoPage = 0;
-            // 可选：--band-demo=页号@插入点（DIP，原始坐标）@缩放，默认页面 45% 处、不缩放
-            var demoAt = double.NaN;
-            var demoZoom = double.NaN;
-            var deq = pageArg.IndexOf('=');
-            if (deq > 0)
-            {
-                var parts = pageArg[(deq + 1)..].Split('@');
-                if (int.TryParse(parts[0], out var dp)) demoPage = dp - 1;
-                if (parts.Length > 1 && double.TryParse(parts[1], out var da)) demoAt = da;
-                if (parts.Length > 2 && double.TryParse(parts[2], out var dz)) demoZoom = dz;
-            }
-
-            ScheduleProbe(window, 9, $"BAND-DEMO scheduled page={demoPage + 1} at={demoAt:F0} zoom={demoZoom:F2}",
-                () => _ = window.BandDemoForTestAsync(demoPage, demoAt, demoZoom));
+            ScheduleProbe(window, 8, "LINE-OCR-NOTE scheduled",
+                () => _ = window.LineOcrNoteProbeForTestAsync());
             return;
         }
 
-        if (pageArg is not null && pageArg.StartsWith("--band-dump"))
+        if (pageArg is not null && pageArg == "--line-ocr-auto-probe")
         {
-            var dumpPage = 0;
-            var deq = pageArg.IndexOf('=');
-            if (deq > 0 && int.TryParse(pageArg[(deq + 1)..], out var dp)) dumpPage = dp - 1;
-
-            ScheduleProbe(window, 9, $"BAND-DUMP scheduled page={dumpPage + 1}",
-                () => _ = window.BandDumpForTestAsync(dumpPage));
+            ScheduleProbe(window, 8, "LINE-OCR-AUTO scheduled",
+                () => _ = window.LineOcrAutoProbeForTestAsync());
             return;
         }
 
@@ -559,25 +557,17 @@ public partial class App : Application
             return;
         }
 
-        if (pageArg is not null && pageArg == "--band-pick")
+        if (pageArg is not null && pageArg == "--margin-probe")
         {
-            ScheduleProbe(window, 9, "BAND-PICK scheduled",
-                () => window.BandPickForTest());
+            ScheduleProbe(window, 9, $"MARGIN-PROBE scheduled title={text}",
+                () => _ = window.MarginProbeForTestAsync());
             return;
         }
 
-        if (pageArg is not null && pageArg == "--band-probe")
+        if (pageArg is not null && pageArg == "--margin-demo")
         {
-            ScheduleProbe(window, 9, $"BAND-PROBE scheduled title={text}",
-                () => _ = window.BandProbeForTestAsync());
-            return;
-        }
-
-        // --band-drag：画线定位置 → 拖线调高度（0.9.47 的新交互）
-        if (pageArg is not null && pageArg == "--band-drag")
-        {
-            ScheduleProbe(window, 9, $"BAND-DRAG scheduled title={text}",
-                () => _ = window.BandDragProbeForTestAsync());
+            ScheduleProbe(window, 9, $"MARGIN-DEMO scheduled title={text}",
+                () => _ = window.MarginDemoForTestAsync());
             return;
         }
 
@@ -749,6 +739,18 @@ public partial class App : Application
             return;
         }
 
+        // --export-thumb-ink-probe [截图目录]：给每页写墨迹，打开选页弹窗截图，
+        // 验手写笔记的导出缩略图能看见墨迹（导出缩略图回归验证）
+        if (pageArg is not null && pageArg == "--export-thumb-ink-probe")
+        {
+            var shotDir = cli.Length > 4
+                ? cli[4]
+                : Path.Combine(Path.GetTempPath(), "focusnote-export-ink");
+            ScheduleProbe(window, 9, $"EXPORT-THUMB-INK scheduled dir={shotDir}",
+                () => _ = window.ExportThumbInkProbeForTestAsync(shotDir));
+            return;
+        }
+
         // --export-pages=页码，输出路径紧跟在它后面（cli[4]）：
         // 用法 `--open-title <标题> --export-pages=1,3-5 <输出.pdf>`（0.9.89）
         if (pageArg is not null && pageArg.StartsWith("--export-pages="))
@@ -775,6 +777,7 @@ public partial class App : Application
                 () => _ = window.ExportProbeForTestAsync(outPath));
             return;
         }
+
     }
 
     /// <summary>

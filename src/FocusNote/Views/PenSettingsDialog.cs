@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using FocusNote.Services;
+using FocusNote.Services.Ink;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -11,10 +12,11 @@ using Windows.UI;
 namespace FocusNote.Views;
 
 /// <summary>
-/// 0.9.25 笔感设置：钢笔 / 书法笔的「压力灵敏度」「出墨速度」，钢笔另有「收笔笔锋」。
+/// 笔感设置：压力灵敏度 + 出墨速度。1.2.13 起钢笔走系统原生压感，抬笔不再重建，
+/// 所以原来的「实时笔锋 / 收笔笔锋 / 笔锋大小」三项已撤掉。
 ///
-/// <para>样式照用户给的参照图：一张卡片、每行「标签 + 右侧百分比 + 一条滑条」，
-/// 顶上一块纸面预览，拖滑条立刻看到笔迹变化。确定后由 MainWindow 落盘并重建笔迹。</para>
+/// <para>一张卡片、每行「标签 + 右侧百分比 + 一条滑条」，顶上一块纸面预览，
+/// 拖滑条立刻看到笔迹变化、实时落盘。</para>
 ///
 /// <para>⚠️ 这是 ContentDialog：0.9.25 之前所有编辑页弹窗都被 InkPresenter 抢笔，
 /// 手写笔根本点不到滑块。现在 MainWindow 的浮层侦测会在对话框打开期间摘掉纸面笔输入，
@@ -28,7 +30,7 @@ internal sealed class PenSettingsDialog
 
     // 0.9.32 修订：编辑页工具栏弹窗整体调小，面板从 380 收到 268
     private const double BodyW = 268;
-    private const double PreviewH = 60;
+    private const double PreviewH = 86;
 
     /// <summary>自检截图用：最近一次打开的面板正文。</summary>
     internal static FrameworkElement? LastBody { get; private set; }
@@ -36,8 +38,11 @@ internal sealed class PenSettingsDialog
     private readonly bool _isPen;
     private readonly SolidColorBrush _inkBrush;
 
-    private Slider _pressure = null!, _flow = null!, _taperStrength = null!;
-    private TextBlock _pressureText = null!, _flowText = null!, _taperStrengthText = null!;
+    private Slider _pressure = null!, _flow = null!;
+    private TextBlock _pressureText = null!, _flowText = null!;
+    // 1.2.13：笔锋三件套撤掉，但字段留着给 DrawPreview / Notify 读，避免空引用。
+    private Slider _taperStrength = null!;
+    private TextBlock _taperStrengthText = null!;
     private CheckBox _taper = null!, _liveInk = null!;
     private Canvas _preview = null!;
 
@@ -83,6 +88,8 @@ internal sealed class PenSettingsDialog
             Title = title,
             Content = scroller,
             QuickPanel = true,   // 0.9.33：不画 ✓✕，改动实时保存
+            FooterHint = "",
+            StripExplanations = false,
             XamlRoot = root
         };
 
@@ -105,19 +112,20 @@ internal sealed class PenSettingsDialog
     private void Notify()
     {
         if (_onChanged is null) return;
+        // 1.2.13：笔锋/自绘三项恒为关，回调形态不变但不再有那三个开关。
         _onChanged(new Tuning(
             (int)Math.Round(_pressure.Value),
             (int)Math.Round(_flow.Value),
-            !_isPen || _taper.IsChecked == true,
+            _taper.IsChecked == true,
             (int)Math.Round(_taperStrength.Value),
-            _isPen && _liveInk.IsChecked == true));
+            _liveInk.IsChecked == true));
     }
 
     // ==================== 界面 ====================
 
     private FrameworkElement BuildUi(Tuning current)
     {
-        var body = new StackPanel { Width = BodyW, Spacing = 8 };
+        var body = new StackPanel { Width = BodyW, Spacing = 12 };
 
         // 纸面预览：拖滑条立刻能看出线条粗细怎么变
         _preview = new Canvas { Width = BodyW, Height = PreviewH };
@@ -125,7 +133,7 @@ internal sealed class PenSettingsDialog
         {
             Width = BodyW,
             Height = PreviewH,
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(11),
             Background = new SolidColorBrush(Colors.White),
             BorderBrush = ThemeService.Brush("Divider"),
             BorderThickness = new Thickness(1),
@@ -133,98 +141,43 @@ internal sealed class PenSettingsDialog
         };
         body.Children.Add(paper);
 
-        body.Children.Add(new TextBlock
-        {
-            Text = "写字过程中笔尖就带着收细的笔锋，抬笔后形状不变、不会突然变样。下面是预览效果。",
-            FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("TextTertiary")
-        });
-
-        if (_isPen)
-        {
-            _liveInk = new CheckBox
-            {
-                Content = new TextBlock
-                {
-                    Text = "实时笔锋（写字时就看得到）",
-                    FontSize = 13,
-                    Foreground = ThemeService.Brush("TextPrimary")
-                },
-                IsChecked = current.LiveInk
-            };
-            // 0.9.33：开关也要实时写盘，不能等「确定」（那个按钮已经没了）
-            _liveInk.Checked += (_, _) => Refresh();
-            _liveInk.Unchecked += (_, _) => Refresh();
-            body.Children.Add(_liveInk);
-            body.Children.Add(new TextBlock
-            {
-                Text = "关掉会退回 Windows 自带的书写方式（笔锋改回抬笔后才出现）。真机上若觉得不跟手，可以关掉。",
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = ThemeService.Brush("TextTertiary")
-            });
-        }
-        else
-        {
-            // 书法笔不走自绘引擎，但 ShowAsync 会读 _liveInk，不能是 null。
-            _liveInk = new CheckBox { IsChecked = false, Visibility = Visibility.Collapsed };
-        }
-
         _pressure = MakeSlider(current.Pressure);
         _pressureText = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        body.Children.Add(SliderRow("压力灵敏度", "0% = 粗细恒定，越大越能看出用力轻重（幅度很轻，不会忽粗忽细）",
+        body.Children.Add(SliderRow("压力灵敏度", "越大，越能看出用力的轻重；内核先平滑掉单帧压力尖峰",
             _pressure, _pressureText));
         _pressure.ValueChanged += (_, _) => Refresh();
 
         _flow = MakeSlider(current.Flow);
         _flowText = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        body.Children.Add(SliderRow("出墨速度", "出墨越慢，快写时线条越细；同时决定整笔的基础粗细",
+        body.Children.Add(SliderRow("出墨量", "决定基础线宽；低出墨时快写只会轻轻收细，不断墨",
             _flow, _flowText));
         _flow.ValueChanged += (_, _) => Refresh();
 
-        if (_isPen)
+        _taper = new CheckBox
         {
-            _taper = new CheckBox
-            {
-                Content = new TextBlock
-                {
-                    Text = "收笔带笔锋（笔画末尾略微收细）",
-                    FontSize = 13,
-                    Foreground = ThemeService.Brush("TextPrimary")
-                },
-                IsChecked = current.Taper
-            };
-            _taper.Checked += (_, _) => Refresh();
-            _taper.Unchecked += (_, _) => Refresh();
-            body.Children.Add(_taper);
+            Content = "收笔收锋",
+            IsChecked = current.Taper,
+            MinHeight = 32
+        };
+        body.Children.Add(_taper);
+        _taper.Checked += (_, _) => Refresh();
+        _taper.Unchecked += (_, _) => Refresh();
 
-            _taperStrength = MakeSlider(current.TaperStrength);
-            _taperStrengthText = new TextBlock
-            {
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-            };
-            body.Children.Add(SliderRow("笔锋大小", "往右拖笔锋更明显；最右也只是圆润的尖，不会拖出细针",
-                _taperStrength, _taperStrengthText));
-            _taperStrength.ValueChanged += (_, _) => Refresh();
-        }
-        else
-        {
-            // 书法笔没有渐细笔锋这一说（扁笔尖本来就有粗细），
-            // 但 _taper / _taperStrength 不能是 null：DrawPreview 与 ShowAsync 会读它们。
-            _taper = new CheckBox { IsChecked = false, Visibility = Visibility.Collapsed };
-            _taperStrength = MakeSlider(current.TaperStrength);
-            _taperStrengthText = new TextBlock();
-        }
+        _taperStrength = MakeSlider(current.TaperStrength);
+        _taperStrengthText = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        body.Children.Add(SliderRow("收锋强度", "0% 最轻，100% 稍明显；温和收束，不会拉出细颈圆点",
+            _taperStrength, _taperStrengthText));
+        _taperStrength.ValueChanged += (_, _) => Refresh();
 
-        body.Children.Add(new TextBlock
+        _liveInk = new CheckBox
         {
-            Text = "设置只对这一支笔生效，换到另一支笔互不影响；重启软件也会记住。",
-            FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("TextTertiary")
-        });
+            Content = "统一内核实时预览",
+            IsChecked = current.LiveInk,
+            MinHeight = 32
+        };
+        body.Children.Add(_liveInk);
+        _liveInk.Checked += (_, _) => Refresh();
+        _liveInk.Unchecked += (_, _) => Refresh();
 
         Refresh();
         return body;
@@ -239,6 +192,7 @@ internal sealed class PenSettingsDialog
         LargeChange = 10,
         Value = Math.Clamp(value, 0, 100),
         Width = BodyW - 4,
+        Foreground = new SolidColorBrush(Color.FromArgb(255, 0x5B, 0x4E, 0xD8)),
         HorizontalAlignment = HorizontalAlignment.Left,
         Margin = new Thickness(0, 2, 0, 0)
     };
@@ -253,7 +207,7 @@ internal sealed class PenSettingsDialog
         head.Children.Add(new TextBlock
         {
             Text = label,
-            FontSize = 13,
+            FontSize = 12.5,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = ThemeService.Brush("TextPrimary"),
             VerticalAlignment = VerticalAlignment.Center
@@ -264,13 +218,7 @@ internal sealed class PenSettingsDialog
         var row = new StackPanel { Spacing = 2 };
         row.Children.Add(head);
         row.Children.Add(slider);
-        row.Children.Add(new TextBlock
-        {
-            Text = hint,
-            FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("TextTertiary")
-        });
+        // 提示词全部去掉：标签 + 数值 + 滑杆已经足够自解释。
         return row;
     }
 
@@ -289,67 +237,63 @@ internal sealed class PenSettingsDialog
     }
 
     /// <summary>
-    /// 0.9.27：预览按 MainWindow.Ink.cs 的 PenSmoothPoints **同一套公式**画，
-    /// 线宽再按渲染器的 `w = Size × (0.15 + 0.85 × p)` 换算。
-    /// 主体固定 0.50（和写字时的湿墨等宽），收笔按「笔锋大小」绝对插值到 tipFloor。
+    /// 阶段 3：预览直接调生产内核 BuildFountain / BuildCalligraphy，
+    /// 再沿中心线逐段圆角描边。这样滑条看到的收锋、变宽和纸面真实笔迹是同一套几何。
     /// </summary>
     private void DrawPreview()
     {
         _preview.Children.Clear();
 
-        var sens = _pressure.Value / 100.0;
-        var flow = _flow.Value / 100.0;
-        var taper = _isPen && _taper.IsChecked == true;
-        var strength = Math.Clamp(_taperStrength.Value / 100.0, 0.0, 1.0);
-        var tipFloor = 0.30 - 0.24 * strength;
-        var amp = 0.01 + sens * 0.10;
-        var dry = Math.Max(0.0, 0.60 - flow) / 0.60;
-
         const int n = 60;
         const double x0 = 10;
         var step = (BodyW - 20.0) / n;
-        Windows.Foundation.Point? prev = null;
-
+        var samples = new List<InkSample>(n + 1);
         for (var i = 0; i <= n; i++)
         {
             var t = i / (double)n;
             var x = x0 + i * step;
-            // 预览区从 92 压到 60，笔迹的摆动幅度和中心线一起收，别画到框外
-            var y = 30 + 10 * Math.Sin(t * Math.PI * 2.1) * (0.65 + 0.35 * t) - 5 * t;
-            var cur = new Windows.Foundation.Point(x, y);
+            var y = PreviewH / 2 + 13 * Math.Sin(t * Math.PI * 2.1) * (0.65 + 0.35 * t) - 5 * t;
+            // 合成压力波形只作控件示意；真正写字时这里来自 Surface Pen 原始压力。
+            var raw = 0.5f + 0.45f * (float)Math.Sin(t * Math.PI * 3.0 + 0.35);
+            samples.Add(new InkSample(x, y, raw, i * 8.0));
+        }
 
-            // 平滑后的原始压感（Surface Pen 的尖峰在真实笔迹里会先被抹掉）
-            var raw = 0.5 + 0.30 * Math.Sin(t * Math.PI * 1.7 + 0.4);
-            var p = 0.50 + amp * (raw - 0.5) * 2.0;
+        var flow = _flow.Value / 100.0;
+        IReadOnlyList<InkPoint2> center;
+        IReadOnlyList<double> widths;
 
-            // 出墨速度：只在快写处轻微收一点
-            var speed = 0.55 + 1.9 * Math.Abs(Math.Sin(t * Math.PI * 1.15));
-            p -= dry * 0.06 * Math.Clamp((speed - 1.0) / 3.0, 0.0, 1.0);
+        if (_isPen)
+        {
+            var baseWidth = 16.0 * (1.0 + (flow - 0.60) * 0.45);
+            var strength = _taper.IsChecked == true
+                ? Math.Clamp(_taperStrength.Value / 100.0, 0.0, 1.0)
+                : 0.0;
+            var s = HandwritingKernel.BuildFountain(samples, baseWidth,
+                _pressure.Value, strength, 1.0, 1.5);
+            center = s.Centerline;
+            widths = s.Widths;
+        }
+        else
+        {
+            var longAxis = 18.0 * (1.0 + (flow - 0.60) * 0.45);
+            var amount = 0.28 * Math.Clamp(_pressure.Value / 50.0, 0.0, 2.0);
+            var s = HandwritingKernel.BuildCalligraphy(samples, longAxis, 2.2,
+                HandwritingKernel.CalligraphyNibAngleRadians, amount, 0.75, true);
+            center = s.Centerline;
+            widths = s.Widths;
+        }
 
-            // 收笔最后 26% 连续渐细；绝对插值到 tipFloor，不会变成细针
-            if (taper && t > 0.74)
+        for (var i = 1; i < center.Count; i++)
+        {
+            _preview.Children.Add(new Line
             {
-                var u = Math.Clamp((t - 0.74) / (0.26 * 0.82), 0.0, 1.0);
-                var ease = u * u * (3.0 - 2.0 * u);
-                p += (tipFloor - p) * ease;
-            }
-
-            p = Math.Clamp(p, taper ? Math.Min(0.36, tipFloor) : 0.36, 0.66);
-            var w = 16.0 * (0.15 + 0.85 * p);
-
-            if (prev is { } a)
-            {
-                _preview.Children.Add(new Line
-                {
-                    X1 = a.X, Y1 = a.Y, X2 = cur.X, Y2 = cur.Y,
-                    Stroke = _inkBrush,
-                    StrokeThickness = w,
-                    StrokeStartLineCap = PenLineCap.Round,
-                    StrokeEndLineCap = PenLineCap.Round
-                });
-            }
-
-            prev = cur;
+                X1 = center[i - 1].X, Y1 = center[i - 1].Y,
+                X2 = center[i].X, Y2 = center[i].Y,
+                Stroke = _inkBrush,
+                StrokeThickness = Math.Max(0.5, (widths[i - 1] + widths[i]) * 0.5),
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            });
         }
     }
 }

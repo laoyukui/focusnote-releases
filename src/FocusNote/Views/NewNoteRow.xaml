@@ -1,0 +1,25 @@
+<UserControl
+    x:Class="FocusNote.Views.NewNoteRow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- 列表视图里的「新建」虚线行；触屏点一下就打开新建 / 导入 PDF 菜单。 -->
+  <Grid x:Name="RootCard" Height="72" Background="Transparent">
+    <Border x:Name="DashedFrame" CornerRadius="12"
+            Background="{ThemeResource AccentFaint}">
+      <Grid>
+        <Rectangle x:Name="DashedLine" RadiusX="12" RadiusY="12"
+                   Stroke="{ThemeResource Accent}" StrokeThickness="1.4"
+                   StrokeDashArray="4,3" Fill="Transparent" />
+        <StackPanel Orientation="Horizontal" Spacing="8"
+                    HorizontalAlignment="Center" VerticalAlignment="Center">
+          <FontIcon Glyph="&#xF10A;" FontSize="18"
+                    FontFamily="{StaticResource IconFont}"
+                    Foreground="{ThemeResource Accent}" />
+          <TextBlock Text="新建笔记 / 导入 PDF" FontSize="13.5"
+                     Foreground="{ThemeResource Accent}" VerticalAlignment="Center" />
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

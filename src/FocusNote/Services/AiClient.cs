@@ -41,7 +41,8 @@ internal sealed record AiAnswer(bool Ok, string Text, string? Error, string Fini
 /// </summary>
 internal static class AiClient
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(90) };
+    // 图片请求 + 两段式单次最长可能二三十秒；给 120 秒余量，超时另有自动重试
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
 
     /// <summary>
     /// 解题提示词。
@@ -97,7 +98,8 @@ internal static class AiClient
     /// <summary>设置页的「测试连接」：发一句最短的话，只验证 Key 和网络是否通。</summary>
     public static Task<AiAnswer> TestAsync(AiSettings settings, string apiKey, CancellationToken ct)
         => ChatAsync(settings.Model, apiKey, settings.BaseUrl,
-            [new { type = "text", text = "连通性测试，请只回复两个字：你好" }], 32, ct);
+            [new { type = "text", text = "连通性测试，请只回复两个字：你好" }], 64, ct,
+            thinking: false);
 
     /// <summary>
     /// 把选区的 PNG 发给模型解题。
@@ -114,18 +116,21 @@ internal static class AiClient
         if (!settings.TwoStage)
         {
             return await ChatAsync(settings.Model, apiKey, settings.BaseUrl,
-                [new { type = "text", text = SolvePrompt }, imagePart], 2000, ct);
+                [new { type = "text", text = SolvePrompt }, imagePart], 4096, ct,
+                thinking: false, salvageReasoning: true);
         }
 
         // 第一段：识题。这一步不追求推理，只要抄得准，所以用便宜的视觉档
         var ocr = await ChatAsync(settings.Model, apiKey, settings.BaseUrl,
-            [new { type = "text", text = TranscribePrompt }, imagePart], 1200, ct);
+            [new { type = "text", text = TranscribePrompt }, imagePart], 2500, ct,
+            thinking: false, salvageReasoning: true);
 
         if (!ocr.Ok) return ocr;
 
         // 第二段：解题。纯文字，不带图 —— pro 档没有视觉能力，也不需要
         var solved = await ChatAsync(settings.ProModel, apiKey, settings.BaseUrl,
-            [new { type = "text", text = SolveFromTextPrompt(ocr.Text) }], 2000, ct);
+            [new { type = "text", text = SolveFromTextPrompt(ocr.Text) }], 4096, ct,
+            thinking: false, salvageReasoning: true);
 
         if (!solved.Ok) return solved;
 
@@ -1113,7 +1118,8 @@ internal static class AiClient
     private static async Task<AiAnswer> ChatAsync(
         string model, string apiKey, string baseUrl,
         object[] parts, int maxTokens, CancellationToken ct,
-        bool allowProbe = true, int retry = 0, bool thinking = true)
+        bool allowProbe = true, int retry = 0, bool thinking = true,
+        int transientRetry = 0, int emptyRetry = 0, bool salvageReasoning = false)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -1143,18 +1149,59 @@ internal static class AiClient
             {
                 var code = (int)res.StatusCode;
                 InkProbe.Log($"AI-HTTP fail {code} {Truncate(body, 300)}");
+
+                // 有的网关 / 旧模型不认 "thinking" 参数：去掉它再试一次（仍可能退回普通模式）
+                if (!thinking && (code is 400 or 422)
+                    && body.Contains("thinking", StringComparison.OrdinalIgnoreCase)
+                    && transientRetry < 2)
+                {
+                    InkProbe.Log("AI-RETRY thinking 参数被拒，去掉后重试");
+                    try { await Task.Delay(250, ct); } catch { return AiAnswer.Fail("已取消。"); }
+                    return await ChatAsync(model, apiKey, baseUrl, parts, maxTokens, ct,
+                        allowProbe: allowProbe, retry: retry, thinking: true,
+                        transientRetry: transientRetry + 1, emptyRetry: emptyRetry,
+                        salvageReasoning: salvageReasoning);
+                }
+
+                // 429 / 5xx / 网关临时抽风：退避后自动重试两次，别让一次抖动就算失败
+                if (IsTransientStatus(code) && transientRetry < 2)
+                {
+                    InkProbe.Log($"AI-RETRY http={code} attempt={transientRetry + 1}");
+                    try { await Task.Delay(1200 * (transientRetry + 1), ct); }
+                    catch { return AiAnswer.Fail("已取消。"); }
+                    return await ChatAsync(model, apiKey, baseUrl, parts, maxTokens, ct,
+                        allowProbe: allowProbe, retry: retry, thinking: thinking,
+                        transientRetry: transientRetry + 1, emptyRetry: emptyRetry,
+                        salvageReasoning: salvageReasoning);
+                }
+
                 return AiAnswer.Fail(ExplainError(code, body));
             }
 
-            using var doc = JsonDocument.Parse(body);
+            JsonDocument doc;
+            try { doc = JsonDocument.Parse(body); }
+            catch (JsonException ex)
+            {
+                InkProbe.Log($"AI-BAD-JSON {Truncate(body, 200)}");
+                return AiAnswer.Fail("服务端返回的不是有效 JSON（可能被网关或代理拦截）。\n\n"
+                    + $"内容开头：{Truncate(body, 120)}");
+            }
+            using var _doc = doc;
 
             // 正常的 OpenAI 兼容结构；字段缺了就走异常分支，别让它静默返回空
-            var choice = doc.RootElement.GetProperty("choices")[0];
-            var message = choice.GetProperty("message");
+            if (!doc.RootElement.TryGetProperty("choices", out var choices)
+                || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
+            {
+                InkProbe.Log($"AI-NO-CHOICES {Truncate(body, 200)}");
+                var apiErr = ReadErrorMessage(body);
+                return AiAnswer.Fail("服务端返回里没有可用的回答。"
+                    + (apiErr.Length > 0 ? $"\n\n服务端原话：{apiErr}" : ""));
+            }
+            var choice = choices[0];
+            if (!choice.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+                return AiAnswer.Fail("服务端返回格式异常（缺少 message）。");
 
-            var text = message.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
-                ? c.GetString()
-                : null;
+            var text = ReadMessageText(message);
 
             var finish = choice.TryGetProperty("finish_reason", out var f) && f.ValueKind == JsonValueKind.String
                 ? f.GetString()
@@ -1177,11 +1224,27 @@ internal static class AiClient
                     var salvaged = ExtractJson(reasoning);
                     if (salvaged is not null && salvaged.Contains("\"questions\""))
                         return new AiAnswer(true, salvaged, null);
+
+                    // 非 JSON 场景（解题 / 抄题）：服务端把正文都写在思考里、但已经正常收尾，
+                    // 把思考内容兜底返回，总比直接判失败强
+                    if (salvageReasoning && finish != "length")
+                        return new AiAnswer(true, reasoning.Trim(), null, finish ?? "");
+                }
+
+                // 思考把额度吃光 / 输出被截断：自动加预算重试一次（上限 8000，避免超过网关上限）
+                if (finish == "length" && emptyRetry == 0 && maxTokens < 8000)
+                {
+                    var bigger = Math.Min(8000, Math.Max(maxTokens * 2, 4096));
+                    InkProbe.Log($"AI-RETRY empty-length max_tokens {maxTokens}->{bigger}");
+                    return await ChatAsync(model, apiKey, baseUrl, parts, bigger, ct,
+                        allowProbe: allowProbe, retry: retry, thinking: false,
+                        transientRetry: transientRetry, emptyRetry: 1,
+                        salvageReasoning: salvageReasoning);
                 }
 
                 return new AiAnswer(false, "", finish == "length"
-                    ? "模型把这一页的输出额度全用在了思考上，正文一个字都没写出来。"
-                      + "这页题太密了：把这一页拆成上下两半分别导入，或者换一份更清晰的扫描件再试。"
+                    ? "模型把输出额度全用在了思考过程上，正文没有返回。可以稍后再试；"
+                      + "如果是在分析试卷，把这一页拆成上下两半分别导入会更稳。"
                     : $"模型返回了空内容（finish_reason={finish}）。换个时间再试一次。",
                     finish ?? "");
             }
@@ -1194,16 +1257,26 @@ internal static class AiClient
         }
         catch (OperationCanceledException)
         {
-            return AiAnswer.Fail("请求超时（90 秒）。网络太慢或服务繁忙，稍后再试。");
+            if (transientRetry < 1)
+            {
+                InkProbe.Log("AI-RETRY timeout");
+                return await ChatAsync(model, apiKey, baseUrl, parts, maxTokens, ct,
+                    allowProbe: allowProbe, retry: retry, thinking: thinking,
+                    transientRetry: transientRetry + 1, emptyRetry: emptyRetry,
+                    salvageReasoning: salvageReasoning);
+            }
+            return AiAnswer.Fail("请求超时（120 秒）。网络太慢或服务繁忙，稍后再试。");
         }
         catch (HttpRequestException ex) when (retry == 0 && IsTransientTls(ex))
         {
             // TLS 半路被切断基本是瞬时的（大请求体上传时尤其常见），重试一次通常就过去了；
             // 直接抛给用户的话，看到的只是一句「连不上」。
             InkProbe.Log($"AI-RETRY {ex.GetType().Name} {ex.Message}");
-            await Task.Delay(900, ct);
+            try { await Task.Delay(900, ct); } catch { return AiAnswer.Fail("已取消。"); }
             return await ChatAsync(model, apiKey, baseUrl, parts, maxTokens, ct,
-                                   allowProbe, retry + 1, thinking);
+                allowProbe: allowProbe, retry: retry + 1, thinking: thinking,
+                transientRetry: transientRetry, emptyRetry: emptyRetry,
+                salvageReasoning: salvageReasoning);
         }
         catch (Exception ex) when (allowProbe && ex is HttpRequestException or IOException)
         {
@@ -1218,7 +1291,8 @@ internal static class AiClient
                          (inner is null ? "" : $" | inner={inner.GetType().Name}: {inner.Message}"));
 
             var probe = await ChatAsync(model, apiKey, baseUrl,
-                [new { type = "text", text = "ping" }], 8, ct, allowProbe: false);
+                [new { type = "text", text = "ping" }], 8, ct, allowProbe: false,
+                thinking: false);
 
             if (!probe.Ok) return probe;
 
@@ -1260,6 +1334,43 @@ internal static class AiClient
                 return true;
         }
         return false;
+    }
+
+    private static bool IsTransientStatus(int code) =>
+        code is 408 or 409 or 425 or 429 or 500 or 502 or 503 or 504;
+
+    /// <summary>
+    /// 取 message.content 的文字。兼容两种常见返回：
+    /// ① 普通字符串；② 多模态数组 [{type:"text", text:"..."}]（部分网关/新版模型会这样返回）。
+    /// </summary>
+    private static string? ReadMessageText(JsonElement message)
+    {
+        if (message.TryGetProperty("content", out var content))
+        {
+            if (content.ValueKind == JsonValueKind.String) return content.GetString();
+            if (content.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(part.GetString());
+                    }
+                    else if (part.ValueKind == JsonValueKind.Object
+                             && part.TryGetProperty("text", out var t)
+                             && t.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(t.GetString());
+                    }
+                }
+                return sb.Length > 0 ? sb.ToString() : null;
+            }
+        }
+
+        if (message.TryGetProperty("text", out var alt) && alt.ValueKind == JsonValueKind.String)
+            return alt.GetString();
+        return null;
     }
 
     private static string UsageText(JsonElement root)

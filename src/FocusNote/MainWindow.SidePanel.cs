@@ -1,9 +1,10 @@
-﻿using FocusNote.Services;
+using FocusNote.Services;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace FocusNote;
 
@@ -57,11 +58,11 @@ public sealed partial class MainWindow
         var flyout = BuildActionPanel(session, page);
         _actionPanel = flyout;
 
-        // 图标双态：展开时换成无箭头的纯面板，收起时回到带箭头那颗
-        ExportGlyph.Glyph = "\uE8BE";
+        // 图标双态：展开时换成无箭头的「打开态」，收起时回到带箭头那颗
+        ExportImage.Source = new BitmapImage(new Uri("ms-appx:///Assets/ToolIcons/bar_export_open.png"));
         flyout.Closed += (_, _) =>
         {
-            ExportGlyph.Glyph = "\uE8C3";
+            ExportImage.Source = new BitmapImage(new Uri("ms-appx:///Assets/ToolIcons/bar_export.png"));
             if (ReferenceEquals(_actionPanel, flyout)) _actionPanel = null;
         };
 
@@ -130,24 +131,22 @@ public sealed partial class MainWindow
         PanelRow(root, "导出整本为 PDF", "Ctrl+E", () => _ = ExportAllQuickAsync());
         PanelRow(root, "导出选中页…", "1, 3-5", () => _ = BeginExportAsync(selectPages: true));
 
-        // ---- 本页：空白书写区（PDF 页也有）----
+        // ---- 本页：页面留白（PDF 页也有）----
         PanelSection(root, "本页");
 
-        PanelRow(root, "在纸面上画线插入空白…", null, () =>
+        PanelRow(root, "页面留白调整…", null, () => Blank_Click(this, new RoutedEventArgs()));
+
+        // 试卷刷题最常用的一个动作：题目下面直接留出一块能写计算过程的地方
+        PanelRow(root, "底部再留 1/4 页", null, () =>
         {
-            StartBandDraw(session, page);
+            var bottom = Math.Max(page.Margin.B, page.BaseH * 0.25);
+            _ = ApplyMarginsAsync(session, page,
+                new PageMargin { L = page.Margin.L, T = page.Margin.T, R = page.Margin.R, B = bottom },
+                page.MarginPaper, applyAll: false, includeNew: false);
         });
 
-        PanelRow(root, "在本页底部加空白", null, () =>
-        {
-            _ = InsertBandAsync(session, page, page.H, BandDefaultHeight);
-        });
-
-        if (page.Bands.Count > 0)
-        {
-            PanelRow(root, $"移除本页空白（{page.Bands.Count} 处）", null,
-                () => _ = RemoveBandsAsync(session, page), danger: true);
-        }
+        PanelRow(root, page.HasMargin ? "清除本页留白" : "清除本页留白（还没加）", null,
+            () => _ = ClearMarginsAsync(session, page), danger: true, enabled: page.HasMargin);
 
         // ---- 页面结构：只有空白笔记能做 ----
         // PDF 的页和文件一一对应，插页/删页会让整本批注错位，所以 PDF 会话不出现这一段。

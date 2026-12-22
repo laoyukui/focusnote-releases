@@ -46,6 +46,7 @@ GLYPHS = {
     "text_sort_ascending_24": 0xED5B,  # 排序
     "home_24": 0xF481,              # 主页 / 面包屑
     "square_multiple_24": 0xF78C,   # 多标签
+    "checkbox_checked_24": 0xF28E,  # 批量选择（首页右上角）
     "chevron_down_24": 0xF2A4,      # 下拉
     "chevron_right_24": 0xF2B1,     # 层级
     "document_text_24": 0xE558,     # 文档
@@ -56,6 +57,7 @@ GLYPHS = {
     "ruler_24": 0xF67D,             # 直尺工具（ruler_24_regular）
     "image_24": 0xF489,             # 图片工具（image_24_regular）
     "image_add_24": 0xF48C,         # 插入图片（image_add_24_regular）
+    "crop_24": 0xF331,              # 裁剪图片（crop_24_regular）
     "wand_24": 0xEE38,              # 手写美化（魔法棒）
     "text_font_24": 0xF7E5,         # 美化字体选择
     "cloud_24": 0xF2E5,             # 备份与还原（百度网盘）

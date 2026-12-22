@@ -122,11 +122,14 @@ public static class RosterStore
         try
         {
             Directory.CreateDirectory(NoteLibrary.Current.RootDir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(new Data
+            var json = JsonSerializer.Serialize(new Data
             {
                 ActiveClassId = ActiveClassId,
                 Classes = Classes
-            }, JsonOpts));
+            }, JsonOpts);
+            var temp = FilePath + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, FilePath, overwrite: true);
         }
         catch
         {

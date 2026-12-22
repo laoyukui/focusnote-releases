@@ -1,4 +1,4 @@
-"""端到端走「新建笔记」真实弹窗：切封面分组 → 点创建 → 进编辑页。
+﻿"""端到端走「新建笔记」真实弹窗：切封面分组 → 点创建 → 进编辑页。
 
 跑法：python tools/new_note_e2e.py [次数]
 
@@ -72,7 +72,7 @@ def one_round(i):
     click(win, "F 光影", 2)
     time.sleep(0.8)
 
-    if not click(win, "创建", 5):
+    if not click(win, "创建并打开", 5):
         print("round %d: 没找到「创建」" % i)
         print(log_tail())
         proc.kill()

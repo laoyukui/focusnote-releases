@@ -119,7 +119,14 @@ public sealed partial class MainWindow
 
     private UIElement BuildPickerContent(string[] cands, string? current, Action<string> pick)
     {
-        var root = new StackPanel { Spacing = 10, MinWidth = 272, Padding = new Thickness(2) };
+        var root = new StackPanel { Spacing = 12, MinWidth = 336, Padding = new Thickness(6, 4, 6, 6) };
+        root.Children.Add(new TextBlock
+        {
+            Text = "指定字符",
+            FontSize = 15,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = ThemeService.Brush("TextPrimary")
+        });
 
         if (current is { Length: > 0 })
             root.Children.Add(PickCaption($"现在是「{current}」，改成："));
@@ -128,7 +135,7 @@ public sealed partial class MainWindow
         if (cands.Length > 0)
         {
             root.Children.Add(PickCaption("识别候选"));
-            root.Children.Add(PickRow(cands, perRow: 8, cell: 34, pick));
+            root.Children.Add(PickRow(cands, perRow: 8, cell: 40, pick));
         }
         else
         {
@@ -139,7 +146,7 @@ public sealed partial class MainWindow
         foreach (var (label, items) in CharPickerSymbols)
         {
             root.Children.Add(PickCaption(label));
-            root.Children.Add(PickRow(items, perRow: 8, cell: 34, pick));
+            root.Children.Add(PickRow(items, perRow: 8, cell: 40, pick));
         }
 
         return root;
@@ -148,19 +155,20 @@ public sealed partial class MainWindow
     private static TextBlock PickCaption(string text) => new()
     {
         Text = text,
-        FontSize = 12,
+        FontSize = 12.5,
+        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        Foreground = ThemeService.Brush("TextSecondary"),
         TextWrapping = TextWrapping.Wrap,
-        Opacity = 0.72,
     };
 
     /// <summary>把字符按每行 <paramref name="perRow"/> 个摆成按钮网格。</summary>
     private static Panel PickRow(IReadOnlyList<string> items, int perRow, double cell, Action<string> pick)
     {
-        var outer = new StackPanel { Spacing = 4 };
+        var outer = new StackPanel { Spacing = 6 };
 
         for (var i = 0; i < items.Count; i += perRow)
         {
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
 
             for (var j = i; j < Math.Min(i + perRow, items.Count); j++)
             {
@@ -173,12 +181,16 @@ public sealed partial class MainWindow
                     Padding = new Thickness(0),
                     MinWidth = 0,
                     MinHeight = 0,
-                    CornerRadius = new CornerRadius(6),
+                    CornerRadius = new CornerRadius(10),
+                    Background = ThemeService.Brush("Surface"),
+                    BorderBrush = ThemeService.Brush("DialogInputBorder"),
+                    BorderThickness = new Thickness(1),
+                    Foreground = ThemeService.Brush("TextPrimary"),
                     Content = new TextBlock
                     {
                         Text = text,
                         // 多字候选（「定义」这种）用小一号，单字给足视觉尺寸
-                        FontSize = text.Length > 1 ? 13 : 19,
+                        FontSize = text.Length > 1 ? 14 : 20,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center,
                     },

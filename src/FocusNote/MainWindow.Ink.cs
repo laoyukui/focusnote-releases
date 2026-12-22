@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using WinRT;
 using Windows.Foundation;
 using FocusNote.Services;
+using FocusNote.Services.Ink;
 using FocusNote.Views;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
@@ -135,6 +136,9 @@ public sealed partial class MainWindow
     /// </summary>
     private List<List<InkPoint>> _lassoStrokeBase = [];
 
+    /// <summary>套索缩放/旋转手势开始时的图片几何快照，用于实时预览与抬手重建。</summary>
+    private List<ImageObject> _lassoImageBase = [];
+
     /// <summary>缩放的锚点（选中框左上角）与基准尺寸。</summary>
     private double _lassoAnchorX;
     private double _lassoAnchorY;
@@ -158,6 +162,11 @@ public sealed partial class MainWindow
     private double _lassoToolW;
     private double _lassoToolH;
 
+    // 图形工具画完的矩形 / 圆 / 曲线 / 坐标系也走套索选中框存状态；
+    // 记住这次选中的是图形，工具条只显示图形名称 + 删除，不出现「美化 / 字符」。
+    private bool _lassoIsShapeSelection;
+    private string _lassoShapeLabel = "";
+
     /// <summary>正在搬动选中框。</summary>
     private bool _lassoMoving;
 
@@ -177,7 +186,17 @@ public sealed partial class MainWindow
         layer.PointerPressed += (_, e) => LassoPressed(page, e);
         layer.PointerMoved += (_, e) => LassoMoved(page, e);
         layer.PointerReleased += (_, e) => LassoReleased(page, e);
-        layer.PointerCaptureLost += (_, _) => { _lassoMoving = false; _lassoScaling = false; _lassoRotating = false; };
+        layer.PointerCaptureLost += (_, _) =>
+        {
+            // 拖动被系统打断（切窗口 / 笔离开）：预览的位移没落盘，必须撤回去，
+            // 否则笔画停在半路、数据还在原地，下次一刷新就"跳回去"。
+            if (_lassoMoving && _lassoOwner is { } moveOwner)
+            {
+                ResetStrokeMovePreview();
+                RenderTexts(moveOwner);
+            }
+            _lassoMoving = false; _lassoScaling = false; _lassoRotating = false;
+        };
     }
 
     private static bool IsPenOrMouse(PointerRoutedEventArgs e) =>
@@ -252,8 +271,9 @@ public sealed partial class MainWindow
     /// </summary>
     private bool PressHitsLassoSelection(PageView page, Windows.Foundation.Point view)
     {
+        // 1.2.15：PDF 区域与真内容共存后，这里也只看真内容 ——
+        // 圈里有字时图形工具下按在框上要交给套索层搬动，不能同时开画新形状。
         if (_lassoOwner != page
-            || _lassoPdfRegion is not null
             || (_lassoStrokes.Count == 0 && _lassoTexts.Count == 0 && _lassoImages.Count == 0)
             || _lassoBox is null
             || page.Lasso is null) return false;
@@ -282,10 +302,10 @@ public sealed partial class MainWindow
         }
 
         // 套索工具下正常圈选；图形工具下（0.4.17 画完即选中）只允许操作已有选中。
-        // PDF 区域虽然算选中，但纸上的内容挪不动 —— 拖框一律当「重新圈」，
-        // 按钮点击在 InLassoButton 那关已经让过了，不受这里影响。
+        // 1.2.15：只看圈里有没有**真内容**（笔迹/文字/图片）—— PDF 区域与真内容
+        // 现在可以共存，圈里有字就照常拖着搬；纯 PDF 区域（没有真内容）纸上的
+        // 印刷品挪不动，拖框仍当「重新圈」。按钮点击在 InLassoButton 那关已让过。
         var hasSelection = _lassoOwner == page
-                           && _lassoPdfRegion is null
                            && (_lassoStrokes.Count > 0 || _lassoTexts.Count > 0 || _lassoImages.Count > 0);
         if (_tool != ToolKind.Lasso && !hasSelection) return;
         if (page.Lasso is not { } layer) return;
@@ -298,8 +318,9 @@ public sealed partial class MainWindow
         // 再 ClearLasso（框和按钮一起被移除），按钮就永远点不到了。
         if (InLassoButton(p)) return;
 
-        // 顶部中央旋转手柄：纯笔画选中才有（文字没有旋转姿态）。
-        if (hasSelection && _lassoStrokes.Count > 0 && _lassoTexts.Count == 0
+        // 顶部中央旋转手柄：笔画 / 图片可以旋转（文字没有旋转姿态）。
+        if (hasSelection && (_lassoStrokes.Count > 0 || _lassoImages.Count > 0)
+            && _lassoTexts.Count == 0
             && InLassoRotateHandle(p))
         {
             BeginLassoRotate(p);
@@ -308,8 +329,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        // 右下角缩放手柄：有选中就给。文字实时缩放；笔画抬手时按快照重建。
-        if (hasSelection && (_lassoTexts.Count > 0 || _lassoStrokes.Count > 0)
+        // 右下角缩放手柄：有选中就给。文字实时缩放；笔画/图片抬手时按快照重建。
+        if (hasSelection
+            && (_lassoTexts.Count > 0 || _lassoStrokes.Count > 0 || _lassoImages.Count > 0)
             && InLassoHandle(p))
         {
             BeginLassoScale(p);
@@ -393,9 +415,13 @@ public sealed partial class MainWindow
             }
             PositionLassoButtons();
 
-            // 文字实时跟着走。笔画做不到——重建每一笔太贵，只能等抬手，
-            // 但文字只是改个 Canvas.Left，拖着的时候就能看到它到位。
-            PreviewTextMove(page, _lassoBoxL - _lassoBoxStartL, _lassoBoxT - _lassoBoxStartT);
+            var dx = _lassoBoxL - _lassoBoxStartL;
+            var dy = _lassoBoxT - _lassoBoxStartT;
+
+            // 文字改 Canvas.Left，笔画用 PointTransform 做渲染期平移，
+            // 两类内容都实时跟手，拖的时候就能对准位置，抬手才真正落盘。
+            PreviewTextMove(page, dx, dy);
+            PreviewStrokeMove(dx, dy);
 
             e.Handled = true;
             return;
@@ -438,6 +464,8 @@ public sealed partial class MainWindow
         {
             _lassoMoving = false;
             layer.ReleasePointerCapture(e.Pointer);
+            // 先撤掉渲染期预览，再按框位移重建真笔迹，避免预览矩阵被叠进新笔迹。
+            ResetStrokeMovePreview();
             ApplyLassoMove(page);
             e.Handled = true;
             return;
@@ -471,6 +499,12 @@ public sealed partial class MainWindow
         _lassoImages.Clear();
         _lassoPdfRegion = null;
 
+        // 1.2.15：PDF 页上圈中笔迹的门槛放宽。原先一律要求「一半以上的点在圈内」，
+        // 圈字时只要圈得紧一点（撇捺伸出圈外）就判不中，结果明明圈住了字却只给
+        // AI 解题、搬不动。PDF 页现在只要一笔有 2 个点落在圈内就算圈到；反正
+        // 1.2.15 起 PDF 区域与真内容共存，判中了也不会挤掉 AI 解题按钮。
+        // 非 PDF 页维持老门槛，避免普通笔记本上误选。
+        var pdfPage = PdfOfPage(page) is not null;
         if (page.Container is { } container)
         {
             foreach (var stroke in container.GetStrokes())
@@ -484,8 +518,8 @@ public sealed partial class MainWindow
                     if (PointInPolygon(ip.Position, _lassoPoints)) inside++;
                 }
 
-                // 一半以上落在圈里就认，笔迹端点常常压在圈线上，严格全含会挑不中
-                if (inside * 2 >= points.Count) _lassoStrokes.Add(stroke);
+                var need = pdfPage ? Math.Min(points.Count, 2) : (points.Count + 1) / 2;
+                if (inside >= need) _lassoStrokes.Add(stroke);
             }
         }
 
@@ -500,12 +534,18 @@ public sealed partial class MainWindow
         // 0.9.19：PDF 页额外认一块「纸上的区域」。三项全空也照样算选中 ——
         // 否则在题目上圈一圈什么都不会发生，而那恰恰是用户最想圈的东西。
         //
-        // 0.9.84：圈到真东西时让位。PDF 页上写过字以后再圈字迹，之前无条件生成
-        // pdfRegion，把这次选中整单判成「纸上的区域」：工具条只剩 AI 解题，
-        // 移动/缩放/旋转手柄全被挡掉。现在只有圈里确实没有笔迹/文字/图片时
-        // 才退回「圈题目 → AI 解题」的老行为；圈到字迹就按字迹选中，可搬可缩。
+        // 1.2.15：PDF 区域与真实内容**共存**，不再二选一。
+        // 0.9.84 曾把两者互斥：圈到墨迹就不给 AI 解题，没圈到墨迹就不给移动/缩放。
+        // 但学生在 PDF 上写过字以后，「圈住整道题让 AI 解」和「圈住自己写的字
+        // 搬走/放大」是两种都很常见的意图，而且同一个圈里往往两样都有。
+        // 现在 PDF 页照常记下圈出来的纸面区域（AI 取图用），圈到的笔迹/文字/图片
+        // 照常选中（移动/缩放/美化用），工具条上两颗按钮同时出现，各管各的。
         var hasRealContent = _lassoStrokes.Count > 0 || _lassoTexts.Count > 0 || _lassoImages.Count > 0;
-        _lassoPdfRegion = hasRealContent ? null : PdfRegionFromLasso(page);
+        _lassoPdfRegion = PdfRegionFromLasso(page);
+
+        InkProbe.Log($"LASSO-SELECT doc={page.IsDocPage} strokes={_lassoStrokes.Count} "
+                     + $"texts={_lassoTexts.Count} imgs={_lassoImages.Count} "
+                     + $"pdfRegion={(_lassoPdfRegion is { } rg ? $"{rg.Width:F0}x{rg.Height:F0}" : "null")}");
 
         if (!hasRealContent && _lassoPdfRegion is null)
         {
@@ -710,9 +750,11 @@ public sealed partial class MainWindow
             Width = w,
             Height = h,
             Stroke = accent,
-            StrokeThickness = 1.4 / zoom,
-            StrokeDashArray = new DoubleCollection { 3, 2 },
-            Fill = new SolidColorBrush(Color.FromArgb(0x14, 0x62, 0x56, 0xE8)),
+            StrokeThickness = SelectionFrameThickness / zoom,
+            StrokeDashArray = new DoubleCollection { 4, 3 },
+            RadiusX = 6 / zoom,
+            RadiusY = 6 / zoom,
+            Fill = new SolidColorBrush(Color.FromArgb(0x12, 0x62, 0x56, 0xE8)),
             IsHitTestVisible = false
         };
         Canvas.SetLeft(_lassoBox, _lassoBoxL);
@@ -739,54 +781,63 @@ public sealed partial class MainWindow
             rows.Children.Add(new Border
             {
                 Width = 1 * shrink,
-                Height = 14 * shrink,
+                Height = 16 * shrink,
                 Background = new SolidColorBrush(LassoBarLine),
                 Margin = new Thickness(3 * shrink, 0, 3 * shrink, 0),
                 VerticalAlignment = VerticalAlignment.Center
             });
         }
 
-        // 只能对笔迹用的两个：选中的全是文字/图片时没有意义，干脆不放。
-        if (_lassoStrokes.Count > 0)
+        if (_lassoIsShapeSelection)
         {
-            var beautify = LassoBarButton("美化", shrink, LassoBarKind.Primary,
-                "美化为印刷体（认不准的字会自动跳过）", _ => BeautifyLassoSelection());
-            _lassoBeautifyButton = beautify;
-            rows.Children.Add(beautify);
-
-            // 0.9.65：「指定字符」。自动美化认不准时（连笔单字最常见），
-            // 圈住它点这里 —— 弹出识别器给的候选和常用数学符号，点哪个是哪个。
-            // 和「美化」分开摆是故意的：美化是「你替我决定」，这个是「我自己决定」。
-            var pick = LassoBarButton("字符", shrink, LassoBarKind.Normal,
-                "指定成某个字或符号", b => ShowCharPicker(b));
-            _lassoCharButton = pick;
-            rows.Children.Add(pick);
+            // 图形工具画完即选中：和一笔成型的图形选中条完全同一套视觉与动作。
+            rows.Children.Add(SelectionBarLabel(
+                _lassoShapeLabel.Length > 0 ? _lassoShapeLabel : "图形", shrink));
         }
-
-        // 0.9.41：圈中的美化文字带原笔迹备份时，给「还原」和「改字」。
-        // 某一行手写字和印刷字挤在一起、或者个别字认错了，圈住它改一颗字 / 退回手写
-        // 就够了，不必整页「还原为手写」，更不用把整行全删了重写。
-        if (_lassoTexts.Any(t => t.Strokes is { Length: > 0 }))
+        else
         {
-            var restore = LassoBarButton("还原", shrink, LassoBarKind.Normal,
-                "把圈中的字还原为手写", _ => RestoreLassoTexts());
-            _lassoRestoreButton = restore;
-            rows.Children.Add(restore);
+            // 只能对笔迹用的两个：选中的全是文字/图片时没有意义，干脆不放。
+            if (_lassoStrokes.Count > 0)
+            {
+                var beautify = LassoBarButton("美化", shrink, LassoBarKind.Primary,
+                    "美化为印刷体（认不准的字会自动跳过）", _ => BeautifyLassoSelection(), "\uF593");
+                _lassoBeautifyButton = beautify;
+                rows.Children.Add(beautify);
 
-            var fix = LassoBarButton("改字", shrink, LassoBarKind.Normal,
-                "这个字认错了，换一个", b => ShowCharFixer(b));
-            _lassoFixButton = fix;
-            rows.Children.Add(fix);
-        }
+                // 0.9.65：「指定字符」。自动美化认不准时（连笔单字最常见），
+                // 圈住它点这里 —— 弹出识别器给的候选和常用数学符号，点哪个是哪个。
+                // 和「美化」分开摆是故意的：美化是「你替我决定」，这个是「我自己决定」。
+                var pick = LassoBarButton("字符", shrink, LassoBarKind.Normal,
+                    "指定成某个字或符号", b => ShowCharPicker(b), "\uF7E5");
+                _lassoCharButton = pick;
+                rows.Children.Add(pick);
+            }
 
-        // 0.9.19：PDF 区域选中 → 给「AI 解题」。用文字不用字体图标：
-        // FluentIcons 里没合适的字形，渲成空白钮就白做了。
-        if (_lassoPdfRegion is not null)
-        {
-            var ai = LassoBarButton("AI 解题", shrink, LassoBarKind.Primary,
-                "让 AI 解这道题", _1 => { _ = RunAiSolveAsync(); });
-            _lassoAiButton = ai;
-            rows.Children.Add(ai);
+            // 0.9.41：圈中的美化文字带原笔迹备份时，给「还原」和「改字」。
+            // 某一行手写字和印刷字挤在一起、或者个别字认错了，圈住它改一颗字 / 退回手写
+            // 就够了，不必整页「还原为手写」，更不用把整行全删了重写。
+            if (_lassoTexts.Any(t => t.Strokes is { Length: > 0 }))
+            {
+                var restore = LassoBarButton("还原", shrink, LassoBarKind.Normal,
+                    "把圈中的字还原为手写", _ => RestoreLassoTexts(), "\uF19A");
+                _lassoRestoreButton = restore;
+                rows.Children.Add(restore);
+
+                var fix = LassoBarButton("改字", shrink, LassoBarKind.Normal,
+                    "这个字认错了，换一个", b => ShowCharFixer(b), "\uF3DE");
+                _lassoFixButton = fix;
+                rows.Children.Add(fix);
+            }
+
+            // 0.9.19：PDF 区域选中 → 给「AI 解题」。用文字不用字体图标：
+            // FluentIcons 里没合适的字形，渲成空白钮就白做了。
+            if (_lassoPdfRegion is not null)
+            {
+                var ai = LassoBarButton("AI 解题", shrink, LassoBarKind.Primary,
+                    "让 AI 解这道题", _1 => { _ = RunAiSolveAsync(); }, "\uEE38");
+                _lassoAiButton = ai;
+                rows.Children.Add(ai);
+            }
         }
 
         // PDF 区域选中时，纸上印刷的题目是删不掉的。没有真实内容就干脆不给删除 ——
@@ -797,22 +848,14 @@ public sealed partial class MainWindow
 
             var del = LassoBarButton("删除", shrink, LassoBarKind.Danger,
                 _lassoTexts.Count > 0 || _lassoImages.Count > 0 ? "删除选中的内容" : "删除选中的笔迹",
-                _ => DeleteLassoSelection());
+                _ => DeleteLassoSelection(), "\uF34D");
             _lassoDeleteButton = del;
             rows.Children.Add(del);
         }
 
         if (rows.Children.Count > 0)
         {
-            _lassoToolBar = new Border
-            {
-                Background = new SolidColorBrush(Microsoft.UI.Colors.White),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0x33, 0x1C, 0x20, 0x1D)),
-                BorderThickness = new Thickness(1 * shrink),
-                CornerRadius = new CornerRadius(9 * shrink),
-                Padding = new Thickness(3 * shrink),
-                Child = rows
-            };
+            _lassoToolBar = MakeSelectionBar(rows, shrink);
 
             layer.Children.Add(_lassoToolBar);
 
@@ -825,11 +868,11 @@ public sealed partial class MainWindow
 
         // 右下角缩放手柄：有选中内容就给（文字实时缩放；笔画抬手重建，
         // 0.4.17 起用户明确要求笔画也能缩放，拖动时只有框在动，抬手笔画到位）。
-        // PDF 区域不给：纸上的印刷内容缩放不了，让它跟着缩放只会露馅。
-        if (_lassoImages.Count == 0 && _lassoPdfRegion is null
-            && (_lassoTexts.Count > 0 || _lassoStrokes.Count > 0))
+        // 1.2.15：PDF 区域与真内容共存后不再挡手柄 —— 缩放只作用于圈中的
+        // 笔迹/文字，纸上的印刷题不受影响，AI 按钮仍按原来的圈取图。
+        if (_lassoTexts.Count > 0 || _lassoStrokes.Count > 0 || _lassoImages.Count > 0)
         {
-            var hr = 8 * shrink;
+            var hr = SelectionHandleRadius * shrink;
             _lassoHandleR = hr;
 
             _lassoScaleHandle = new Border
@@ -839,7 +882,7 @@ public sealed partial class MainWindow
                 CornerRadius = new CornerRadius(hr),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.White),
                 BorderBrush = accent,
-                BorderThickness = new Thickness(1.8 * shrink),
+                BorderThickness = new Thickness(2 * shrink),
                 IsHitTestVisible = false,
                 Child = new Border
                 {
@@ -856,11 +899,10 @@ public sealed partial class MainWindow
             layer.Children.Add(_lassoScaleHandle);
         }
 
-        // 顶部中央旋转手柄：只有纯笔画选中才有（文字没有旋转姿态，混选时转了也不跟）。
-        if (_lassoImages.Count == 0 && _lassoPdfRegion is null
-            && _lassoStrokes.Count > 0 && _lassoTexts.Count == 0)
+        // 顶部中央旋转手柄：笔画 / 图片可以旋转（文字没有旋转姿态，混选时转了也不跟）。
+        if (_lassoTexts.Count == 0 && (_lassoStrokes.Count > 0 || _lassoImages.Count > 0))
         {
-            var rr = 9 * shrink;
+            var rr = (SelectionHandleRadius + 1.5) * shrink;
             _lassoRotateR = rr;
 
             _lassoRotateHandle = new Border
@@ -870,7 +912,7 @@ public sealed partial class MainWindow
                 CornerRadius = new CornerRadius(rr),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.White),
                 BorderBrush = accent,
-                BorderThickness = new Thickness(1.8 * shrink),
+                BorderThickness = new Thickness(2 * shrink),
                 IsHitTestVisible = false,
                 Child = new FontIcon
                 {
@@ -890,24 +932,62 @@ public sealed partial class MainWindow
         PositionLassoButtons();
     }
 
-    // 纸面恒白（深色主题也不变），所以工具条用固定的一套浅底深字，不跟主题走。
-    private static readonly Color LassoBarInk = Color.FromArgb(0xFF, 0x3A, 0x3F, 0x44);
+    // ==================== 统一选中视觉（套索 / 图形工具 / 一笔成型共用） ====================
+    // 纸面恒白（深色主题也不变），所以选中框、手柄与工具条用固定的一套浅底深字，不跟主题走。
+    private const double SelectionFrameThickness = 1.6;
+    private const double SelectionHandleRadius = 8.5;
+
+    private static readonly Color LassoBarInk = Color.FromArgb(0xFF, 0x2B, 0x2F, 0x38);
     private static readonly Color LassoBarAccentInk = Color.FromArgb(0xFF, 0x4B, 0x40, 0xD6);
-    private static readonly Color LassoBarAccentWash = Color.FromArgb(0xFF, 0xED, 0xEC, 0xFD);
-    private static readonly Color LassoBarDangerInk = Color.FromArgb(0xFF, 0xC0, 0x39, 0x2B);
-    private static readonly Color LassoBarLine = Color.FromArgb(0x22, 0x1C, 0x20, 0x1D);
+    private static readonly Color LassoBarAccentWash = Color.FromArgb(0xFF, 0xEE, 0xEC, 0xFD);
+    private static readonly Color LassoBarDangerInk = Color.FromArgb(0xFF, 0xA9, 0x32, 0x26);
+    private static readonly Color LassoBarDangerWash = Color.FromArgb(0xFF, 0xFB, 0xED, 0xEA);
+    private static readonly Color LassoBarLine = Color.FromArgb(0xFF, 0xE4, 0xE3, 0xEC);
+    private static readonly Color LassoBarHover = Color.FromArgb(0xFF, 0xF1, 0xF2, 0xF5);
+    private static readonly Color LassoBarSurface = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+    private static readonly Color LassoBarBorder = Color.FromArgb(0xFF, 0xE4, 0xE3, 0xEC);
+    private static readonly Color LassoBarLabelWash = Color.FromArgb(0xFF, 0xF6, 0xF5, 0xFE);
 
     private enum LassoBarKind { Normal, Primary, Danger }
 
+    /// <summary>统一的选中浮动工具条外壳：白底、圆角 12、细描边、内边距 4（视觉高度约 38 DIP）。</summary>
+    private static Border MakeSelectionBar(StackPanel rows, double shrink) => new()
+    {
+        Background = new SolidColorBrush(LassoBarSurface),
+        BorderBrush = new SolidColorBrush(LassoBarBorder),
+        BorderThickness = new Thickness(1 * shrink),
+        CornerRadius = new CornerRadius(12 * shrink),
+        Padding = new Thickness(4 * shrink),
+        Child = rows
+    };
+
+    /// <summary>图形选中时工具条左侧的类型标签（矩形 / 圆 / 直线…）。</summary>
+    private static Border SelectionBarLabel(string text, double shrink) => new()
+    {
+        Height = 28 * shrink,
+        Padding = new Thickness(10 * shrink, 0, 10 * shrink, 0),
+        CornerRadius = new CornerRadius(8 * shrink),
+        Background = new SolidColorBrush(LassoBarLabelWash),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock
+        {
+            Text = text,
+            FontSize = 12.5 * shrink,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(LassoBarAccentInk),
+            VerticalAlignment = VerticalAlignment.Center
+        }
+    };
+
     /// <summary>
-    /// 工具条上的一颗文字按钮。视觉尺寸固定（高 26 DIP），传进来的 <paramref name="shrink"/>
-    /// 是 1/zoom —— 套索层跟着页面缩放，所有尺寸都得除回去。
+    /// 工具条上的一颗按钮（Fluent 图标 + 文字），视觉尺寸固定：高 28 DIP、字号 12.5。
+    /// 传进来的 <paramref name="shrink"/> 是 1/zoom —— 选中层跟着页面缩放，所有尺寸都得除回去。
     ///
     /// <para><paramref name="click"/> 收按钮自己当参数：「字符 / 改字」弹出的候选面板要
     /// 以按钮为锚点定位。用 lambda 捕获局部变量不行 —— 那时按钮变量还没赋值。</para>
     /// </summary>
     private Button LassoBarButton(string label, double shrink, LassoBarKind kind,
-                                  string tip, Action<Button> click)
+                                  string tip, Action<Button> click, string glyph = "")
     {
         var ink = kind switch
         {
@@ -915,28 +995,61 @@ public sealed partial class MainWindow
             LassoBarKind.Danger => LassoBarDangerInk,
             _ => LassoBarInk
         };
+        var fill = kind switch
+        {
+            LassoBarKind.Primary => LassoBarAccentWash,
+            LassoBarKind.Danger => LassoBarDangerWash,
+            _ => Color.FromArgb(0, 0, 0, 0)
+        };
+        var hover = kind switch
+        {
+            LassoBarKind.Primary => Color.FromArgb(0xFF, 0xE4, 0xE1, 0xFB),
+            LassoBarKind.Danger => Color.FromArgb(0xFF, 0xF6, 0xE1, 0xDD),
+            _ => LassoBarHover
+        };
+
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5 * shrink,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        if (!string.IsNullOrEmpty(glyph))
+        {
+            content.Children.Add(new FontIcon
+            {
+                Glyph = glyph,
+                FontFamily = IconFontFamily,
+                FontSize = 14 * shrink,
+                Foreground = new SolidColorBrush(ink),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+        }
+        content.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12.5 * shrink,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(ink),
+            VerticalAlignment = VerticalAlignment.Center
+        });
 
         var button = new Button
         {
-            Height = 26 * shrink,
+            Height = 28 * shrink,
             MinWidth = 0,
             MinHeight = 0,
-            Padding = new Thickness(9 * shrink, 0, 9 * shrink, 0),
-            CornerRadius = new CornerRadius(6 * shrink),
-            Background = new SolidColorBrush(kind == LassoBarKind.Primary
-                ? LassoBarAccentWash
-                : Microsoft.UI.Colors.Transparent),
+            Padding = new Thickness(string.IsNullOrEmpty(glyph) ? 11 * shrink : 9 * shrink, 0,
+                                    string.IsNullOrEmpty(glyph) ? 11 * shrink : 10 * shrink, 0),
+            CornerRadius = new CornerRadius(8 * shrink),
+            Background = new SolidColorBrush(fill),
             BorderThickness = new Thickness(0),
             UseSystemFocusVisuals = false,
-            Content = new TextBlock
-            {
-                Text = label,
-                FontSize = 11.5 * shrink,
-                Foreground = new SolidColorBrush(ink),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
+            Content = content
         };
+        button.PointerEntered += (_, _) => button.Background = new SolidColorBrush(hover);
+        button.PointerExited += (_, _) => button.Background = new SolidColorBrush(fill);
+        button.PointerCaptureLost += (_, _) => button.Background = new SolidColorBrush(fill);
 
         ToolTipService.SetToolTip(button, tip);
         AutomationProperties.SetName(button, tip);
@@ -972,7 +1085,9 @@ public sealed partial class MainWindow
             var pageW = _lassoOwner?.W ?? 0;
             if (pageW > w + edge * 2) left = Math.Clamp(left, edge, pageW - w - edge);
 
-            var top = _lassoBoxT - h - gap;
+            // 顶部有旋转手柄时把工具条再抬高一截，避免压住旋转按钮
+            var rotateExtra = _lassoRotateHandle is { } rot ? rot.Height + gap : 0;
+            var top = _lassoBoxT - h - gap - rotateExtra;
             if (top < edge)
             {
                 // 框离页顶太近：放到框下面。下面也放不下就压在框内上沿（宁可盖住一点内容）
@@ -1083,6 +1198,26 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// 拖动过程中让笔画跟着框走。以前只有虚线框和文字实时跟手，笔画要等抬手
+    /// 才重建（理由是每帧重建太贵），画坐标系这种纯笔画对象时就像"框走了图没走"，
+    /// 没法对准位置。InkStroke.PointTransform 是渲染期的仿射矩阵，直接改它就能
+    /// 实时平移，不碰点位数据，也不进撤销栈；抬手时 ApplyLassoMove 再按原始点位
+    /// + 框位移重建真笔迹，结果和以前完全一样。
+    /// </summary>
+    private void PreviewStrokeMove(double dx, double dy)
+    {
+        var m = System.Numerics.Matrix3x2.CreateTranslation((float)dx, (float)dy);
+        foreach (var stroke in _lassoStrokes) stroke.PointTransform = m;
+    }
+
+    /// <summary>撤掉拖动预览，让笔画回到点位数据所在的真实位置。</summary>
+    private void ResetStrokeMovePreview()
+    {
+        foreach (var stroke in _lassoStrokes)
+            stroke.PointTransform = System.Numerics.Matrix3x2.Identity;
+    }
+
     // ==================== 套索缩放 ====================
 
     private void BeginLassoScale(Point p)
@@ -1098,8 +1233,10 @@ public sealed partial class MainWindow
 
         _lassoTextBase = _lassoTexts.Select(t => t.Clone()).ToList();
         _lassoStrokeBase = _lassoStrokes.Select(st => st.GetInkPoints().ToList()).ToList();
+        _lassoImageBase = _lassoImages.Select(img => img.Clone()).ToList();
 
         InkProbe.Log($"LASSO scale begin texts={_lassoTexts.Count} strokes={_lassoStrokes.Count} "
+                     + $"imgs={_lassoImages.Count} "
                      + $"base={_lassoBaseW:F0}x{_lassoBaseH:F0} at=({_lassoAnchorX:F0},{_lassoAnchorY:F0})");
     }
 
@@ -1159,6 +1296,22 @@ public sealed partial class MainWindow
             Canvas.SetLeft(node, x);
             Canvas.SetTop(node, y + fs * 0.05);
         }
+
+        // 图片：和文字一样实时预览，但几何只从快照重算，抬手才落盘并记撤销。
+        if (_lassoOwner is { } ownerPage)
+        {
+            for (var i = 0; i < _lassoImages.Count && i < _lassoImageBase.Count; i++)
+            {
+                var baseImg = _lassoImageBase[i];
+                var liveImg = _lassoImages[i];
+                liveImg.W = baseImg.W * _lassoScale;
+                liveImg.H = baseImg.H * _lassoScale;
+                liveImg.X = _lassoAnchorX + (baseImg.X - _lassoAnchorX) * _lassoScale;
+                liveImg.Y = _lassoAnchorY + (baseImg.Y - _lassoAnchorY) * _lassoScale;
+                liveImg.Angle = baseImg.Angle;
+                UpdateImageElement(ownerPage, liveImg);
+            }
+        }
     }
 
     private void ApplyLassoScale(PageView page)
@@ -1174,7 +1327,8 @@ public sealed partial class MainWindow
 
         var hasStrokes = _lassoStrokes.Count > 0 && _lassoStrokeBase.Count == _lassoStrokes.Count;
         var hasTexts = _lassoTextBase.Count > 0 && _lassoTexts.Count == _lassoTextBase.Count;
-        if (!hasStrokes && !hasTexts) return;
+        var hasImages = _lassoImages.Count > 0 && _lassoImageBase.Count == _lassoImages.Count;
+        if (!hasStrokes && !hasTexts && !hasImages) return;
 
         List<InkStroke>? oldStrokes = null, rebuilt = null;
 
@@ -1210,6 +1364,9 @@ public sealed partial class MainWindow
                 var shot = baseText.Clone();
 
                 shot.FontSize = Math.Clamp(baseText.FontSize * s, 8, 200);
+                // 缩放后的文字把“原槽位”等比放大；之后换字体仍以新尺寸重排，不会弹回缩放前。
+                shot.FitFontSize = baseText.FitFontSize > 0 ? baseText.FitFontSize * s : shot.FontSize;
+                shot.FitWidth = baseText.FitWidth > 0 ? baseText.FitWidth * s : baseText.Width * s;
                 shot.X = _lassoAnchorX + (baseText.X - _lassoAnchorX) * s;
                 shot.Y = _lassoAnchorY + (baseText.Y - _lassoAnchorY) * s;
                 shot.Width = baseText.BoxWidth * s;
@@ -1218,6 +1375,7 @@ public sealed partial class MainWindow
                 // 真实尺寸要重测，交给下一次 RenderTexts
                 shot.RenderWidth = 0;
                 shot.RenderHeight = 0;
+                shot.RenderAdvances = null;
 
                 newTexts.Add(shot);
             }
@@ -1230,6 +1388,24 @@ public sealed partial class MainWindow
             _lassoTexts.AddRange(newTexts);
         }
 
+        var imageChanges = new List<ImageChange>();
+        if (hasImages)
+        {
+            for (var i = 0; i < _lassoImages.Count; i++)
+            {
+                var baseImg = _lassoImageBase[i];
+                var live = _lassoImages[i];
+
+                live.W = baseImg.W * s;
+                live.H = baseImg.H * s;
+                live.X = _lassoAnchorX + (baseImg.X - _lassoAnchorX) * s;
+                live.Y = _lassoAnchorY + (baseImg.Y - _lassoAnchorY) * s;
+                live.Angle = baseImg.Angle;
+                imageChanges.Add(new ImageChange(live, baseImg, live.Clone()));
+                UpdateImageElement(page, live);
+            }
+        }
+
         Record(new UndoStep
         {
             Page = page.Index,
@@ -1237,14 +1413,16 @@ public sealed partial class MainWindow
             Added = rebuilt ?? [],
             Removed = oldStrokes ?? [],
             TextRemoved = oldTexts ?? [],
-            TextAdded = newTexts ?? []
+            TextAdded = newTexts ?? [],
+            ImageChanges = imageChanges
         });
         MarkDirty(page.Index);
 
         // 框贴着新内容重画一遍（里面会先把旧框摘掉）
         RefitLassoBox(page);
 
-        InkProbe.Log($"LASSO scale texts={newTexts?.Count ?? 0} strokes={rebuilt?.Count ?? 0} s={s:F2}");
+        InkProbe.Log($"LASSO scale texts={newTexts?.Count ?? 0} strokes={rebuilt?.Count ?? 0} "
+                     + $"imgs={imageChanges.Count} s={s:F2}");
     }
 
     // ==================== 套索旋转（0.4.17） ====================
@@ -1261,8 +1439,10 @@ public sealed partial class MainWindow
         _lassoRotateStart = Math.Atan2(p.Y - cy, p.X - cx);
 
         _lassoStrokeBase = _lassoStrokes.Select(st => st.GetInkPoints().ToList()).ToList();
+        _lassoImageBase = _lassoImages.Select(img => img.Clone()).ToList();
 
-        InkProbe.Log($"LASSO rotate begin strokes={_lassoStrokes.Count} start={_lassoRotateStart:F2}");
+        InkProbe.Log($"LASSO rotate begin strokes={_lassoStrokes.Count} "
+                     + $"imgs={_lassoImages.Count} start={_lassoRotateStart:F2}");
     }
 
     /// <summary>拖旋转手柄：按「指针相对框中心的角度差」算旋转角，框实时转着看，笔画抬手才重建。</summary>
@@ -1316,9 +1496,12 @@ public sealed partial class MainWindow
             return;
         }
 
-        if (_lassoStrokes.Count == 0 || _lassoStrokeBase.Count != _lassoStrokes.Count
-            || _lassoBox is null
-            || page.Container is not { } container) return;
+        var hasStrokes = _lassoStrokes.Count > 0 && _lassoStrokeBase.Count == _lassoStrokes.Count;
+        var hasImages = _lassoImages.Count > 0 && _lassoImageBase.Count == _lassoImages.Count;
+        if (_lassoBox is null || (!hasStrokes && !hasImages)) return;
+
+        var container = page.Container;
+        if (hasStrokes && container is null) return;
 
         var cx = (float)(_lassoBoxL + _lassoBox.Width / 2);
         var cy = (float)(_lassoBoxT + _lassoBox.Height / 2);
@@ -1326,28 +1509,53 @@ public sealed partial class MainWindow
 
         var oldStrokes = _lassoStrokes.ToList();
         var rebuilt = new List<InkStroke>(oldStrokes.Count);
-        for (var i = 0; i < oldStrokes.Count; i++)
-            rebuilt.Add(TransformStroke(oldStrokes[i], _lassoStrokeBase[i], m, 1.0));
+        if (hasStrokes && container is not null)
+        {
+            for (var i = 0; i < oldStrokes.Count; i++)
+                rebuilt.Add(TransformStroke(oldStrokes[i], _lassoStrokeBase[i], m, 1.0));
 
-        RemoveStrokes(container, oldStrokes);
-        container.AddStrokes(rebuilt);
+            RemoveStrokes(container, oldStrokes);
+            container.AddStrokes(rebuilt);
 
-        _lassoStrokes.Clear();
-        _lassoStrokes.AddRange(rebuilt);
+            _lassoStrokes.Clear();
+            _lassoStrokes.AddRange(rebuilt);
+        }
+
+        var imageChanges = new List<ImageChange>();
+        if (hasImages)
+        {
+            var cos = Math.Cos(ang);
+            var sin = Math.Sin(ang);
+            for (var i = 0; i < _lassoImages.Count; i++)
+            {
+                var baseImg = _lassoImageBase[i];
+                var live = _lassoImages[i];
+                var dx = baseImg.X - cx;
+                var dy = baseImg.Y - cy;
+
+                live.X = cx + dx * cos - dy * sin;
+                live.Y = cy + dx * sin + dy * cos;
+                live.Angle = NormalizeAngle(baseImg.Angle + ang * 180.0 / Math.PI);
+                imageChanges.Add(new ImageChange(live, baseImg, live.Clone()));
+                UpdateImageElement(page, live);
+            }
+        }
 
         Record(new UndoStep
         {
             Page = page.Index,
             LayerId = ActiveLayerId(page),
             Added = rebuilt,
-            Removed = oldStrokes
+            Removed = oldStrokes,
+            ImageChanges = imageChanges
         });
         MarkDirty(page.Index);
 
         // 旋转后包围盒变大，框贴着新内容重画
         RefitLassoBox(page);
 
-        InkProbe.Log($"LASSO rotate strokes={rebuilt.Count} deg={ang * 180.0 / Math.PI:F1}");
+        InkProbe.Log($"LASSO rotate strokes={rebuilt.Count} imgs={imageChanges.Count} "
+                     + $"deg={ang * 180.0 / Math.PI:F1}");
     }
 
     /// <summary>选中框贴着当前选中内容重画（笔画包围盒 + 文字框取并集）。没东西了就整体清掉。</summary>
@@ -1370,6 +1578,18 @@ public sealed partial class MainWindow
             t = Math.Min(t, tx.Y);
             r = Math.Max(r, tx.X + tx.BoxWidth);
             b = Math.Max(b, tx.Y + tx.BoxHeight);
+        }
+
+        foreach (var img in _lassoImages)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                var c = img.Corner(i);
+                l = Math.Min(l, c.X);
+                t = Math.Min(t, c.Y);
+                r = Math.Max(r, c.X);
+                b = Math.Max(b, c.Y);
+            }
         }
 
         if (l > r || t > b)
@@ -1448,16 +1668,31 @@ public sealed partial class MainWindow
     /// <summary>清掉套索轨迹与选中状态。切工具、切页、点空白都要调。</summary>
     private void ClearLasso()
     {
-        // 缩放到一半被打断（切工具/切页）：数据没动，但 TextBlock 已经按缩放比例画出来了，
-        // 重渲染一次把画面拉回数据的真实状态，不然看起来缩了其实没缩
-        if (_lassoScaling && _lassoOwner is { } scalingOwner) RenderTexts(scalingOwner);
+        // 缩放 / 搬到一半被打断（切工具 / 切页）：数据没动，但预览已经把笔画和
+        // TextBlock 挪走了，重渲染一次把画面拉回数据的真实状态。
+        if ((_lassoScaling || _lassoMoving) && _lassoOwner is { } interruptedOwner)
+        {
+            ResetStrokeMovePreview();
+            RenderTexts(interruptedOwner);
+            if (_lassoScaling && _lassoImageBase.Count == _lassoImages.Count)
+            {
+                for (var i = 0; i < _lassoImages.Count; i++)
+                {
+                    _lassoImages[i].CopyFrom(_lassoImageBase[i]);
+                    UpdateImageElement(interruptedOwner, _lassoImages[i]);
+                }
+            }
+        }
 
         _lassoStrokes.Clear();
         _lassoTexts.Clear();
         _lassoImages.Clear();
         _lassoPdfRegion = null;
+        _lassoIsShapeSelection = false;
+        _lassoShapeLabel = "";
         _lassoTextBase = [];
         _lassoStrokeBase = [];
+        _lassoImageBase = [];
         _lassoOwner = null;
         _lassoMoving = false;
         _lassoScaling = false;
@@ -1596,35 +1831,63 @@ public sealed partial class MainWindow
     // 不用「悬停预判」，那条路真机走不通（笔悬停不进 XAML）。
 
     /// <summary>
-    /// 现在这一页的笔该不该由程序接管（= 不给 InkPresenter 收墨迹）。
-    ///
-    /// 三个前提缺一不可：画布可写（浮层/缩略图没盖着）、尺子可见、当前是笔类工具。
-    /// 橡皮 / 激光 / 套索不是「画线」，交给系统原来的路径，别为了直尺把擦除弄坏。
+    /// 直尺能拉直线的工具：笔类三支 + 荧光笔。橡皮 / 激光不参与
+    /// （橡皮自己就在擦，激光笔是另一套淡出层）。
     /// </summary>
-    private bool RulerTakeover =>
-        _canvasInputEnabled
-        && Ruler is { Visibility: Visibility.Visible }
-        && ThumbPanel.Visibility != Visibility.Visible
-        && _tool is ToolKind.Pen or ToolKind.Calligraphy or ToolKind.Ballpoint or ToolKind.Highlighter;
+    private static bool IsRulerLineTool(ToolKind tool) =>
+        tool is ToolKind.Pen or ToolKind.Calligraphy or ToolKind.Ballpoint or ToolKind.Highlighter;
 
     /// <summary>
-    /// 0.9.28：钢笔改走自绘书写引擎。把这一页的笔输入从 InkPresenter 摘掉，
-    /// 由 XAML 指针逐点描线 —— 笔锋在写的当下就跟着笔尖走，抬笔提交的真笔迹
-    /// 用同一组逐点压力，所以从头到尾没有「整体变样」。
+    /// 1.8.15：尺子可见且当前工具在直线名单里。
     ///
-    /// 只接管钢笔：书法笔有旋转的椭圆笔尖、荧光笔有半透明、激光笔有专用层，
-    /// 直线段都模拟不出来；这些工具保持原来的系统墨迹，一点不动。
-    /// 直尺打开时把笔让给原直尺逻辑，避免两套同时抢。
+    /// <para>这个判断**不看**「统一内核实时预览」开关（LiveInkEnabled）。那个开关
+    /// 只决定离尺子的自由书写走哪套引擎；贴着尺边画线时，无论开关开没开，
+    /// 都必须由程序实时投影预览线——否则用户一关开关，直尺就退回
+    /// 「画的时候歪歪扭扭、抬笔才变直」的老毛病（1.8.14 用户实际遇到的就是它）。</para>
     /// </summary>
+    private bool RulerLineCapable =>
+        Ruler is { Visibility: Visibility.Visible }
+        && IsRulerLineTool(_tool);
+
+    /// <summary>
+    /// 1.8.16：直尺接管整页笔输入——**只看尺子可见 + 当前工具在直线名单里**，
+    /// 不再要求「统一内核实时预览」开着（AppSettings.LiveInkEnabled）。
+    ///
+    /// <para>开关只决定离开尺子的自由书写走哪套引擎：开着走统一内核，关着走系统墨迹
+    /// （直尺打开时则退回老的直尺自绘路径）。贴着尺边画线必须永远由程序实时投影，
+    /// 否则用户一关开关，直尺就退回「画的时候歪歪扭扭、抬笔才变直」的老毛病。</para>
+    ///
+    /// <para>为什么整页摘笔而不只摘尺边：InkPresenter 只要挂着 Pen，落笔就被它直接吃掉，
+    /// XAML 根本收不到按下事件，也就来不及判断落点离尺子多远。所以尺子开着时整页
+    /// 都由程序描：尺边 → 实时直线，尺外 → 自由书写。</para>
+    /// </summary>
+    private bool RulerTakeover =>
+        RulerLineCapable;
+
+    /// <summary>
+    /// 1.2.14：圆珠笔接回自绘引擎，换「按住不动当场变直线/规则形状」。
+    ///
+    /// <para>全网核对（2026-12）：Windows Ink 官方没有「抬笔前替换湿墨几何」的接口 ——
+    /// InkStroke 点集只读，InkStrokeBuilder.BeginStroke/AppendToStroke 明确不支持
+    /// InkPresenter；CoreWetStrokeUpdateSource 只能"观察"湿墨（OneNote 的 Draw-and-Hold
+    /// 是应用自己掌握渲染管道才做到的）。WinUI 3 里连 StrokeInput 的坐标都读不出来
+    /// （microsoft-ui-xaml #12292，抛 0x80004021，正是我们真机日志的现象）。所以只要
+    /// 还走系统湿墨，就只能在抬笔后变形。要"按住即变"必须自绘这一笔。</para>
+    ///
+    /// <para>选圆珠笔是因为它最适合自绘：固定圆头、恒定宽度、忽略压感，没有书法笔
+    /// 椭圆扁头那套预览/成品对不齐的问题，也没有钢笔的逐点压力笔锋。三处分支
+    /// （SmoothLivePressure / RebuildFreeRibbon / CommitFreehand）早已按笔种备好，
+    /// 圆珠笔走的是最省的一条：固定压力、圆头、关 FitToCurve。</para>
+    ///
+    /// <para>钢笔 / 书法笔保持系统墨迹（原生压感 / 扁头，手感与外观不动）。荧光笔 /
+    /// 激光笔本就走系统墨迹，直尺仍由 RulerTakeover 单独接管。_liveInkProbeBypass
+    /// 只给开发自检用。</para>
+    /// </summary>
+    // 阶段 3：三支笔接回统一内核；设置里的「统一内核实时预览」就是一键切回系统路径的开关。
+    // 荧光笔/激光笔仍走系统 InkPresenter，不在这里接管。
     private bool LiveInkTakeover =>
-        _liveInkProbeBypass
-        || (AppSettings.LiveInkEnabled
-            && _tool == ToolKind.Pen
-            && _canvasInputEnabled
-            && !_canvasHostBlocked
-            && ThumbPanel.Visibility != Visibility.Visible
-            && Ruler is { Visibility: Visibility.Collapsed }
-            && LicenseGate.CanEdit);
+        AppSettings.LiveInkEnabled
+        && _tool is ToolKind.Pen or ToolKind.Calligraphy or ToolKind.Ballpoint;
 
     /// <summary>这一页的笔是不是由程序自己描（直尺或自绘引擎）。摘笔判据统一走这里。</summary>
     private bool ProgramInkTakeover => RulerTakeover || LiveInkTakeover;
@@ -1635,7 +1898,17 @@ public sealed partial class MainWindow
     /// </summary>
     private bool RulerPenDown(Windows.Foundation.Point pos, float pressure, uint pointerId)
     {
-        if (!ProgramInkTakeover || _active is null) return false;
+        if (_active is null) return false;
+
+        // 1.8.15：贴尺边的直线路径独立于 LiveInkEnabled。
+        // 即使「统一内核实时预览」被关掉（自由书写走系统墨迹），只要落笔在尺边
+        // 吸附带里，这一笔仍由程序接管实时投影成直线；离尺子远则原样交回系统墨迹，
+        // 不悄悄改变关闭开关后的书写手感。荧光笔也吃这条实时直线。
+        var rulerLineCapable = RulerLineCapable;
+        bool bandTop = false;
+        var lineBand = rulerLineCapable
+                       && Ruler!.TryHitBand(pos, InkRuler.SnapTolerance + 6, out bandTop);
+        if (!ProgramInkTakeover && !lineBand) return false;
 
         // 幂等：同一个落笔可能被两个处理入口各报一次，只认第一次
         if (_rulerDrawing)
@@ -1674,17 +1947,26 @@ public sealed partial class MainWindow
         _rulerDrawPage = page;
         _rulerPenId = pointerId;
 
-        // 自绘引擎：落笔这一刻再确认一次「这一页的笔已经摘干净」。
-        // 正常切工具时 ApplyPagePenInput 已经摘过，但程序里直接改 _tool（自检、
-        // 快捷键边界、刚建出来的页）可能还挂着 Pen —— 那样 InkPresenter 会同时
-        // 画一条湿墨，抬笔我们再提交一条，屏幕上就是双重笔画。
-        // 这里只对「自绘引擎真正接管」的情况动手，直尺老路径不受影响。
+        // 1.8.15：贴尺直线接管 / 自绘引擎：落笔这一刻再确认一次「这一页的笔已经摘干净」。
+        // 正常切工具时 ApplyPagePenInput 已经摘过，但关掉统一内核时这一页本来挂着 Pen，
+        // 或者程序里直接改过 _tool，都可能还挂着 —— 那样 InkPresenter 会同时画一条
+        // 手抖的湿墨，屏幕上就是双重笔画（预览直线 + 底下的曲线）。
+        // 只对「程序真正接管这一笔」的情况动手，离尺子的自由书写不受影响。
         var forceDetached = false;
-        if (LiveInkTakeover && page.Ink?.InkPresenter is { } presenter
-            && (presenter.InputDeviceTypes & CoreInputDeviceTypes.Pen) != 0)
+        if ((LiveInkTakeover || lineBand) && page.Ink?.InkPresenter is { } presenter)
         {
-            presenter.InputDeviceTypes = CoreInputDeviceTypes.None;
-            forceDetached = true;
+            if ((presenter.InputDeviceTypes & CoreInputDeviceTypes.Pen) != 0)
+            {
+                presenter.InputDeviceTypes = CoreInputDeviceTypes.None;
+                forceDetached = true;
+            }
+            if (presenter.InputProcessingConfiguration.Mode
+                != Microsoft.UI.Xaml.Controls.InkInputProcessingMode.None)
+            {
+                presenter.InputProcessingConfiguration.Mode
+                    = Microsoft.UI.Xaml.Controls.InkInputProcessingMode.None;
+                forceDetached = true;
+            }
         }
 
         // 画线期间不跟着自动滚动：预览线和页面必须待在同一个参照系里
@@ -1694,13 +1976,13 @@ public sealed partial class MainWindow
         {
             // 贴着尺面 → 直线；离得远（或压根没开尺子、是自绘引擎在写）→ 自由书写。
             // 判定比抬笔吸附松 6 DIP：宁可多拉直，也别让用户「明明贴着尺子画」却得到手抖线。
-            if (RulerTakeover && Ruler.TryHitBand(pos, InkRuler.SnapTolerance + 6, out var top))
+            if (lineBand)
             {
                 _rulerLine = true;
-                _rulerDrawTop = top;
+                _rulerDrawTop = bandTop;
 
                 // 起点直接贴到落笔那一侧的尺边上
-                _rulerDrawStart = Ruler.ProjectOntoEdge(pos, top);
+                _rulerDrawStart = Ruler.ProjectOntoEdge(pos, bandTop);
                 _rulerDrawEnd = _rulerDrawStart;
                 UpdateRulerPreview();
             }
@@ -1726,7 +2008,7 @@ public sealed partial class MainWindow
         return true;
     }
 
-    private void RulerPenMove(Windows.Foundation.Point pos, float pressure)
+    private void RulerPenMove(Windows.Foundation.Point pos, float pressure, bool deferRender = false)
     {
         if (!_rulerDrawing) return;
         _rulerDrawTick = Environment.TickCount64;
@@ -1740,7 +2022,7 @@ public sealed partial class MainWindow
             }
             else
             {
-                AppendFreehand(pos, pressure);
+                AppendFreehand(pos, pressure, deferRender);
             }
         }
         catch (Exception ex)
@@ -1748,6 +2030,56 @@ public sealed partial class MainWindow
             // 单点描线出错不能把整条指针事件链打断：下一笔还能照常写
             InkProbe.Log($"LIVE-INK move fail {ex.GetType().Name} {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// 1.8.1：一次 PointerMoved 可能带多个中间点。批内只累积点串/宽度，
+    /// 到本帧末尾统一做一次压力尾段计算与几何重建，避免 K 个中间点触发 K 次整笔 O(n) 重建。
+    /// </summary>
+    private void FlushRulerPenMoveBatch()
+    {
+        if (!_rulerDrawing || _rulerLine || !_freeLiveInk || _freePts.Count == 0) return;
+        try { ScheduleFreehandRender(); }
+        catch (Exception ex) { InkProbe.Log($"LIVE-INK batch render fail {ex.GetType().Name} {ex.Message}"); }
+    }
+
+    private void RenderFreehandNow()
+    {
+        _freeLastRenderAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        ApplyLiveTip();
+    }
+
+    /// <summary>
+    /// 1.8.1：只有在报点间隔短于约 4ms（高于常见 120/240Hz 笔）时才合并多个 PointerMoved；
+    /// 阈值刻意设小，宁可多画一次也不让常规 120Hz 笔多等一帧。定时器仅是高报点率安全阀。
+    /// - 距上次渲染已过一个节拍：立即画，不增加低报点率/鼠标/合成测试的延迟；
+    /// - 还在同一节拍内：只累积数据并启动一次单次定时器，不再每个事件重建整条几何；
+    /// - 定时器到点统一画最新全部点，不在中途丢点。提交/抬笔仍同步画最终态并停止定时器。
+    /// </summary>
+    private void ScheduleFreehandRender()
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_freeLastRenderAt != 0
+            && System.Diagnostics.Stopwatch.GetElapsedTime(_freeLastRenderAt, now).TotalMilliseconds < 4.0)
+        {
+            if (_freeRenderTimer is { IsRunning: true }) return;
+            if (_freeRenderTimer is null)
+            {
+                _freeRenderTimer = DispatcherQueue.CreateTimer();
+                _freeRenderTimer.IsRepeating = false;
+                _freeRenderTimer.Interval = TimeSpan.FromMilliseconds(4);
+                _freeRenderTimer.Tick += (_, _) =>
+                {
+                    _freeRenderTimer?.Stop();
+                    if (!_rulerDrawing || _rulerLine || !_freeLiveInk || _freePts.Count == 0) return;
+                    try { RenderFreehandNow(); }
+                    catch (Exception ex) { InkProbe.Log($"LIVE-INK frame render fail {ex.GetType().Name} {ex.Message}"); }
+                };
+            }
+            _freeRenderTimer.Start();
+            return;
+        }
+        RenderFreehandNow();
     }
 
     private void RulerPenUp(Windows.Foundation.Point pos, float pressure)
@@ -1767,6 +2099,7 @@ public sealed partial class MainWindow
 
             InkProbe.Log($"RULER up line=0 live={_freeLiveInk} pts={_freePts.Count}");
             AppendFreehand(pos, pressure);
+            if (_freeLiveInk) SnapSelfDrawEnded();
             CommitFreehand();
         }
         finally
@@ -1793,13 +2126,27 @@ public sealed partial class MainWindow
     {
         _freePts.Clear();
         _freePressure.Clear();
+        _freeRawPressure.Clear();
         _freeBasePressure.Clear();
         _freeBaseWidth.Clear();
+        _freeWidths.Clear();
         _freeArc.Clear();
         _freeTipFrom = 0;
+        _freeRenderCount = 0;
+        _freeRenderTotalMs = 0;
+        _freeRenderMaxMs = 0;
+        _freeRenderMaxPoints = 0;
+        _freeGeometryDirtyFrom = int.MaxValue;
+        _freeRenderTimer?.Stop();
+        _freeLastRenderAt = 0;
         ClearFreeSegs();
+        _freeBallpointStream = new HandwritingKernel.ChaikinIncremental();
         _freeAttr = CurrentInkAttributes();
-        // 一笔之内不换引擎：中途开关状态漂了也照落笔时这套画完
+        _freeToolKind = _tool;
+        // 一笔之内不换引擎/笔种：中途开关状态漂了也照落笔时这套画完。
+        // 1.8.16：统一内核只由开关决定，直尺不再强制它。关着开关 + 尺子开着时，
+        // 笔已经被摘掉（RulerTakeover），尺边仍走实时直线；尺外的自由书写退回
+        // 老的直尺自绘路径（视口层逐段 Line 预览 + 抬笔提交），与关闭开关的手感一致。
         _freeLiveInk = LiveInkTakeover;
 
         // 0.9.55：视口→页内的变换整笔只算一次。写字期间纸不滚不缩，
@@ -1814,6 +2161,7 @@ public sealed partial class MainWindow
         var p = SmoothLivePressure(pressure, 0.0, first: true);
         var first = LiveViewToPage(pos);
         _freePts.Add(first);
+        _freeRawPressure.Add(float.IsFinite(pressure) ? Math.Clamp(pressure, 0f, 1f) : 0.5f);
         _freePressure.Add(p);
         _freeBasePressure.Add(p);
         _freeArc.Add(0.0);
@@ -1821,6 +2169,11 @@ public sealed partial class MainWindow
         // 单点也要看得见：画一段极短的点
         DrawFreeSeg(first, first, p);
         ApplyLiveTip();
+
+        // 1.2.7：自绘引擎这一页的笔输入已摘掉，InkPresenter.StrokeInput
+        // 整条静默；停顿检测改由这里接进 Snap（书法笔/圆珠笔仍走系统湿墨那条）。
+        if (_freeLiveInk && _rulerDrawPage is { } snapPage)
+            SnapSelfDrawStarted(snapPage);
     }
 
     /// <summary>
@@ -1876,20 +2229,16 @@ public sealed partial class MainWindow
         var r = float.IsNaN(raw) || raw <= 0f ? 0.5f : Math.Clamp(raw, 0f, 1f);
         if (!_freeLiveInk) return 0.5f + 0.5f * r;
 
-        _freeRaw = first ? r : _freeRaw * 0.65f + r * 0.35f;
+        // 书法笔仍由原生宽头模型画恒定截面；圆珠笔是常量细线，二者都不消费压力。
+        if (_freeToolKind is ToolKind.Calligraphy or ToolKind.Ballpoint) return 0.5f;
 
-        var sens = AppSettings.PenPressure / 100.0;
-        var flow = AppSettings.PenFlow / 100.0;
-        var amp = 0.01 + sens * 0.10;
-        var p = 0.50 + amp * (_freeRaw - 0.5) * 2.0;
-
-        var dry = Math.Max(0.0, 0.60 - flow) / 0.60;
-        p -= dry * 0.06 * Math.Clamp((dist / 3.0 - 1.0) / 3.0, 0.0, 1.0);
-
-        return (float)Math.Clamp(p, 0.20, 0.80);
+        // 1.8.1：钢笔与设置弹窗预览/测试走同一个纯内核动态，先低通去尖峰再受限映射。
+        var p = _freePressureFilter.Step(raw, dist, first, AppSettings.PenPressure, AppSettings.PenFlow);
+        _freeRaw = (float)_freePressureFilter.SmoothedRaw;
+        return (float)p;
     }
 
-    private void AppendFreehand(Windows.Foundation.Point pos, float pressure)
+    private void AppendFreehand(Windows.Foundation.Point pos, float pressure, bool deferRender = false)
     {
         if (_freePts.Count == 0) { BeginFreehand(pos, pressure); return; }
 
@@ -1899,17 +2248,34 @@ public sealed partial class MainWindow
         var dy = local.Y - last.Y;
         var dist = Math.Sqrt(dx * dx + dy * dy);
 
-        // 太密的点不画：每 0.8 DIP 一段就够顺，再密只是白堆元素
-        if (dist < 0.8) return;
+        // 1.2.7：按住不动已变成规则形状了。手抖的微小位移不理；
+        // 真的继续画（离开锚点 8 DIP）就取消变形，恢复手绘预览接着写。
+        if (_selfDrawMorphShape is not null && _rulerDrawPage is { } morphPage)
+        {
+            if (Math.Abs(local.X - _selfDrawMorphAnchor.X)
+                + Math.Abs(local.Y - _selfDrawMorphAnchor.Y) <= 8)
+                return;
+            CancelSelfDrawMorph();
+            _snapPenLastMoveAt = Environment.TickCount64;
+            SnapSelfDrawPoint(morphPage, local);
+        }
+
+        // 自绘路径由内核/平滑压力处理密点：降到 0.15 DIP 保留慢写细节；只有旧直尺路径保持 0.8。
+        var minStep = _freeLiveInk ? 0.15 : 0.8;
+        if (dist < minStep) return;
 
         var p = SmoothLivePressure(pressure, dist);
         _freePts.Add(local);
+        _freeRawPressure.Add(float.IsFinite(pressure) ? Math.Clamp(pressure, 0f, 1f) : 0.5f);
         _freePressure.Add(p);
         _freeBasePressure.Add(p);
         _freeArc.Add(_freeArc[^1] + dist);
 
         DrawFreeSeg(last, local, p);
-        ApplyLiveTip();
+        if (!deferRender) ApplyLiveTip();
+
+        if (_freeLiveInk && _rulerDrawPage is { } snapPage)
+            SnapSelfDrawPoint(snapPage, local);
     }
 
     private void DrawFreeSeg(Windows.Foundation.Point a, Windows.Foundation.Point b, float p)
@@ -1923,15 +2289,22 @@ public sealed partial class MainWindow
         if (attr.DrawAsHighlighter)
             color = Windows.UI.Color.FromArgb(0x66, color.R, color.G, color.B);
 
-        // 自绘预览和「已提交笔迹」用的是两套渲染路径：InkPresenter 画干墨时
-        // 主体是满宽 Size，而预览按 Size×(0.15+0.85p) 算会细 1/0.575 倍
-        // （实测 200% DPI：预览 4.45px / 成品 7.57px = 1.70，正好是这个系数）。
-        // 除以 PenFixedWidthScale 把主体归一化到满宽，抬笔那一刻才不会「变粗」。
-        // 自绘预览挂在页面层里，会随 PagesHost 一起缩放，不需要再乘 _zoom；
-        // 直尺老路径画在视口层，仍按原来的写法乘 _zoom。
-        var scale = _freeLiveInk ? 1.0 : _zoom;
-        var width = Math.Max(1.0, attr.Size.Width
-            * (_freeLiveInk ? (0.15 + 0.85 * p) / PenFixedWidthScale : p) * scale);
+        // 阶段 3 起湿墨直接画内核给出的逐点宽度，不再用这里的 p 反推线宽。
+        // 这里的 width 只保留给旧的直尺路径；自绘预览挂在页面层里会随 PagesHost
+        // 一起缩放，不需要再乘 _zoom，直尺老路径画在视口层才乘 _zoom。
+        var width = _freeLiveInk
+            ? HandwritingKernel.FountainPreviewWidth(attr.Size.Width, p)
+            : Math.Max(1.0, attr.Size.Width * p * _zoom);
+
+        if (_freeLiveInk)
+        {
+            // 阶段 3：湿墨走统一内核。这里只记一个占位宽度，真正的圆角段由
+            // RebuildKernelPreview 按 BuildBallpoint/BuildCalligraphy/BuildFountain 的
+            // 中心线+逐点宽度重建；段对象在 _kernelPreviewSegs 里复用。
+            _freeWidths.Add(width);
+            _freeBaseWidth.Add(width);
+            return;
+        }
 
         var seg = new Line
         {
@@ -1946,19 +2319,342 @@ public sealed partial class MainWindow
             IsHitTestVisible = false
         };
 
-        (_freeLiveInk ? EnsureLiveHost() : RulerInkLayer).Children.Add(seg);
+        RulerInkLayer.Children.Add(seg);
         _freeSegs.Add(seg);
         _freeBaseWidth.Add(width);
+    }
+
+    /// <summary>自绘引擎的预览载体：一笔一个 Path、一把画笔、一套几何，全程复用。</summary>
+    private void EnsureFreeRibbon(Windows.UI.Color color)
+    {
+        if (_freeRibbon is not null || _freePolyline is not null) return;
+        _freeRibbonBrush = new SolidColorBrush(color);
+
+        // 1.8.1：圆珠笔直接用 XAML 的原生圆角描边渲染内核给出的中心线。
+        // 不再由应用手算左右偏移多边形，因此急转/回钩在几何上没有偏移边可折叠、可自交。
+        if (_freeLiveInk && _freeToolKind == ToolKind.Ballpoint)
+        {
+            var line = new Polyline
+            {
+                Stroke = _freeRibbonBrush,
+                StrokeThickness = Math.Max(1.0, _freeWidths.Count > 0 ? _freeWidths[^1] : 1.0),
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                IsHitTestVisible = false,
+                Points = new PointCollection()
+            };
+            var liveHost = EnsureLiveHost();
+            _freePolyline = line;
+            liveHost.Children.Add(line);
+            return;
+        }
+
+        var outline = new PathFigure { IsClosed = true, IsFilled = true };
+        var startCap = MakeRibbonCap();
+        var endCap = MakeRibbonCap();
+        var geo = new PathGeometry();
+        geo.FillRule = FillRule.Nonzero;
+        // 1.8.1 性能分流：钢笔每帧整条墨带宽度/尾段都变，用单个 PolyLineSegment 一次替换更快；
+        // 书法笔只改尾部 3 点，保留 LineSegment 增量原地写更快（实测整条替换反而慢近一倍）。
+        if (_freeToolKind == ToolKind.Pen)
+        {
+            _freeOutlinePoints = new PointCollection();
+            _freePolylineSegment = new PolyLineSegment { Points = _freeOutlinePoints };
+            outline.Segments.Add(_freePolylineSegment);
+        }
+        geo.Figures.Add(outline);
+        _freeOutline = outline;
+        _freeRibbonGeo = geo;
+
+        // 圆头必须待在另一个 Path 里：WinUI 的填充是逐 Path 计算的。
+        // 同一 PathGeometry 里圆头和主墨带重叠的那半块会按 EvenOdd/Nonzero
+        // 的绕数相互抵消，渲染成透明的洞 —— 用户看到的就是两端跟着笔走的白圈。
+        var capGeo = new PathGeometry { FillRule = FillRule.Nonzero };
+        capGeo.Figures.Add(startCap);
+        capGeo.Figures.Add(endCap);
+        _freeStartCap = startCap;
+        _freeEndCap = endCap;
+        _freeCapGeo = capGeo;
+
+        var host = EnsureLiveHost();
+        _freeRibbon = new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Fill = _freeRibbonBrush,
+            Data = geo,
+            IsHitTestVisible = false
+        };
+        _freeRibbonCaps = new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Fill = _freeRibbonBrush,
+            Data = capGeo,
+            IsHitTestVisible = false
+        };
+        host.Children.Add(_freeRibbon);
+        host.Children.Add(_freeRibbonCaps);
+    }
+
+    private static PathFigure MakeRibbonCap()
+    {
+        var fig = new PathFigure { IsClosed = true, IsFilled = true };
+        fig.Segments.Add(new ArcSegment
+        {
+            Size = new Size(1, 1), RotationAngle = 0,
+            IsLargeArc = false, SweepDirection = SweepDirection.Clockwise
+        });
+        fig.Segments.Add(new ArcSegment
+        {
+            Size = new Size(1, 1), RotationAngle = 0,
+            IsLargeArc = false, SweepDirection = SweepDirection.Clockwise
+        });
+        return fig;
+    }
+
+    private static void SetRibbonCap(PathFigure fig, Windows.Foundation.Point c, double r)
+    {
+        fig.StartPoint = new Windows.Foundation.Point(c.X - r, c.Y);
+        var a = (ArcSegment)fig.Segments[0];
+        a.Point = new Windows.Foundation.Point(c.X + r, c.Y);
+        a.Size = new Size(r, r);
+        var b = (ArcSegment)fig.Segments[1];
+        b.Point = new Windows.Foundation.Point(c.X - r, c.Y);
+        b.Size = new Size(r, r);
+    }
+
+    /// <summary>
+    /// 用一个填充多边形代替几百条 Line：两侧按逐点宽度外扩，首尾各补一个圆头。
+    ///
+    /// 1.2.10 修复「掉墨白点 + 起笔锯齿」：
+    /// - 切向改成中心差分（起笔用前向、收笔用后向）。1.2.9 只看「身后的点」，
+    ///   拐角处平均方向可能与实际段方向垂直，左右两侧边界交叉 → 多边形自交，
+    ///   Nonzero 填充把交叉区绕数抵消成透明洞，就是用户看到的掉墨白点。
+    ///   中心差分在拐角处正好是角平分线，两侧对称外扩，不会交叉。
+    /// - 起笔第一个点用 p1-p0 定方向，不再 fallback 到水平 (1,0)：
+    ///   竖起笔/斜起笔时边界方向错了，起笔就会拧出锯齿。
+    /// - 最近 3 个点的切向依赖「后面的点」，新点到来才能定稿，所以增量时
+    ///   回溯重算这几段并写回老段。老点（超过 3 个）仍原地复用，长笔画不重排。
+    /// 钢笔有逐点笔锋、尾部宽度会回头改，仍走整笔重建，行为一点不变。
+    /// </summary>
+    private void RebuildFreeRibbon()
+    {
+        if (_freeLiveInk && _freeToolKind == ToolKind.Ballpoint)
+        {
+            RebuildBallpointPolyline();
+            return;
+        }
+
+        var outline = _freeOutline;
+        var startCap = _freeStartCap;
+        var endCap = _freeEndCap;
+        if (outline is null || startCap is null || endCap is null) return;
+
+        var n = _freePts.Count;
+        if (n == 0 || _freeWidths.Count != n) return;
+
+        // 只有「恒定粗细 + 恰好追加一个点」才增量。钢笔尾部会改宽度必须整笔重算；
+        // 若某帧一次性来了多个点，插入两段的老推导不成立，也退回整笔重算。
+        var incremental = _freeLiveInk
+                          && _freeToolKind is ToolKind.Calligraphy or ToolKind.Ballpoint
+                          && _freeRibbonBuilt >= 4 && _freeRibbonBuilt == n - 1;
+        // 1.8.1 钢笔变宽笔触：只有收锋尾段/新追加点的法线宽度变了，前缀几何保持不变。
+        // 只重算脏尾，不再每个事件对整条长笔画从第 0 点做方向/宽度计算。
+        var penTailIncremental = _freeLiveInk && _freeToolKind == ToolKind.Pen && _freeRibbonBuilt > 0;
+        var rebuildFrom = incremental ? Math.Max(0, _freeRibbonBuilt - 3)
+            : penTailIncremental ? Math.Min(_freeRibbonBuilt, Math.Max(0, _freeGeometryDirtyFrom))
+            : 0;
+        _freeGeometryDirtyFrom = int.MaxValue;
+
+        var calligraphy = _freeLiveInk && _freeToolKind == ToolKind.Calligraphy;
+        var attr = calligraphy ? (_freeAttr ?? CurrentInkAttributes()) : null;
+        // 1.8.1：书法笔预览改由与生产属性同一角度的椭圆支撑函数计算，不再写死 +45°。
+        // 半径 r 是总可见宽度的一半；沿笔画方向平滑，避免报点方向抖动造成一帧粗一帧细。
+        var nibAspect = attr is null || attr.Size.Height <= 0 ? HandwritingKernel.CalligraphyAspect
+            : Math.Max(1.0, attr.Size.Width / attr.Size.Height);
+
+        while (_freeRibbonLeft.Count < n)
+        {
+            _freeRibbonLeft.Add(default);
+            _freeRibbonRight.Add(default);
+        }
+        while (_freeRibbonR.Count < n) _freeRibbonR.Add(0);
+
+        for (var i = rebuildFrom; i < n; i++)
+        {
+            // 中心差分：中间点取 p[i+1]-p[i-1]（角平分线方向），
+            // 起笔用前向、收笔用后向；只有单点笔迹才 fallback 到水平。
+            double sx, sy;
+            if (n == 1)
+            {
+                sx = 1; sy = 0;
+            }
+            else if (i == 0)
+            {
+                sx = _freePts[1].X - _freePts[0].X;
+                sy = _freePts[1].Y - _freePts[0].Y;
+            }
+            else if (i < n - 1)
+            {
+                sx = _freePts[i + 1].X - _freePts[i - 1].X;
+                sy = _freePts[i + 1].Y - _freePts[i - 1].Y;
+            }
+            else
+            {
+                sx = _freePts[i].X - _freePts[i - 1].X;
+                sy = _freePts[i].Y - _freePts[i - 1].Y;
+            }
+            if (sx == 0 && sy == 0) { sx = 1; sy = 0; }
+            var sl = Math.Sqrt(sx * sx + sy * sy);
+            var ux = sx / sl;
+            var uy = sy / sl;
+
+            var r = Math.Max(0.4, _freeWidths[i] * 0.5);
+            if (calligraphy)
+            {
+                var theta = Math.Atan2(uy, ux);
+                var raw = HandwritingKernel.BroadNibThickness(
+                    attr!.Size.Width, nibAspect, HandwritingKernel.CalligraphyNibAngleRadians, theta) * 0.5;
+                r = i == 0 ? raw : _freeRibbonR[i - 1] * 0.55 + raw * 0.45;
+                var minRadius = attr.Size.Width / nibAspect * 0.5;
+                var maxRadius = attr.Size.Width * 0.5;
+                r = Math.Clamp(r, minRadius * 0.8, maxRadius * 1.1);
+            }
+            _freeRibbonR[i] = r;
+
+            _freeRibbonLeft[i] = new Windows.Foundation.Point(
+                _freePts[i].X - uy * r, _freePts[i].Y + ux * r);
+            _freeRibbonRight[i] = new Windows.Foundation.Point(
+                _freePts[i].X + uy * r, _freePts[i].Y - ux * r);
+        }
+        _freeRibbonBuilt = n;
+
+        outline.StartPoint = _freeRibbonLeft[0];
+        if (_freePolylineSegment is not null)
+        {
+            // 钢笔：每帧宽度/尾段都变，用单个 PointCollection 一次替换整条主墨带，
+            // 避免 2N 次逐个 LineSegment.Point 依赖属性通知。
+            var ribbonPoints = new PointCollection();
+            for (var i = 1; i < n; i++) ribbonPoints.Add(_freeRibbonLeft[i]);
+            ribbonPoints.Add(_freeRibbonRight[n - 1]);
+            for (var i = n - 2; i >= 0; i--) ribbonPoints.Add(_freeRibbonRight[i]);
+            _freeOutlinePoints = ribbonPoints;
+            _freePolylineSegment.Points = ribbonPoints;
+        }
+        else
+        {
+            // 书法笔：恒定截面只改尾部 3 个 LineSegment 的 Point，实测是最快的增量路径。
+            var segs = outline.Segments;
+            if (incremental)
+            {
+                segs.Insert(n - 2, new LineSegment { Point = _freeRibbonLeft[n - 1] });
+                ((LineSegment)segs[n - 1]).Point = _freeRibbonRight[n - 1];
+                segs.Insert(n, new LineSegment { Point = _freeRibbonRight[n - 2] });
+                for (var i = rebuildFrom; i < n - 1; i++)
+                {
+                    if (i >= 1) ((LineSegment)segs[i - 1]).Point = _freeRibbonLeft[i];
+                    ((LineSegment)segs[n + (n - 2 - i)]).Point = _freeRibbonRight[i];
+                }
+            }
+            else
+            {
+                var needed = 2 * n - 1;
+                while (segs.Count < needed) segs.Add(new LineSegment());
+                while (segs.Count > needed) segs.RemoveAt(segs.Count - 1);
+                for (var i = 1; i < n; i++) ((LineSegment)segs[i - 1]).Point = _freeRibbonLeft[i];
+                ((LineSegment)segs[n - 1]).Point = _freeRibbonRight[n - 1];
+                for (var i = n - 2; i >= 0; i--)
+                    ((LineSegment)segs[n + (n - 2 - i)]).Point = _freeRibbonRight[i];
+            }
+        }
+
+        SetRibbonCap(startCap, _freePts[0], Math.Max(0.5, _freeRibbonR[0]));
+        SetRibbonCap(endCap, _freePts[n - 1], Math.Max(0.5, _freeRibbonR[n - 1]));
+    }
+
+    /// <summary>
+    /// 1.8.1：圆珠笔预览与提交共用 <see cref="HandwritingKernel.BuildBallpoint"/>。
+    /// 预览只负责把内核返回的同一组中心线/线宽交给 XAML 圆角描边，不再维护另一套偏移多边形。
+    /// 单点笔迹补一个重合点，让 Round 端帽能画出落笔墨点。
+    /// </summary>
+    private void RebuildBallpointPolyline()
+    {
+        var line = _freePolyline;
+        var stream = _freeBallpointStream;
+        var n = _freePts.Count;
+        if (line is null || stream is null || n == 0 || _freeWidths.Count != n || _freeRibbonBrush is null) return;
+
+        var oldRaw = stream.RawCount;
+        if (n <= oldRaw) return;
+        for (var i = oldRaw; i < n; i++)
+            stream.Add(new InkPoint2(_freePts[i].X, _freePts[i].Y));
+
+        // 前三个原始采样阶段输出长度会从 1/2 跳到 12，直接换小点集；
+        // 从第四个起点，每多一个采样只替换旧输出末尾 3 点并追加新尾部，不再分配整条 PointCollection。
+        if (oldRaw < 3 || stream.RawCount <= 3)
+        {
+            var reset = new PointCollection();
+            foreach (var p in stream.Points) reset.Add(new Point(p.X, p.Y));
+            if (reset.Count == 1) reset.Add(reset[0]);
+            line.Points = reset;
+        }
+        else
+        {
+            var points = line.Points;
+            var oldCount = oldRaw * 4; // 两遍 Chaikin 对 N>=3 的输出长度为 4N
+            if (points.Count != oldCount)
+            {
+                // 极少数外部重置导致不同步时回退到全量赋值，保证显示正确优先。
+                var repair = new PointCollection();
+                foreach (var p in stream.Points) repair.Add(new Point(p.X, p.Y));
+                line.Points = repair;
+            }
+            else
+            {
+                for (var k = 0; k < 3 && points.Count > 0; k++) points.RemoveAt(points.Count - 1);
+                for (var i = oldCount - 3; i < stream.Points.Count; i++)
+                {
+                    var p = stream.Points[i];
+                    points.Add(new Point(p.X, p.Y));
+                }
+            }
+        }
+
+        // 圆珠笔宽度是常量；取本次落笔算出的实际 Size（已含 0.85 系数），不重新发明一套宽度。
+        line.Stroke = _freeRibbonBrush;
+        line.StrokeThickness = _freeWidths[^1];
     }
 
     /// <summary>
     /// 0.9.28：把笔尖往回一小段弧长按 smoothstep 收细，形成「一直跟着笔尖」的锋。
     /// 每来一个新点先把上一帧的尖端还原（否则整条尾巴会越写越细），再重算新的。
-    /// 收细结果直接写回 _freePressure，抬笔提交的就是这组数，所以不会「整体变样」。
-    /// 只改最后几十段的 StrokeThickness，不增删元素，快写也跟得上。
+    /// 收细结果直接写回 _freePressure / _freeWidths，抬笔提交的就是这组数，
+    /// 所以写字当下看到的就是成品的样子。
     /// </summary>
     private void ApplyLiveTip()
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            ApplyLiveTipCore();
+        }
+        finally
+        {
+            var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            _freeRenderCount++;
+            _freeRenderTotalMs += ms;
+            if (ms > _freeRenderMaxMs) _freeRenderMaxMs = ms;
+            if (_freePts.Count > _freeRenderMaxPoints) _freeRenderMaxPoints = _freePts.Count;
+        }
+    }
+
+    private void ApplyLiveTipCore()
+    {
+        if (_freeLiveInk)
+        {
+            // 阶段 3：统一内核预览/提交同源，不再走旧的左右轮廓填充带。
+            RebuildKernelPreview();
+            return;
+        }
+
         var n = _freeSegs.Count;
         if (n == 0) return;
 
@@ -1970,26 +2666,20 @@ public sealed partial class MainWindow
         }
         _freeTipFrom = n;
 
-        if (!_freeLiveInk || !AppSettings.PenTaper || n < 4
-            || _freeArc.Count < n) return;
+        if (!AppSettings.PenTaper || n < 4 || _freeArc.Count < n) return;
 
         var attr = _freeAttr ?? CurrentInkAttributes();
-        var scale = _freeLiveInk ? 1.0 : _zoom;
-        var w = attr.Size.Width * scale;
+        var w = attr.Size.Width * _zoom;
         var total = _freeArc[^1];
         var tipLen = Math.Min(total * 0.26, w * 14.0);
-        // 0.9.55：出锋判据与抬笔成品 PenSmoothPoints 完全对齐（4w < len < 60w）。
-        // 原来预览只有 tipLen<w*2（≈要求 total>7.7w）且没有上限：短笔画写字当下
-        // 不出锋、抬笔却有；长直线写字当下出锋、抬笔又没了 —— 用户看到的就是
-        // 「有时不出笔锋」。两边一致后，写的当下就是成品的样子。
-        if (total <= w * 4.0 || total >= w * 60.0) return;   // 点、顿笔、长直线不出锋
+        if (total <= w * 4.0 || total >= w * 60.0) return;
 
         var start = n - 1;
         while (start > 0 && total - _freeArc[start] < tipLen) start--;
         _freeTipFrom = start;
 
         var strength = Math.Clamp(AppSettings.PenTaperStrength / 100.0, 0.0, 1.0);
-        var tipFloor = 0.30 - 0.24 * strength;
+        var tipFloor = HandwritingKernel.TaperFloorFor(strength);
         var span = Math.Max(0.001, total - _freeArc[start]);
 
         for (var i = start; i < n; i++)
@@ -2001,12 +2691,197 @@ public sealed partial class MainWindow
             p = (float)Math.Clamp(p, 0.06, 0.80);
             _freePressure[i] = p;
             _freeSegs[i].StrokeThickness = Math.Max(1.0,
-                attr.Size.Width * (0.15 + 0.85 * p) / PenFixedWidthScale * scale);
+                attr.Size.Width * (0.15 + 0.85 * p) / PenFixedWidthScale * _zoom);
+        }
+    }
+
+    /// <summary>
+    /// 1.2.3 自绘引擎的笔锋：预览和成品共用同一套判据 —— 只改尾部宽度数组，
+    /// 不再逐段写 DependencyObject 属性，也不再对长笔画关锋。
+    /// </summary>
+    private void ApplyLiveTipRibbon()
+    {
+        var n = _freeWidths.Count;
+        if (n == 0) return;
+        var changedFrom = _freeTipFrom;
+
+        for (var i = _freeTipFrom; i < n; i++)
+        {
+            if (i >= _freeBaseWidth.Count || i >= _freeBasePressure.Count) break;
+            _freeWidths[i] = _freeBaseWidth[i];
+            _freePressure[i] = _freeBasePressure[i];
+        }
+        _freeTipFrom = n;
+
+        // 1.2.8：书法笔 / 圆珠笔是恒定粗细笔，没有「收笔出锋」这回事。
+        // 给它们上钢笔的 taper 会让写字当下的笔尖变细、抬笔成品又恒定 —— 变样。
+        if (_freeToolKind is ToolKind.Calligraphy or ToolKind.Ballpoint) return;
+        if (!AppSettings.PenTaper || n < 2 || _freeArc.Count < n)
+        {
+            _freeGeometryDirtyFrom = Math.Min(_freeGeometryDirtyFrom, changedFrom);
+            return;
+        }
+
+        var attr = _freeAttr ?? CurrentInkAttributes();
+        var w = Math.Max(0.8, attr.Size.Width);
+        var total = _freeArc[^1];
+
+        // 点和极短的顿笔没有「尾」可收；除此之外一律出锋。
+        // 老代码还有个 total >= w*60 的上限，长横/长竖写到一半笔锋突然消失，
+        // 这正是用户说的「笔锋有时有有时没有」——1.2.3 去掉它。
+        if (total <= w * 3.0)
+        {
+            _freeGeometryDirtyFrom = Math.Min(_freeGeometryDirtyFrom, changedFrom);
+            return;
+        }
+
+        var tipLen = Math.Min(total * 0.30, w * 16.0);
+        var start = n - 1;
+        while (start > 0 && total - _freeArc[start] < tipLen) start--;
+        _freeTipFrom = start;
+        _freeGeometryDirtyFrom = Math.Min(_freeGeometryDirtyFrom, Math.Min(changedFrom, start));
+
+        var strength = Math.Clamp(AppSettings.PenTaperStrength / 100.0, 0.0, 1.0);
+        var tipFloor = HandwritingKernel.TaperFloorFor(strength);
+        // 与 PenSmoothPoints 的 0.82 平台一致：最后 18% 停在 tipFloor，
+        // 渲染器对逐点压力做平滑时才收得干净。
+        var span = Math.Max(0.001, total - _freeArc[start]) * 0.82;
+
+        for (var i = start; i < n; i++)
+        {
+            var p = (float)HandwritingKernel.TaperedPressure(_freeBasePressure[i], _freeArc[i] - _freeArc[start], span, tipFloor);
+            _freePressure[i] = p;
+            _freeWidths[i] = HandwritingKernel.FountainPreviewWidth(attr.Size.Width, p);
+        }
+    }
+
+    /// <summary>
+    /// 阶段 3：把这一笔的原始采样交给生产内核，得到湿墨/干墨共用的中心线+逐点宽度。
+    /// 参数映射沿用探针已验证的数值：书法笔长轴 10 / 比 2.2，钢笔基准宽度 8（_width=4）。
+    /// </summary>
+    private (List<InkPoint2> Centerline, List<double> Widths) BuildKernelGeometry()
+    {
+        var samples = new List<InkSample>(_freePts.Count);
+        for (var i = 0; i < _freePts.Count; i++)
+        {
+            var raw = i < _freeRawPressure.Count ? _freeRawPressure[i] : _freePressure[i];
+            samples.Add(new InkSample(_freePts[i].X, _freePts[i].Y, raw, i * 8.0));
+        }
+
+        var attr = _freeAttr ?? CurrentInkAttributes();
+        switch (_freeToolKind)
+        {
+            case ToolKind.Ballpoint:
+            {
+                var s = HandwritingKernel.BuildBallpoint(samples, Math.Max(1.0, attr.Size.Width));
+                return (s.Centerline.ToList(), Enumerable.Repeat(s.Width, s.Centerline.Count).ToList());
+            }
+            case ToolKind.Calligraphy:
+            {
+                var longAxis = CalligraphyLongAxis();
+                var pressureAmount = 0.28 * Math.Clamp(AppSettings.CalligraphyPressure / 50.0, 0.0, 2.0);
+                var s = HandwritingKernel.BuildCalligraphy(samples, longAxis, 2.2,
+                    HandwritingKernel.CalligraphyNibAngleRadians, pressureAmount, 0.75, true);
+                return (s.Centerline.ToList(), s.Widths.ToList());
+            }
+            default:
+            {
+                var baseWidth = Math.Max(1.0, _width * 2.0) * PenSizeScale(ToolKind.Pen);
+                var strength = AppSettings.PenTaper ? AppSettings.PenTaperStrength / 100.0 : 0.0;
+                var s = HandwritingKernel.BuildFountain(samples, baseWidth,
+                    AppSettings.PenPressure, strength, 1.0, 1.5);
+                return (s.Centerline.ToList(), s.Widths.ToList());
+            }
+        }
+    }
+
+    /// <summary>
+    /// 阶段 3：湿墨预览。用一组复用的圆角 Line 段画内核给出的中心线；
+    /// 不用左右轮廓闭合多边形，急转处不会再自交成白洞/墨团。
+    /// </summary>
+    private void RebuildKernelPreview()
+    {
+        if (_freePts.Count == 0) return;
+
+        var (center, widths) = BuildKernelGeometry();
+        _freeKernelCenterline = center;
+        _freeKernelWidths = widths;
+        _freeWidths.Clear();
+        _freeWidths.AddRange(widths);
+
+        // 让 _freePressure 与抬笔提交的压力同源：自检和日志读到的“预览末端压力”
+        // 就是 InkStroke 里真正写入的压力，而不是旧的平滑压力数组。
+        _freePressure.Clear();
+        _freeBasePressure.Clear();
+        var penBaseWidth = Math.Max(1.0, _width * 2.0) * PenSizeScale(ToolKind.Pen);
+        var calligBaseWidth = CalligraphyLongAxis();
+        for (var i = 0; i < widths.Count; i++)
+        {
+            // 钢笔、书法笔都由内核逐点宽度反算压力，收锋/横细竖粗/提按湿干同源；
+            // 圆珠笔恒定截面给 0.5。书法笔的 baseWidth 取内核长轴（竖画最大宽度）。
+            var p = _freeToolKind == ToolKind.Pen
+                ? KernelWidthToPressure(widths[i], penBaseWidth)
+                : _freeToolKind == ToolKind.Calligraphy
+                    ? KernelWidthToPressure(widths[i], calligBaseWidth)
+                    : 0.5f;
+            _freePressure.Add(p);
+            _freeBasePressure.Add(p);
+        }
+
+        var attr = _freeAttr ?? CurrentInkAttributes();
+        var color = attr.DrawAsHighlighter
+            ? Windows.UI.Color.FromArgb(0x66, attr.Color.R, attr.Color.G, attr.Color.B)
+            : attr.Color;
+        var brush = _freeRibbonBrush ??= new SolidColorBrush(color);
+        var host = EnsureLiveHost();
+
+        var need = Math.Max(1, center.Count - 1);
+        while (_kernelPreviewSegs.Count < need)
+        {
+            var line = new Line
+            {
+                Stroke = brush,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                IsHitTestVisible = false
+            };
+            _kernelPreviewSegs.Add(line);
+            host.Children.Add(line);
+        }
+        for (var i = 0; i < _kernelPreviewSegs.Count; i++)
+            _kernelPreviewSegs[i].Visibility = i < need ? Visibility.Visible : Visibility.Collapsed;
+
+        if (center.Count == 1)
+        {
+            var only = _kernelPreviewSegs[0];
+            only.X1 = only.X2 = center[0].X;
+            only.Y1 = only.Y2 = center[0].Y;
+            only.StrokeThickness = Math.Max(0.5, widths.Count > 0 ? widths[0] : 1.0);
+            return;
+        }
+
+        for (var i = 1; i < center.Count; i++)
+        {
+            var line = _kernelPreviewSegs[i - 1];
+            // 抬笔停顿会攒下一串几乎重合的点；圆角 Line 在这里反复画圆帽，
+            // 尾部就成了"墨团"，看起来像收笔变粗。距离小于半像素的段直接丢掉。
+            if (InkPoint2.Distance(center[i - 1], center[i]) < 0.05)
+            {
+                line.Visibility = Visibility.Collapsed;
+                continue;
+            }
+            line.Visibility = Visibility.Visible;
+            line.X1 = center[i - 1].X;
+            line.Y1 = center[i - 1].Y;
+            line.X2 = center[i].X;
+            line.Y2 = center[i].Y;
+            line.StrokeThickness = Math.Max(0.5, (widths[i - 1] + widths[i]) * 0.5);
         }
     }
 
     private void ClearFreeSegs()
     {
+        _freeRenderTimer?.Stop();
         if (_liveHost is not null)
         {
             ClearLiveHost();      // 整层摘掉，里面的预览段一起消失
@@ -2015,9 +2890,31 @@ public sealed partial class MainWindow
         {
             foreach (var seg in _freeSegs) RulerInkLayer.Children.Remove(seg);
         }
+        // 1.2.3：自绘路线的 Path 随 _liveHost 一起摘掉；直尺老路线没有它。
+        _freeRibbon = null;
+        _freePolyline = null;
+        _freeBallpointStream = null;
+        _freeRibbonCaps = null;
+        _freeRibbonBrush = null;
+        _freeRibbonGeo = null;
+        _freeCapGeo = null;
+        _freeOutline = null;
+        _freePolylineSegment = null;
+        _freeOutlinePoints = null;
+        _freeStartCap = null;
+        _freeEndCap = null;
+        _freeRibbonLeft.Clear();
+        _freeRibbonRight.Clear();
+        _freeRibbonR.Clear();
+        _freeRibbonBuilt = 0;
+        _kernelPreviewSegs.Clear();
+        _freeKernelCenterline.Clear();
+        _freeKernelWidths.Clear();
         _freeSegs.Clear();
+        _freeRawPressure.Clear();
         _freeBaseWidth.Clear();
         _freeBasePressure.Clear();
+        _freeWidths.Clear();
         _freeArc.Clear();
         _freeTipFrom = 0;
         _freeAttr = null;
@@ -2038,7 +2935,50 @@ public sealed partial class MainWindow
         var live = _freeLiveInk;
         InkStroke? committed = null;
 
-        if (page?.Ink is { } ink && page.Container is { } container && _freePts.Count > 0)
+        // 1.2.7：按住期间已经变成规则形状了 —— 抬笔直接提交这个形状，
+        // 不走「手绘点 → 0.6 秒后再认一次」那条路（不会先弹回手抖线）。
+        var morph = live ? _selfDrawMorphShape : null;
+        List<InkStroke>? madeStrokes = null;
+
+        if (morph is not null && page?.Container is { } morphBox)
+        {
+            try
+            {
+                var attr = CloneAttributes(_freeAttr ?? CurrentInkAttributes());
+                attr.FitToCurve = true;
+                // 1.2.8：形状也用当前笔的原生笔尖。钢笔维持圆头 + 逐点压力；
+                // 书法笔/圆珠笔保留扁头/固定圆头与恒定粗细，形状看起来和用这支笔
+                // 手画的一致，不会「一变形就换成另一种笔」。
+                if (_freeToolKind is ToolKind.Pen)
+                {
+                    attr.IgnorePressure = false;
+                    attr.PenTip = PenTipShape.Circle;
+                    attr.PenTipTransform = System.Numerics.Matrix3x2.Identity;
+                }
+
+                madeStrokes = BuildSnapInk(morph, attr);
+                if (madeStrokes.Count > 0)
+                {
+                    morphBox.AddStrokes(madeStrokes);
+                    committed = madeStrokes[0];
+                    _active?.Dirty.Add(page.Index);
+                    foreach (var s in madeStrokes) page.BeautifySettled.Add(s.Id);
+                    if (!_suppressUndo)
+                        Record(new UndoStep
+                        {
+                            Page = page.Index, LayerId = ActiveLayerId(page), Added = madeStrokes
+                        });
+                    InkProbe.Log($"SNAP selfdraw commit {morph.Kind} shape-strokes={madeStrokes.Count}");
+                }
+            }
+            catch (Exception ex)
+            {
+                InkProbe.Log($"SNAP selfdraw commit fail {ex.GetType().Name} {ex.Message}");
+                madeStrokes = null;
+                committed = null;
+            }
+        }
+        else if (page?.Ink is { } ink && page.Container is { } container && _freePts.Count > 0)
         {
             // 0.9.28：自绘引擎的 _freePts 本来就是页内坐标（预览也画在页面层），
             // 直接提交即可 —— 这是「写在哪就落在哪」的关键。
@@ -2046,10 +2986,34 @@ public sealed partial class MainWindow
             var toPage = live ? null : Viewport.TransformToVisual(ink);
 
             var pts = new List<InkPoint>(_freePts.Count + 1);
-            for (var i = 0; i < _freePts.Count; i++)
+            if (live && _freeKernelCenterline.Count > 0)
             {
-                var local = toPage is null ? _freePts[i] : toPage.TransformPoint(_freePts[i]);
-                pts.Add(new InkPoint(local, _freePressure[i]));
+                // 干墨直接用湿墨那一组内核中心线。钢笔、书法笔都把内核逐点宽度反算成
+                // InkPresenter 压力（Size 用各自最大宽度），成品线宽 = Size×(0.15+0.85p)/0.575
+                // 恰好等于内核宽度——收锋、横细竖粗、提按湿干同源，不再有固定椭圆盖章的串珠。
+                // 圆珠笔恒定截面给 0.5。
+                var penBaseWidth = Math.Max(1.0, _width * 2.0) * PenSizeScale(ToolKind.Pen);
+                var calligBaseWidth = CalligraphyLongAxis();
+                for (var i = 0; i < _freeKernelCenterline.Count; i++)
+                {
+                    var hasWidth = i < _freeKernelWidths.Count;
+                    var p = _freeToolKind == ToolKind.Pen && hasWidth
+                        ? KernelWidthToPressure(_freeKernelWidths[i], penBaseWidth)
+                        : _freeToolKind == ToolKind.Calligraphy && hasWidth
+                            ? KernelWidthToPressure(_freeKernelWidths[i], calligBaseWidth)
+                            : 0.5f;
+                    var c = _freeKernelCenterline[i];
+                    pts.Add(new InkPoint(new Point(c.X, c.Y), p));
+                }
+            }
+            else
+            {
+                var fixedPressure = live && _freeToolKind is ToolKind.Calligraphy or ToolKind.Ballpoint;
+                for (var i = 0; i < _freePts.Count; i++)
+                {
+                    var local = toPage is null ? _freePts[i] : toPage.TransformPoint(_freePts[i]);
+                    pts.Add(new InkPoint(local, fixedPressure ? 0.5f : _freePressure[i]));
+                }
             }
 
             // 只点了一下：补一个极近的点，否则构不出笔迹
@@ -2063,10 +3027,40 @@ public sealed partial class MainWindow
                 var attr = CurrentInkAttributes();
                 if (live)
                 {
-                    attr.IgnorePressure = false;
-                    attr.PenTip = PenTipShape.Circle;
-                    attr.PenTipTransform = System.Numerics.Matrix3x2.Identity;
-                    attr.FitToCurve = true;
+                    // 阶段 3：内核中心线已经平滑过，成品一律关掉系统曲线拟合，避免抬笔抖一下。
+                    attr.FitToCurve = false;
+                    if (_freeToolKind is ToolKind.Pen)
+                    {
+                        var baseWidth = Math.Max(1.0, _width * 2.0) * PenSizeScale(ToolKind.Pen);
+                        // 实测（--ink-width-calib）：干墨线宽 = Size × (0.15+0.85p) / 0.575。
+                        // 压力反算里已经乘过 0.575，这里再用 baseWidth/0.575 就除了两次，
+                        // 整笔会放大 1/0.575≈1.74 倍。Size 直接用 baseWidth 才与湿墨同宽。
+                        var renderSize = Math.Max(1.0, baseWidth);
+                        attr.Size = new Windows.Foundation.Size(renderSize, renderSize);
+                        attr.PenTip = PenTipShape.Circle;
+                        attr.PenTipTransform = System.Numerics.Matrix3x2.Identity;
+                        attr.IgnorePressure = false;
+                    }
+                    else if (_freeToolKind is ToolKind.Calligraphy)
+                    {
+                        // 圆笔尖 + 逐点压力，Size = 内核长轴。横细竖粗/收锋全部由内核宽度
+                        // 经压力反算表达（见 KernelWidthToPressure），不再用固定椭圆盖章——
+                        // 那种做法在密集采样点上反复盖章，收笔就堆成串珠墨团。
+                        var longAxis = CalligraphyLongAxis();
+                        var renderSize = Math.Max(1.0, longAxis);
+                        attr.Size = new Windows.Foundation.Size(renderSize, renderSize);
+                        attr.PenTip = PenTipShape.Circle;
+                        attr.PenTipTransform = System.Numerics.Matrix3x2.Identity;
+                        attr.IgnorePressure = false;
+                    }
+                    else if (_freeToolKind is ToolKind.Ballpoint)
+                    {
+                        var w = Math.Max(1.0, attr.Size.Width);
+                        attr.Size = new Windows.Foundation.Size(w, w);
+                        attr.PenTip = PenTipShape.Circle;
+                        attr.PenTipTransform = System.Numerics.Matrix3x2.Identity;
+                        attr.IgnorePressure = true;
+                    }
                 }
 
                 var builder = new InkStrokeBuilder();
@@ -2092,10 +3086,22 @@ public sealed partial class MainWindow
             }
         }
 
+        if (_freeLiveInk && _freeRenderCount > 0)
+        {
+            InkProbe.Log($"LIVE-INK perf tool={_freeToolKind} renders={_freeRenderCount} "
+                         + $"points={_freePts.Count} maxPts={_freeRenderMaxPoints} "
+                         + $"totalMs={_freeRenderTotalMs:F1} avgMs={_freeRenderTotalMs / _freeRenderCount:F3} "
+                         + $"maxMs={_freeRenderMaxMs:F3}");
+        }
+
         _freePts.Clear();
         _freePressure.Clear();
         ClearFreeSegs();
         EndRulerDraw();
+
+        // 按住即变的形状已经落纸：直接弹缩放框，不再排保底识别
+        if (morph is not null && madeStrokes is not null && page is not null)
+            ShowSnapHandles(page, morph, madeStrokes, page.Index, ActiveLayerId(page));
 
         // 摘笔后 StrokesCollected 不会来，下面这些收尾原本都挂那一帧
         if (live && committed is not null && page is not null && _active is { } session)
@@ -2105,13 +3111,14 @@ public sealed partial class MainWindow
                 AppendBlankPage(session);
 
             // 自动美化：延迟一小会儿再分析，连着写的时候不要每一笔都跑
-            ScheduleBeautify(page);
+            if (madeStrokes is null) ScheduleBeautify(page);
 
             // 一笔成型：摘笔后系统不会发 StrokesCollected，「松手 0.6 秒后
             // 认形状」这条保底路径要自己排一次，否则功能会整条静默失效。
-            if (AppSettings.SnapShapes && page.Container is { } snapBox)
+            // 1.2.7：按住即变已经提交形状了，这里绝不能再认一次。
+            if (madeStrokes is null && AppSettings.SnapShapes && page.Container is { } snapBox)
                 QueueSnapFallback(page, snapBox, committed, page.Index,
-                    ActiveLayerId(page));
+                    ActiveLayerId(page), requireHold: true);
 
             // 写到视口边缘就把纸推一段
             if (page.Ink is { } liveInk)
@@ -2252,6 +3259,7 @@ public sealed partial class MainWindow
 
         _freePts.Clear();
         _freePressure.Clear();
+        CancelSelfDrawMorph();
         ClearFreeSegs();
         _freePageTransform = null;
 
@@ -2378,6 +3386,21 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
+    /// 书法笔内核的长轴直径（竖画最大宽度）。内核宽度落在 [longAxis/aspect, longAxis]。
+    /// 湿墨几何、干墨 Size、压力反算三处必须共用这一个值，否则湿干宽度对不上。
+    /// </summary>
+    private double CalligraphyLongAxis()
+        => Math.Clamp(0.8 + _width * 2.3, 2.0, 24.0);
+
+    /// <summary>
+    /// 把内核逐点宽度反算成 InkPresenter 压力。实测干墨线宽 = Size×(0.15+0.85p)/0.575，
+    /// 以 baseWidth（该笔种的最大宽度）为 Size 时，本式让成品宽度恰好等于内核宽度。
+    /// 钢笔与书法笔共用：这样收锋、横细竖粗、提按都由内核唯一决定，湿干同源。
+    /// </summary>
+    private static float KernelWidthToPressure(double width, double baseWidth)
+        => (float)Math.Clamp((width * PenFixedWidthScale / baseWidth - 0.15) / 0.85, 0.02, 1.0);
+
+    /// <summary>
     /// 按「压力灵敏度 + 出墨速度」重写一笔的点串压力。
     ///
     /// <para>InkPresenter 的压感→线宽映射是 w = Size × (0.15 + 0.85 × p)，逐点压力会被
@@ -2488,8 +3511,9 @@ public sealed partial class MainWindow
 
         // 正常笔画一律做同样的收笔。别用「像不像字」去挑笔画：
         // 相邻两笔一个出锋一个不出，视觉上反而更乱。
-        // 太短的（点、顿笔）和太长的（长直线、大圈大框）都保持均匀。
-        var doTaper = taper && len > w * 4.0 && len < w * 60.0;
+        // 1.2.3：去掉了原来的 len < 60w 上限 —— 长横、长竖、长撇同样要出锋，
+        // 这才是 StarNote 那种「每一笔收尾都干净」的手感。只有点和极短顿笔不收。
+        var doTaper = taper && len > w * 3.0;
         var tipStart = doTaper
             ? Math.Max(0.0, len - Math.Min(len * 0.26, w * 14.0))
             : double.MaxValue;
@@ -2498,7 +3522,7 @@ public sealed partial class MainWindow
         // 笔锋大小 0~100 → 末端压力的硬下限。0.06 是安全线：
         // 再低就会被渲染器拉成 0.9.25 那种细针鼠尾。
         var strength = Math.Clamp(AppSettings.PenTaperStrength / 100.0, 0.0, 1.0);
-        var tipFloor = 0.30 - 0.24 * strength;
+        var tipFloor = HandwritingKernel.TaperFloorFor(strength);
 
         // 主体以 0.50 为中心：IgnorePressure=true 的湿墨正好也是固定压感 0.5，
         // 抬笔替换时整笔粗细逐像素对齐，不会再「跳」一下。
@@ -2917,8 +3941,10 @@ public sealed partial class MainWindow
                 if (_laserLive is not null && e.Pointer.PointerId == _laserLive.PointerId)
                     AppendLaserLivePoint(page, e.GetCurrentPoint(Viewport).Position);
 
-                // 0.9.6：真正的笔尖点串（按住不动变形状时的几何来源）
-                RecordLivePenPoint(page, e);
+                // 0.9.6：真正的笔尖点串（按住不动变形状时的几何来源）。
+                // 1.8.1：自绘期间 AppendFreehand→SnapSelfDrawPoint 已经记录同一笔尖，
+                // 不再在这里重复 GetCurrentPoint/坐标变换/入表（原路径每事件重复记 2–3 次）。
+                if (!ProgramInkTakeover) RecordLivePenPoint(page, e);
             }),
             handledEventsToo: true);
 
@@ -3026,13 +4052,9 @@ public sealed partial class MainWindow
                 HideSnapLiveOverlay();
             }
 
-            // 0.9.27：钢笔抬笔这一刻按「压力灵敏度 + 出墨速度 + 笔锋大小」重建笔迹。
-            // 钢笔主体粗细与写字时的湿墨完全一致，只有末尾渐细成笔锋。
-            // 只是换笔迹对象，不接管撤销、也不挡一笔成型：rest 仍是「一笔」时
-            // 下面的认形状照常跑。
-            // 0.9.29：只有钢笔走这条路。书法笔回到原样（见 FinishPenStrokes 的说明）。
-            if (rest.Count > 0 && _tool == ToolKind.Pen && page.Container is { } penBox)
-                FinishPenStrokes(penBox, ref rest, _tool);
+            // 1.2.13：钢笔不再抬笔重建。湿墨已经是系统原生压感的成品，抬笔再换一笔
+            // 就是两套渲染切换（抖一下 + 发滞）的来源，整条后处理关掉。
+            // FinishPenStrokes 函数保留给自检脚本，正常路径不再调用。
 
             // 一笔成型，两条路：
             //   1) 即时：这一笔是「按住不动」结束的，抬笔当场换形状；
@@ -3107,6 +4129,29 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// 1.7.0：标签关闭按钮的细线 ×。
+    /// 贴图版：浅色用靛蓝线、深色用浅靛蓝线；切换主题时由 RefreshThemeVisuals
+    /// 统一换源，避免在按钮内容里临时构造 Path 带来的 WinUI 合成崩溃。
+    /// </summary>
+    private static Image CreateChromeCloseImage()
+    {
+        return new Image
+        {
+            Source = ChromeCloseBitmap(),
+            Width = 10,
+            Height = 10,
+            Stretch = Stretch.Uniform,
+            Opacity = .7,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+    }
+
+    private static BitmapImage ChromeCloseBitmap() => new(new Uri(ThemeService.IsDark
+        ? "ms-appx:///Assets/ToolIcons/chrome_close_dark.png"
+        : "ms-appx:///Assets/ToolIcons/chrome_close.png"));
+
     private void AddTab(EditorSession session)
     {
         var title = new TextBlock
@@ -3118,6 +4163,7 @@ public sealed partial class MainWindow
             TextTrimming = TextTrimming.CharacterEllipsis
         };
 
+        var closeIcon = CreateChromeCloseImage();
         var close = new Button
         {
             Width = 24,
@@ -3125,13 +4171,7 @@ public sealed partial class MainWindow
             Padding = new Thickness(0),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
-            Content = new FontIcon
-            {
-                Glyph = "\uF36A",
-                FontSize = 12,
-                FontFamily = IconFace,
-                Foreground = Res("IconMuted")
-            },
+            Content = closeIcon,
             Tag = session
         };
         close.Click += CloseTab_Click;
@@ -3156,6 +4196,7 @@ public sealed partial class MainWindow
 
         session.Tab = tab;
         session.TitleText = title;
+        session.TabCloseImage = closeIcon;
         TabStrip.Children.Add(tab);
 
         UpdateTabChrome();
@@ -3413,7 +4454,8 @@ public sealed partial class MainWindow
             // 单靠模板的 Checked 状态改不了它的颜色，必须在这里显式换。
             if (session.TitleText is not null)
             {
-                session.TitleText.Foreground = Res(isActive ? "TextPrimary" : "TabIdleText");
+                // 1.4.0：选中标签用品牌紫文字 + 浅紫胶囊底（见 DocTab 样式）
+                session.TitleText.Foreground = Res(isActive ? "Accent" : "TabIdleText");
                 session.TitleText.FontWeight = isActive
                     ? Microsoft.UI.Text.FontWeights.SemiBold
                     : Microsoft.UI.Text.FontWeights.Normal;
@@ -3457,6 +4499,7 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(PageLabel, detail);
 
         UpdatePager();
+        UpdateEditorTagButton();
     }
 
     private async void CloseTab_Click(object sender, RoutedEventArgs e)
@@ -3468,6 +4511,10 @@ public sealed partial class MainWindow
     private async Task CloseSessionAsync(EditorSession session)
     {
         await SaveSessionAsync(session);
+
+        // 关笔记打点：本机时间线立刻记一份（不等 2 分钟去抖），误改错删随时找得回来
+        try { _ = TimelineService.Instance.SnapshotNowAsync("close", flush: false, onlyIfDirty: true); }
+        catch { }
 
         var index = _sessions.IndexOf(session);
         if (index < 0) return;
@@ -3657,19 +4704,17 @@ public sealed partial class MainWindow
         // 书法笔：圆头椭圆笔尖 + 旋转 +45°，走单独的方法构造（要旋转笔尖）
         ToolKind.Calligraphy => CalligraphyAttributes(),
 
-        // 钢笔：0.9.27 关键改动 —— 写字过程中的湿墨必须**恒定粗细**。
-        // IgnorePressure=true 让 InkPresenter 按固定压感 0.5 画，不再把 Surface Pen
-        // 的单帧压力尖峰、抬笔时压力骤降实时画出来（那就是「写字一直在跳」）。
-        // 抬笔后 FinishPenStrokes 重建的成品把 IgnorePressure 改回 false，
-        // 主体压力同样取 0.50，两者线宽逐像素对齐；只有收笔那一段渐细成笔锋。
+        // 钢笔：1.2.13 起彻底走系统墨迹的原生压感，不再有「湿墨恒定 → 抬笔重建」两套渲染。
+        // 写字当下就是成品：InkPresenter 按笔尖真实压力逐点画，抬笔不换笔迹、不抖一下。
+        // 压力灵敏度 0% 时退回恒定粗细（IgnorePressure=true，照顾怕手抖的用户），
+        // 其余值都交给系统原生压感 —— 这是「带压感就行」的直接实现。
         ToolKind.Pen => new InkDrawingAttributes
         {
             Color = PenColorForTheme,
-            Size = new Windows.Foundation.Size(_width * PenSizeScale(ToolKind.Pen),
-                                              _width * PenSizeScale(ToolKind.Pen)),
+            Size = new Windows.Foundation.Size(_width, _width),
             PenTip = PenTipShape.Circle,
             FitToCurve = true,
-            IgnorePressure = true,
+            IgnorePressure = false,
             IgnoreTilt = true
         },
 
@@ -3701,16 +4746,16 @@ public sealed partial class MainWindow
     {
         // 0.9.29：笔尖宽只跟粗细档走，不再乘出墨速度系数。
         var w = Math.Clamp(0.8 + _width * 0.6, 1.1, 30);
-        // 0.9.86：Inkodo 的 3×6 = 2:1，长轴 w、短轴 w/2。
-        var h = Math.Max(0.6, w * 0.5);
+        // 1.8.1：按手写内核的扁头方向模型，长轴水平（0°）→ 横画落在短轴（细）、竖画落在长轴（粗）。
+        // 旧的 +45° 会让横竖同宽，只剩对角线方向有粗细差；这是“书法笔像斜扁马克笔”的几何根因。
+        var h = Math.Max(0.6, w / HandwritingKernel.CalligraphyAspect);
 
         return new InkDrawingAttributes
         {
             Color = PenColorForTheme,
             Size = new Windows.Foundation.Size(w, h),
             PenTip = PenTipShape.Circle,
-            // 0.9.86：跟 Inkodo 一样 +45°（原来 -45° 是矩形扁头的斜切方向）
-            PenTipTransform = Matrix3x2.CreateRotation(MathF.PI / 4),
+            PenTipTransform = Matrix3x2.CreateRotation((float)HandwritingKernel.CalligraphyNibAngleRadians),
             FitToCurve = true,
             // 0.9.38：恒定粗细。别改回 false —— 改回去又变成「写字一直在跳」。
             IgnorePressure = true,
@@ -3757,7 +4802,8 @@ public sealed partial class MainWindow
     /// 原来默认档只有 8 像素，远看像一条细描边，没有「激光」的体量。
     /// 三档 2/4/8 → 6 / 8 / 16，最外圈总宽约 24 / 32 / 64 DIP。
     /// </summary>
-    private double LaserBaseWidth() => Math.Clamp(_width * 2.0, 6, 18);
+    // 1.8.6：旧公式最细 6 DIP（外晕总宽约24）过粗；改为2.4→18的更细响应曲线。
+    private double LaserBaseWidth() => Math.Clamp(1.2 + _width * 1.3, 2.4, 18);
 
     // ==================== 激光笔：按住期间的实时描线（0.9.13）====================
     //
@@ -3988,6 +5034,9 @@ public sealed partial class MainWindow
         try
         {
             var owner = _laserSubclassOwner;
+            if (owner is not null && (uMsg == WmPointerDown || uMsg == WmPointerUpdate))
+                owner.OnWin32PenPointer(wParam);
+
             if (uMsg == WmSetCursor && owner is not null && owner._laserCursorHide)
             {
                 SetCursor(IntPtr.Zero);
@@ -4283,40 +5332,64 @@ public sealed partial class MainWindow
     }
 
     /// <summary>工具栏「激光笔消失时间」按钮：弹出时长选择。</summary>
-    private void LaserTime_Click(object sender, RoutedEventArgs e)
+    private async void LaserTime_Click(object sender, RoutedEventArgs e)
     {
-        var flyout = new MenuFlyout();
-
+        // 1.8.4：激光时长从系统菜单改为「纸间浮笺」六格触控卡（选择即应用）。
+        var panel = new StackPanel { Spacing = 8, Width = 258 };
+        var grid = new Grid { RowSpacing = 6, ColumnSpacing = 6 };
+        for (var c = 0; c < 3; c++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+        for (var r = 0; r < 2; r++) grid.RowDefinitions.Add(new RowDefinition());
+        FocusDialog? dialog = null;
         (string Label, int Seconds)[] options =
         [
             ("1 秒", 1), ("2 秒", 2), ("3 秒", 3),
-            ("5 秒", 5), ("10 秒", 10), ("不自动消失", 0)
+            ("5 秒", 5), ("10 秒", 10), ("不消失", 0)
         ];
-
-        foreach (var (label, seconds) in options)
+        var buttons = new List<Button>();
+        void Refresh()
         {
-            var item = new MenuFlyoutItem
+            foreach (var b in buttons)
             {
-                Text = label,
-                MinHeight = 40,
-                Padding = new Thickness(12, 0, 24, 0)
+                var on = (int)b.Tag == LaserSeconds;
+                b.Background = on ? Res("AccentSoft") : Res("Surface");
+                b.BorderBrush = on ? Res("Accent") : Res("DialogBorder");
+                b.Foreground = on ? Res("AccentDeep") : Res("TextPrimary");
+            }
+        }
+        for (var i = 0; i < options.Length; i++)
+        {
+            var (label, seconds) = options[i];
+            var b = new Button
+            {
+                Content = label, Tag = seconds, Height = 38, Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                FontSize = 12
             };
-            item.Click += (_, _) =>
+            b.Click += (_, _) =>
             {
                 LaserSeconds = seconds;
-                AppSettings.SetLaserSeconds(seconds);   // 记住选择，重启还在
-
-                // 0 和 非 0 之间切换会改变笔的落点（激光层 ↔ 普通层），必须重新分配笔输入。
-                // 不重配的话：从「不自动消失」切回 3 秒，笔还往普通层写，笔迹就被当成永久内容保存了。
+                AppSettings.SetLaserSeconds(seconds);
                 ApplyPagePenInput();
                 SyncToolUi();
+                Refresh();
+                dialog?.Hide();
             };
-            flyout.Items.Add(item);
+            Grid.SetRow(b, i / 3); Grid.SetColumn(b, i % 3);
+            grid.Children.Add(b); buttons.Add(b);
         }
-
-        // Flyout 必须留强引用，否则方法返回后被 GC 回收，菜单弹不出来
-        _laserMenu = flyout;
-        ShowEditorFlyout(flyout, (FrameworkElement)sender);
+        Refresh();
+        panel.Children.Add(grid);
+        FocusDialog.SetAnchor((FrameworkElement)sender);
+        dialog = new FocusDialog
+        {
+            Title = "激光停留", CompactBadge = "选择即应用", QuickPanel = true,
+            Content = panel, XamlRoot = Root.XamlRoot, Anchor = (FrameworkElement)sender
+        };
+        StyleDialog(dialog);
+        await dialog.ShowAsync();
     }
 
     // ==================== 撤销 / 重做 ====================
@@ -4335,6 +5408,15 @@ public sealed partial class MainWindow
         public List<InkStroke> Added { get; init; } = [];
         public List<InkStroke> Removed { get; init; } = [];
 
+        /// <summary>
+        /// 按图层核销的笔迹（「清除本页墨迹」用）：图层 Id → 那一层被清掉的笔。
+        ///
+        /// <para>为什么不直接塞进 <see cref="Removed"/>：那条老路只带一个
+        /// <see cref="LayerId"/>，撤销时会把所有层的笔迹全倒进当前活动层。
+        /// 整页清墨迹是好几个层同时清空，必须各回各家。</para>
+        /// </summary>
+        public Dictionary<string, List<InkStroke>> RemovedByLayer { get; init; } = [];
+
         /// <summary>这一步新增的文字对象（美化）。撤销时移除。</summary>
         public List<TextObject> TextAdded { get; init; } = [];
 
@@ -4348,19 +5430,24 @@ public sealed partial class MainWindow
         public List<TapeChange> TapeChanges { get; init; } = [];
 
         /// <summary>
-        /// 这一步改过的空白书写区（0.9.46）：加空白 / 移除空白。
-        /// 一步只记「换之前」和「换之后」两套带子，撤销就是把它们对调。
+        /// 这一步改过的页面留白（1.1.0）：四边数值 + 留白区纸型。
+        /// 一步里可以带好几页（「应用于整本笔记」），撤销就是把它们换回去。
         /// </summary>
-        public List<BandChange> BandChanges { get; init; } = [];
+        public List<MarginChange> MarginChanges { get; init; } = [];
     }
 
     /// <summary>
-    /// 一次版面变更（空白书写区）。两套带子对调即可撤销，不需要记录每个元素挪了多少。
+    /// 一次留白变更（1.1.0）。只记「改之前」和「改之后」两套数值 ——
+    /// 内容偏移是按这两套数值算出来的，撤销时再算一次就回到原位。
     /// </summary>
-    private sealed class BandChange(List<PageBand> before, List<PageBand> after)
+    private sealed class MarginChange(int pageIndex, PageMargin before, string paperBefore,
+        PageMargin after, string paperAfter)
     {
-        public List<PageBand> Before { get; } = before.Select(b => b.Clone()).ToList();
-        public List<PageBand> After { get; } = after.Select(b => b.Clone()).ToList();
+        public int PageIndex { get; } = pageIndex;
+        public PageMargin Before { get; } = before.Clone();
+        public PageMargin After { get; } = after.Clone();
+        public string PaperBefore { get; } = paperBefore;
+        public string PaperAfter { get; } = paperAfter;
     }
 
     /// <summary>
@@ -4480,18 +5567,28 @@ public sealed partial class MainWindow
 
     private void ApplyUndoStep(UndoStep step, bool reverse)
     {
-        // 版面类步骤（加空白 / 移除空白）单独收掉：它会把整页内容按新映射挪一次，
+        // 版面类步骤（页面留白）单独收掉：它会把整页内容按新留白挪一次，
         // 和处理完再走笔迹的结果会打架，所以处理完直接返回。
-        if (step.BandChanges.Count > 0)
+        if (step.MarginChanges.Count > 0)
         {
-            if (PageOf(step.Page) is { } bandPage && _active is { } bandSession)
+            if (_active is { } marginSession)
             {
-                foreach (var change in step.BandChanges)
-                    ApplyBandLayout(bandPage, reverse ? change.After : change.Before,
-                                                  reverse ? change.Before : change.After);
+                foreach (var change in step.MarginChanges)
+                {
+                    if (change.PageIndex < 0 || change.PageIndex >= marginSession.Pages.Count) continue;
 
-                LayoutPages(bandSession);
+                    ApplyMarginToPage(
+                        marginSession.Pages[change.PageIndex],
+                        reverse ? change.Before : change.After,
+                        reverse ? change.PaperBefore : change.PaperAfter);
+                }
+
+                LayoutPages(marginSession);
                 _ = EnsurePageBitmapsAsync();
+
+                // 一步可能带好几页（整本应用），逐页标脏 —— 只标第一页的话，
+                // 撤销之后别的页的留白改动不会被写进存档
+                foreach (var change in step.MarginChanges) MarkDirty(change.PageIndex);
             }
 
             return;
@@ -4562,6 +5659,34 @@ public sealed partial class MainWindow
             }
 
             RenderTexts(page);
+        }
+
+        // 整页清墨迹（清除本页墨迹）：一层一层各回各家。
+        // 不能借用下面 Removed 那条路 —— 它只有一个 LayerId，会把好几层的笔全倒进当前层。
+        if (step.RemovedByLayer.Count > 0)
+        {
+            foreach (var layerId in step.RemovedByLayer.Keys.ToArray())
+            {
+                if (LayerContainerOf(step.Page, layerId) is not { } layerBox) continue;
+
+                var strokes = step.RemovedByLayer[layerId];
+
+                if (reverse)
+                {
+                    // 同 Removed 那条路：被 Clear() 摘掉的 InkStroke 已经和容器脱钩，
+                    // 直接 AddStrokes 回去是静默失败，只能按几何重建；
+                    // 重建出来的是新对象，必须写回 step，否则重做时删的是一批死引用。
+                    var rebuilt = new List<InkStroke>(strokes.Count);
+                    foreach (var stroke in strokes)
+                        if (RebuildStroke(stroke) is { } one) rebuilt.Add(one);
+
+                    layerBox.AddStrokes(rebuilt);
+                    step.RemovedByLayer[layerId] = rebuilt;
+
+                    InkProbe.Log($"UNDO clearink layer={layerId} want={strokes.Count} ok={rebuilt.Count}");
+                }
+                else RemoveStrokes(layerBox, strokes);
+            }
         }
 
         var container = LayerContainerOf(step.Page, step.LayerId);

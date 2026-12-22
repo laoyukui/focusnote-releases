@@ -27,20 +27,24 @@ internal static class CoursewareInk
 (function () {
   "use strict";
 
-  var VER = 5;
+  var VER = 9;
   if (window.__fnInk && window.__fnInk.__ver === VER) {
     try { window.__fnInk.sync(); } catch (e) {}
     return;
   }
 
   var S = {
-    pen: true,          // true = 笔模式（canvas 吃指针）；false = 手模式（指针交给网页）
+    pen: false,         // true = 允许书写（仅手写笔能落笔）；false = 不书写（光标/指针完全是网页的）
     eraser: false,
     color: "#E23B3B",
     width: 3,           // 基础笔宽，CSS 像素
+    eraserWidth: 32,    // 橡皮直径，CSS 像素；和笔宽分开存，切换工具不串档
     full: false,        // 是否处于全屏播放
     strokes: [],
     cur: null,
+    activePenId: null,  // 正在书写的那支笔的 pointerId；笔落下时记，抬起时清
+    touchSaved: null,   // 书写期间临时关掉网页的 touch-action（防笔迹变滚页），抬笔恢复
+    panTimer: null,     // 抬笔事件万一丢失时的兜底：一段时间没笔活动就恢复 touch-action
     canvas: null,
     ctx: null,
     bar: null,
@@ -49,6 +53,10 @@ internal static class CoursewareInk
     h: 0,
     btns: {}
   };
+
+  // 全屏浮动条上的橡皮大小按钮就在这三档之间循环；播放条上的圆点用同一组值
+  var ERASER_SIZES = [20, 32, 56];
+  var ERASER_NAMES = ["细", "中", "粗"];
 
   function post(msg) {
     try { window.chrome.webview.postMessage(JSON.stringify(msg)); } catch (e) { }
@@ -68,10 +76,17 @@ internal static class CoursewareInk
     var c = document.createElement("canvas");
     c.id = "__fn_ink";
     c.setAttribute("aria-hidden", "true");
-    // 内联样式而不是样式表：课件的 CSS 再狠也盖不住它，也不会被页面的 * 选择器打乱
+    // 内联样式而不是样式表：课件的 CSS 再狠也盖不住它，也不会被页面的 * 选择器打乱。
+    // pointer-events:none —— 画布只负责「显示」笔迹，绝不拦截指针：
+    //   · 鼠标：光标始终是网页给的样式（箭头 / 链接手型），按钮、进度条照常点；
+    //   · 手指：点按、滑动、缩放全部交给网页，滚动翻页不受影响；
+    //   · 手写笔：由 window 捕获阶段的 onDown 按 pointerType==="pen" 单独接管落笔。
+    // 光标不再强制 crosshair —— 写不写字，鼠标看到的一直是它自己的样式。
+    // touch-action 用 pinch-zoom 而不是 none：画布本身 pointer-events:none 不参与命中，
+    // 这行主要兜住极端情况——即便它参与了，也只拦单指平移、放行双指捏合缩放。
     c.style.cssText = "all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;" +
       "margin:0;padding:0;border:0;background:transparent;z-index:2147483000;" +
-      "touch-action:none;-ms-touch-action:none;cursor:crosshair;pointer-events:auto;";
+      "pointer-events:none;touch-action:pinch-zoom;";
     var host = document.body || document.documentElement;
     host.appendChild(c);
     return c;
@@ -168,29 +183,85 @@ internal static class CoursewareInk
     return true;
   }
 
+  // ---- 书写期间临时关掉网页的「单指平移」，但保留双指捏合缩放 ----
+  // canvas 是 pointer-events:none，笔的落点其实是网页元素；网页 touch-action:auto
+  // 会让 Chromium 把笔的拖动判成「滚页面」，发 pointercancel 把笔画掐断（只留起笔一点）。
+  // 笔按下时把根元素的 touch-action 暂改成 pinch-zoom：禁用单指平移（笔迹不滚页），
+  // 同时放行双指捏合（书写时也能双指放大课件）。抬笔立刻还原网页原值。
+  function suspendPagePan() {
+    if (!S.touchSaved) {
+      S.touchSaved = [];
+      var els = [document.documentElement, document.body];
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!el || !el.style) continue;
+        try {
+          S.touchSaved.push({ el: el, v: el.style.touchAction || "" });
+          el.style.touchAction = "pinch-zoom";
+        } catch (err) { }
+      }
+    }
+    // 每次笔活动都续期；笔拿开 / hover 停止后自动还原。
+    // touch-action 必须赶在 pointerdown 之前设好才拦得住手势 —— 所以靠 hover 提前布防，
+    // 这里只管续期，真正的落笔已经落在“none”的保护里了。
+    kickPanTimer();
+  }
+
+  function resumePagePan() {
+    if (S.panTimer) { clearTimeout(S.panTimer); S.panTimer = null; }
+    var saved = S.touchSaved;
+    S.touchSaved = null;
+    if (!saved) return;
+    for (var i = 0; i < saved.length; i++) {
+      try { saved[i].el.style.touchAction = saved[i].v; } catch (err) { }
+    }
+  }
+
+  function kickPanTimer() {
+    if (S.panTimer) clearTimeout(S.panTimer);
+    // 笔抬离屏幕后 hover 就没了，600ms 足够短，手指放下时 touch-action 基本已还原；
+    // 又不会短到在这一笔的 move 间隙误还原（move 每次都会续期）。
+    S.panTimer = setTimeout(resumePagePan, 600);
+  }
+
+  // 只有「正在书写」这一件事才拦事件，而且拦的必须是手写笔（pen）。
+  // 鼠标 / 手指在 canvas 上是穿透的（canvas pointer-events:none），它们的
+  // pointer 事件根本不会进到这里的落笔流程；这里再判一次是为了兜住任何
+  // 被捕获阶段送进来的杂事件，绝不让非笔指针画出墨迹。
+  function isPenWriting(e) {
+    return S.pen && S.cur !== null && e.pointerType === "pen" && e.pointerId === S.activePenId;
+  }
+
   function onDown(e) {
+    // 书写没开 → 一律放行；只认手写笔；鼠标左键以外 / 手指一律不落笔。
     if (!S.pen) return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType !== "pen") return;
+    // 落在浮动工具条上的笔点击要放行给按钮（上一页 / 退出全屏等），不能在按钮上落笔。
+    if (S.bar && e.target && (e.target === S.bar || S.bar.contains(e.target))) return;
     if (S.cur) return;
     e.preventDefault();
     e.stopPropagation();
+    S.activePenId = e.pointerId;
     try { S.canvas.setPointerCapture(e.pointerId); } catch (err) { }
+    // 笔已落下：关掉网页平移手势，否则一拖动页面就滚、笔画被 pointercancel 掐断
+    suspendPagePan();
 
     // 记下这一下：如果只是「轻点」没拖动，就当成用户想点页面上的东西，
     // 抬手时把它穿透给下面的元素（课件里的视频播放键、按钮全靠这个才点得动）
     S.tap = { x: e.clientX, y: e.clientY, t: Date.now(), moved: false };
 
     // drawn = 已经画到第几段（0 表示只落了起笔那个点）
-    var st = { c: S.color, e: S.eraser, w: S.eraser ? 26 : S.width, pts: [], drawn: 0 };
+    var st = { c: S.color, e: S.eraser, w: S.eraser ? S.eraserWidth : S.width, pts: [], drawn: 0 };
     pushPoint(st, e);
     S.cur = st;
     strokeDot(S.ctx, st, st.pts[0]);
   }
 
   function onMove(e) {
-    if (!S.cur) return;
+    if (!isPenWriting(e)) return;
     e.preventDefault();
     e.stopPropagation();
+    kickPanTimer();   // 还在写，续期兜底定时器
 
     // 动了就不算轻点：4px 以内还是点击（笔抖 / 鼠标手抖都常见）
     if (S.tap) {
@@ -217,16 +288,18 @@ internal static class CoursewareInk
   }
 
   function onUp(e) {
-    if (!S.cur) return;
+    if (!isPenWriting(e)) return;
     e.preventDefault();
     e.stopPropagation();
     try { S.canvas.releasePointerCapture(e.pointerId); } catch (err) { }
+    resumePagePan();   // 抬笔：网页手势立刻还原，手指又能滚动
 
     var tap = S.tap;
     S.tap = null;
 
     var st = S.cur;
     S.cur = null;
+    S.activePenId = null;
 
     // 轻点（没拖、时间也短）= 想点页面上的东西，不是想画：
     // 这一笔不进 strokes，重画一次把落笔那个点擦掉，再把点击交给下面的元素。
@@ -234,13 +307,13 @@ internal static class CoursewareInk
       redraw();
       setBarState();
       clickThrough(e.clientX, e.clientY);
-      post({ t: "state", pen: S.pen, eraser: S.eraser, canUndo: S.strokes.length > 0 });
+      post({ t: "state", pen: S.pen, eraser: S.eraser, eraserWidth: S.eraserWidth, canUndo: S.strokes.length > 0 });
       return;
     }
 
     if (st.pts.length) S.strokes.push(st);
     setBarState();
-    post({ t: "state", pen: S.pen, eraser: S.eraser, canUndo: S.strokes.length > 0 });
+    post({ t: "state", pen: S.pen, eraser: S.eraser, eraserWidth: S.eraserWidth, canUndo: S.strokes.length > 0 });
   }
 
   /**
@@ -301,14 +374,28 @@ internal static class CoursewareInk
   }
 
   function bindCanvas(c) {
-    c.addEventListener("pointerdown", onDown, true);
-    c.addEventListener("pointermove", onMove, true);
-    c.addEventListener("pointerup", onUp, true);
-    c.addEventListener("pointercancel", onUp, true);
-    c.addEventListener("contextmenu", function (e) { if (S.pen) e.preventDefault(); }, true);
-    // 滚轮**不要碰**：canvas 自己是 fixed 的、不滚动，浏览器会顺着祖先找到
-    // body/html 去滚，课件里「滚轮翻屏」的逻辑也照常收到事件。
-    // 早先这里加过 stopPropagation，结果笔模式下滚轮彻底失效。
+    // 事件挂在 window 的捕获阶段，而不是 canvas 自己身上：
+    //   canvas 是 pointer-events:none，压根收不到指针事件，挂它身上等于没挂。
+    //   挂 window 捕获则三种指针都会先经过这里 —— onDown / onMove / onUp 只拦
+    //   「书写中的手写笔」，其余一律放行，网页照常点按钮、手指照常滑页面。
+    // 手写笔一进屏幕（hover，此时 buttons=0）就提前把 touch-action 关掉。
+    // 等真正 pointerdown 时手势判定读到的已经是 none，笔势就不会被当成滚页。
+    // 鼠标不触发这段（pointerType=mouse 直接放行）。
+    window.addEventListener("pointermove", function (e) {
+      if (!S.pen || e.pointerType !== "pen" || e.buttons !== 0) return;
+      if (S.cur) return;                 // 正在写就交给 onMove 续期
+      suspendPagePan();
+    }, true);
+
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    window.addEventListener("contextmenu", function (e) {
+      // 只有真的在落笔时才屏蔽右键菜单，免得把网页自己的右键菜单也一起禁掉
+      if (S.cur && e.pointerType === "pen") e.preventDefault();
+    }, true);
+    // 滚轮**不要碰**：让浏览器顺着祖先滚 body/html，课件「滚轮翻屏」也照常收到。
   }
 
   // ==================== 全屏浮动工具条 ====================
@@ -348,6 +435,7 @@ internal static class CoursewareInk
     S.btns.next = mkButton("下一页 ›", "next");
     S.btns.pen = mkButton("笔", "pen");
     S.btns.eraser = mkButton("橡皮", "eraser");
+    S.btns.eraserSize = mkButton("橡皮大小", "eraserSize");
     S.btns.undo = mkButton("撤销", "undo");
     S.btns.clear = mkButton("清空", "clear");
     S.btns.exit = mkButton("退出全屏", "exit");
@@ -356,6 +444,7 @@ internal static class CoursewareInk
     bar.appendChild(S.btns.next);
     bar.appendChild(S.btns.pen);
     bar.appendChild(S.btns.eraser);
+    bar.appendChild(S.btns.eraserSize);
     bar.appendChild(S.btns.undo);
     bar.appendChild(S.btns.clear);
     bar.appendChild(S.btns.exit);
@@ -372,6 +461,18 @@ internal static class CoursewareInk
     var on = "rgba(255,255,255,0.18)";
     setBg(S.btns.pen, (S.pen && !S.eraser) ? on : "transparent");
     setBg(S.btns.eraser, S.eraser ? "rgba(232,57,75,0.55)" : "transparent");
+
+    // 橡皮大小只在橡皮模式下露出来；显示离当前直径最近的那档
+    if (S.btns.eraserSize) {
+      S.btns.eraserSize.style.display = S.eraser ? "" : "none";
+      var nearest = 0, best = Infinity;
+      for (var i = 0; i < ERASER_SIZES.length; i++) {
+        var diff = Math.abs(ERASER_SIZES[i] - S.eraserWidth);
+        if (diff < best) { best = diff; nearest = i; }
+      }
+      S.btns.eraserSize.textContent = "橡皮 " + ERASER_NAMES[nearest];
+    }
+
     var canUndo = S.strokes.length > 0 || !!S.cur;
     setBg(S.btns.undo, "transparent");
     if (S.btns.undo) S.btns.undo.style.opacity = canUndo ? "1" : "0.42";
@@ -390,6 +491,14 @@ internal static class CoursewareInk
     else if (action === "next") { pageStep(1); }
     else if (action === "pen") { api.pen(!S.pen || S.eraser); }
     else if (action === "eraser") { api.eraser(!S.eraser); }
+    else if (action === "eraserSize") {
+      var now = 0;
+      for (var i = 0; i < ERASER_SIZES.length; i++)
+        if (ERASER_SIZES[i] === S.eraserWidth) now = i;
+      api.eraserWidth(ERASER_SIZES[(now + 1) % ERASER_SIZES.length]);
+      post({ t: "state", pen: S.pen, eraser: S.eraser, eraserWidth: S.eraserWidth,
+             canUndo: S.strokes.length > 0 });
+    }
     else if (action === "undo") { api.undo(); }
     else if (action === "clear") { api.clear(); }
     else if (action === "exit") { post({ t: "exit" }); }
@@ -524,10 +633,18 @@ internal static class CoursewareInk
     pen: function (v) {
       S.pen = !!v;
       if (S.pen) S.eraser = false;
-      if (S.canvas) {
-        S.canvas.style.pointerEvents = S.pen ? "auto" : "none";
-        S.canvas.style.cursor = S.eraser ? "cell" : "crosshair";
+      // 切到「不书写」时若正好有一笔按着没抬，把半截笔收掉，
+      // 否则 S.cur 会一直占着位，下次再开书写第一笔落不下去。
+      if (!S.pen && S.cur) {
+        S.cur = null;
+        S.activePenId = null;
+        S.tap = null;
+        resumePagePan();
+        redraw();
       }
+      // 不碰 canvas 的 pointer-events / cursor：
+      //   画布恒 pointer-events:none，光标永远是网页给的鼠标样式。
+      //   是否书写只由 onDown 里的 pointerType==="pen" 决定。
       setBarState();
       return S.pen;
     },
@@ -535,10 +652,6 @@ internal static class CoursewareInk
     eraser: function (v) {
       S.eraser = !!v;
       if (S.eraser) S.pen = true;
-      if (S.canvas) {
-        S.canvas.style.pointerEvents = "auto";
-        S.canvas.style.cursor = S.eraser ? "cell" : "crosshair";
-      }
       setBarState();
       return S.eraser;
     },
@@ -555,12 +668,20 @@ internal static class CoursewareInk
       return S.width;
     },
 
+    // 橡皮直径单独一条通道：笔换档不能把橡皮大小带走
+    eraserWidth: function (w) {
+      var n = Number(w);
+      if (isFinite(n) && n > 0) S.eraserWidth = n;
+      setBarState();
+      return S.eraserWidth;
+    },
+
     undo: function () {
       if (S.cur) { S.cur = null; }
       else if (S.strokes.length) { S.strokes.pop(); }
       redraw();
       setBarState();
-      post({ t: "state", pen: S.pen, eraser: S.eraser, canUndo: S.strokes.length > 0 });
+      post({ t: "state", pen: S.pen, eraser: S.eraser, eraserWidth: S.eraserWidth, canUndo: S.strokes.length > 0 });
     },
 
     clear: function () {
@@ -568,7 +689,7 @@ internal static class CoursewareInk
       S.strokes = [];
       redraw();
       setBarState();
-      post({ t: "state", pen: S.pen, eraser: S.eraser, canUndo: false });
+      post({ t: "state", pen: S.pen, eraser: S.eraser, eraserWidth: S.eraserWidth, canUndo: false });
     },
 
     full: function (v) {

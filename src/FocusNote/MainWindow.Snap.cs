@@ -14,8 +14,10 @@ using InkPresenter = Microsoft.UI.Xaml.Controls.InkPresenter;
 namespace FocusNote;
 
 /// <summary>
-/// 一笔成型：书法笔 / 圆珠笔写完**停住不动**一会儿，抬笔时把这一笔变成标准形状
-/// （直线、圆/椭圆、矩形、三角形），变形后还能拖四角改大小。
+/// 一笔成型：三种笔写完**停住不动**一会儿就当场变成标准形状（直线、圆/椭圆、
+/// 矩形、三角形），不用等抬笔；变形后还能拖四角改大小。
+/// 1.2.7：钢笔走自绘预览直接换轮廓；书法笔/圆珠笔靠 StrokeContinued 的
+/// GetIntermediatePoints().Count 判停顿（心跳不计为移动），确认后提前提交湿墨。
 ///
 /// <para>
 /// ---- 为什么停顿时这么判（两个通道都实测过，别改回去）----
@@ -24,7 +26,8 @@ namespace FocusNote;
 /// <para>
 /// 1. <b>湿笔迹读不到</b>：笔没抬起来时，<c>StrokeContainer</c> 里一笔都没有
 ///    （<c>tools/hold_probe.py</c> 实测：抬手前 HOLDPROBE 一直 strokes=0）。
-///    所以「边画边看形状」这件事在本平台上做不到，变形只能发生在抬笔那一刻。
+///    1.2.7 起不再因此放弃：钢笔走自绘引擎，预览本来就是自己画的，按住确认后
+///    直接换成理想轮廓；书法笔/圆珠笔则在确认时瞬时摘笔让系统交出湿墨再替换。
 /// </para>
 ///
 /// <para>
@@ -52,6 +55,12 @@ public sealed partial class MainWindow
     /// <summary>按住不动多久算「确认要变形状」。</summary>
     private const int SnapHoldMs = 600;
 
+    /// <summary>
+    /// 按住判定时容忍的轻微抖动（页面 DIP）。手写笔停在玻璃上时坐标仍会有几像素抖动；
+    /// 以前 0.8 DIP 的移动门槛会被它反复刷新，导致按住再久也凑不满停顿。
+    /// </summary>
+    private const double SnapHoldSlop = 6.0;
+
     /// <summary>松手后多久没有新笔才算「确认」，保底路径用（毫秒）。</summary>
     private const int SnapWaitMs = 600;
 
@@ -64,6 +73,28 @@ public sealed partial class MainWindow
     /// 心跳不改坐标 → 免疫。这是按住当下能变形的关键。
     /// </summary>
     private long _snapPenLastMoveAt;
+    private Point _snapHoldAnchor;
+    private bool _snapHoldAnchorSet;
+
+    /// <summary>
+    /// 1.2.7：书法笔 / 圆珠笔走系统湿墨，真机笔按住时每 5ms 送一次「心跳」
+    /// StrokeContinued，eventGap 永远是 0；而 CurrentPoint / GetIntermediatePoints()[0]
+    /// 在 WinUI3 桌面又抛 0x80004021，三条坐标通道全废（见 18:41 的 ink.log：
+    /// cont=443 / penPts=0 / cursorPts=1）。唯一还活着的是 GetIntermediatePoints().Count：
+    /// 笔停住时恒为 1，笔在动时才 >1。用它当「笔还在动」的代理时钟。
+    /// </summary>
+    private long _snapLastMidMoveAt;
+    private int _snapLastMidCount;
+    private const int SnapMidMoveCount = 3;
+
+    /// <summary>这一笔有没有真的读到过 Count>1（没读到就不敢用 mid 判据，防误变）。</summary>
+    private bool _snapMidSignalUsable;
+
+    /// <summary>平台连 Count 都不给读时，整笔别再每 5ms 抛一次异常。</summary>
+    private bool _snapMidReadFailed;
+
+    /// <summary>mid 判据没有坐标佐证，门槛比真实笔尖通道更严一点，防慢写被误判成停顿。</summary>
+    private const int SnapMidHoldMs = 900;
 
     /// <summary>缩放框放着不动多久自动消失。</summary>
     private const int SnapHandleIdleMs = 6000;
@@ -114,6 +145,9 @@ public sealed partial class MainWindow
     // 抬笔瞬间由 TrySnapStroke 换成真笔迹并同帧撤掉覆盖。
     private readonly List<long> _liveStrokeStarts = [];
     private readonly List<Point> _livePenPts = [];
+    // 1.2.3：一笔之内只算一次视口→页内变换。原来每个 PointerMoved 都要
+    // TransformToVisual 遍历一次可视化树，和自绘引擎每点重算坐标一样是发滞主因。
+    private Microsoft.UI.Xaml.Media.GeneralTransform? _snapPenTransform;
     // 0.9.7：墨水线程 StrokeContinued 的 GetIntermediatePoints() 里带笔尖坐标。
     // 真机笔尖不走 XAML 指针、也不带动系统光标，这是唯一还活着的实时坐标通道。
     private readonly List<Point> _inkThreadPts = [];
@@ -123,6 +157,14 @@ public sealed partial class MainWindow
     private Canvas? _liveOverlayHost;
     private PageView? _liveOverlayPage;
     private SnapShape? _liveOverlayShape;
+
+    // ---- 1.2.7：钢笔自绘引擎「按住即变」----
+    // 自绘预览本来就是程序自己画的，不需要纸色遮盖 / 强制提交湿墨：
+    // 按住确认后把预览 Path 换成理想轮廓，抬笔直接提交这个形状。
+    private SnapShape? _selfDrawMorphShape;
+    private PageView? _selfDrawMorphPage;
+    private Point _selfDrawMorphAnchor;
+    private Microsoft.UI.Xaml.Shapes.Polyline? _selfDrawMorphLine;
 
     // ---- 0.9.7：拿不到实时坐标时，让系统提前把这一笔交出来 ----
     private bool _snapForceCommit;
@@ -139,6 +181,15 @@ public sealed partial class MainWindow
     private Polygon? _snapPreview;
     private readonly Canvas?[] _snapDots = new Canvas?[4];
     private readonly Ellipse?[] _snapDotVisuals = new Ellipse?[4];
+    private readonly TextBlock?[] _snapAngleLabels = new TextBlock?[3];
+    private Canvas? _snapAngleLayer;
+    private Canvas? _snapRotateHost;
+    private Ellipse? _snapRotateVisual;
+    private Line? _snapRotateLine;
+    private Border? _snapToolBar;
+    private TextBlock? _snapToolLabel;
+    private FontIcon? _snapRotateGlyph;
+    private bool _snapBarPressed;
     private DispatcherTimer? _snapIdleTimer;
     private bool _snapDrag;
     private int _snapDragCorner;
@@ -156,6 +207,25 @@ public sealed partial class MainWindow
     // ---- 直线端点拖动（对齐参考样：直线只有两个端点圆圈，拖端点改长度角度）----
     private bool _snapLineMode;
     private Point _snapDragLinePoint;
+
+    // ---- 三角形顶点拖动 / 矩形拖角 / 三角形、矩形旋转 ----
+    private bool _snapVertexMode;
+    private bool _snapRotateMode;
+    private Point _snapDragTargetPoint;
+    private double _snapRotateStartAngle;
+    private Point _snapRotateCenter;
+    private double _snapDragRotateDelta;
+    private int _snapRotateMoves;
+
+    // ---- 1.2.11：直线调整时的虚线辅助线 ----
+    // 拖端点时若接近水平 / 竖直 / 与页面另一条直线垂直，就把端点吸附到精确对齐，
+    // 并画一条虚线 + 文字标签告诉用户「现在是水平 / 竖直 / 垂直」。
+    private const double SnapGuideTolDeg = 7.0;   // 角度容差：7° 内认为对齐
+    private Canvas? _snapGuideLayer;
+    private readonly List<Line> _snapGuideLines = [];
+    private TextBlock? _snapGuideLabel;
+    // 按下端点手柄时一次性收集页面上其它直线（排除正在调的这一笔），拖动时只读不查墨迹。
+    private readonly List<(Point A, Point B)> _snapRefLines = [];
 
     /// <summary>当前状态够不够格变形：开关开着、工具是三支笔、没在接管、没在自检。</summary>
     private bool SnapArmed =>
@@ -188,6 +258,7 @@ public sealed partial class MainWindow
         input.StrokeEnded += (_, _) => SnapStrokeEnded();
         input.StrokeCanceled += (_, _) => SnapStrokeCanceled();
 
+
         // 0.9.7：停顿定时器必须在 **UI 线程** 创建，而且建好就常驻，别在落笔回调里 Start/Stop。
         // 真机日志（0.9.6）里每一笔都有 "SNAP started"，却一条 "SNAP hold-confirm" 都没有，
         // 最后全靠松手 0.6 秒后的保底路径变形 —— 用户看到的就是「还是松手后才变」。
@@ -209,6 +280,8 @@ public sealed partial class MainWindow
     private void SnapStrokeStarted(PageView page)
     {
         _snapStrokePage = page;
+        try { InkProbe.Log($"SNAP container-start={page.Container?.GetStrokes().Count}"); }
+        catch { }
         // 新的一笔：墨水线程点串在这里清（真机笔不产生 XAML PointerPressed，
         // 不能指望 Ink.cs 那边的 ResetLivePenPoints 被调到）
         lock (_inkThreadLock) _inkThreadPts.Clear();
@@ -222,6 +295,11 @@ public sealed partial class MainWindow
         _snapLastPointAt = Environment.TickCount64;
         _snapStrokeStartAt = _snapLastPointAt;
         _snapPenLastMoveAt = Environment.TickCount64;
+        _snapHoldAnchorSet = false;
+        _snapLastMidMoveAt = _snapPenLastMoveAt;
+        _snapLastMidCount = 0;
+        _snapMidSignalUsable = false;
+        _snapMidReadFailed = false;
         _liveTried = false;
         _liveStrokeStarts.Add(Environment.TickCount64);
 
@@ -244,6 +322,36 @@ public sealed partial class MainWindow
         timer.Tick += (_, _) => SnapHoldTick();
         return timer;
     }
+
+    /// <summary>按可靠性优先级挑一条「最后真的动了」的通道，供停顿判定和重新起笔判断共用。</summary>
+    private long SnapHoldGap(long now, long eventGap, out string source)
+    {
+        if (_livePenPts.Count >= 4)
+        {
+            source = "pen";
+            return now - _snapPenLastMoveAt;
+        }
+
+        if (CursorPointCount() >= 8)
+        {
+            source = "cursor";
+            return now - Interlocked.Read(ref _cursorLastMoveAt);
+        }
+
+        if (_snapMidSignalUsable)
+        {
+            source = "mid";
+            return now - _snapLastMidMoveAt;
+        }
+
+        // 连 Count 都读不到才退回事件间隔。此时真机仍然只能靠保底路径，
+        // 但至少不会把正在写的字误判成图形。
+        source = "event";
+        return eventGap;
+    }
+
+    private static int SnapHoldThresholdMs(string source)
+        => source == "mid" ? SnapMidHoldMs : SnapHoldMs;
 
     private void SnapStrokeContinued(Windows.UI.Core.PointerEventArgs e)
     {
@@ -298,16 +406,45 @@ public sealed partial class MainWindow
             }
         }
 
+        // 1.2.7：真机笔按住不动时 StrokeContinued 照常每秒来 200 次心跳，但
+        // GetIntermediatePoints().Count 只有 1；笔真的在动时才 >1。这是唯一
+        // 还能拿到的「笔有没有动」信号，专门给书法笔/圆珠笔的系统湿墨路用。
+        if (!_snapMidReadFailed)
+        {
+            try
+            {
+                var mid = e.GetIntermediatePoints();
+                _snapLastMidCount = mid?.Count ?? 0;
+                if (mid is not null)
+                {
+                    _snapMidSignalUsable = true;
+                    if (mid.Count >= SnapMidMoveCount)
+                        _snapLastMidMoveAt = now;
+                }
+            }
+            catch
+            {
+                // 读不到 Count 就退回老的 eventGap 判据，不引入新的误变风险
+                _snapMidReadFailed = true;
+                _snapMidSignalUsable = false;
+            }
+        }
+
+        var moveGap = SnapHoldGap(now, gap, out var moveSource);
+        var holdMs = SnapHoldThresholdMs(moveSource);
+
         // 停了很久又动起来 = 上一段已经认过了，这一段重新给机会
-        if (gap > SnapHoldMs) _liveTried = false;
+        if (moveGap > holdMs) _liveTried = false;
 
         // ⚠️ 抬手那一下系统往往还会补一个点（实测：按住 1.2 秒后，抬笔前 156ms 又来一个
         // StrokeContinued）。如果见到新点就无条件作废确认，「按住不动 → 松手」永远变不成。
         // 所以只有「间隔很短的新点」才算真的重新起笔；停顿之后那一个补点不算。
-        if (_snapHoldConfirmed && gap < SnapHoldMs / 2)
+        // 1.2.7：心跳不算新点，必须用 mid 信号判，否则确认后立刻被心跳清掉。
+        if (_snapHoldConfirmed && moveGap < holdMs / 2)
         {
             _snapHoldConfirmed = false;
-            HideSnapLiveOverlay();   // 笔又动起来了：刚才认的形状覆盖作废
+            CancelSelfDrawMorph();   // 自绘预览：笔又动了，恢复手绘线
+            HideSnapLiveOverlay();   // 系统湿墨：刚才认的形状覆盖作废
         }
     }
 
@@ -341,6 +478,7 @@ public sealed partial class MainWindow
         // 0.9.7：常驻定时器不 Stop；XAML 覆盖层由 UI 线程的 tick 收尾，
         // 这里（墨水线程回调）一个 UI 元素都不碰。强制提交的还笔由 250ms 安全网负责。
         StopCursorPoll();
+        CancelSelfDrawMorph();
         EndSelfDraw();
     }
 
@@ -373,8 +511,10 @@ public sealed partial class MainWindow
         // 真机试完发 ink.log 就能一眼看出：哪个通道有点、gap 有没有涨到 600ms、到底卡在哪。
         if (_snapDiagHoldTicks % 11 == 0)
             InkProbe.Log($"SNAP hold-tick ev={eventGap} pen={penGap} cur={cursorGap} "
+                         + $"mid={now - _snapLastMidMoveAt} midOk={_snapMidSignalUsable} "
+                         + $"midCnt={_snapLastMidCount} "
                          + $"penPts={_livePenPts.Count} curPts={cursorPts} "
-                         + $"cont={_snapDiagContinued} gapUsed-now={(_livePenPts.Count >= 4 ? "pen" : cursorPts >= 8 ? "cursor" : "event")}");
+                         + $"cont={_snapDiagContinued} gapUsed-now={(_livePenPts.Count >= 4 ? "pen" : cursorPts >= 8 ? "cursor" : _snapMidSignalUsable ? "mid" : "event")}");
 
         // 0.9.58 根因：真机笔按住不动时仍按固定采样率送 StrokeContinued（压力/倾斜心跳），
         // 把「距最后一个事件」一直刷成很小的值 → eventGap 永远凑不满 600ms，
@@ -384,28 +524,7 @@ public sealed partial class MainWindow
         // RecordLivePenPoint 记的是 XAML 抽稀后的笔尖位置（0.8 DIP 才记一个点），
         // 压力/倾斜心跳不改坐标，所以 penGap 不会被心跳刷新 —— 对真机免疫。
         // 三条判据按可靠性排序：真实笔尖 > 光标轨迹 > 事件间隔。
-        string gapUsed;
-        long gap;
-        if (_livePenPts.Count >= 4)
-        {
-            // 真机笔 / 鼠标：有真实笔尖点串，用它判停顿（心跳免疫，首选）
-            gap = penGap;
-            gapUsed = "pen";
-        }
-        else if (cursorPts >= 8)
-        {
-            gap = cursorGap;
-            gapUsed = "cursor";
-        }
-        else
-        {
-        // 坐标通道全失效时退回事件判据。注意 0.9.7 真机日志证实 Surface Pen 就是这种：
-        // 笔停住后仍送心跳事件刷新 _snapLastPointAt，这条判据可能凑不满 600ms ——
-        // 那是平台硬限制，不在这里假装解决；真机兜底交给「按住时长」保底路径（见
-        // QueueSnapFallback 的 heldLongEnough），至少松手能变、且随手划不会误变。
-        gap = eventGap;
-        gapUsed = "event";
-    }
+        var gap = SnapHoldGap(now, eventGap, out var gapUsed);
 
     // ⚠️ 0.9.63 的教训（已撤除，别再试）：曾经用「落笔时长 ≥ 600ms」强行确认 hold。
     // 结果写字 / 画线超过 600ms 时，笔明明还在动，也被判成「停住」→ ForceCommit
@@ -420,13 +539,14 @@ public sealed partial class MainWindow
     if (_snapDiagHoldTicks % 11 == 0 && _livePenPts.Count < 4 && cursorPts < 8)
         InkProbe.Log($"SNAP duration-obs heldMs={heldMs} cont={_snapDiagContinued} (只观察，不触发)");
 
-    if (gap < SnapHoldMs) return;
+    // mid 通道没有坐标佐证，多给 300ms 余量，避免慢写中途被误判成停顿
+    if (gap < SnapHoldThresholdMs(gapUsed)) return;
 
     _snapHoldConfirmed = true;
         _snapHoldLatched = true;
         _snapEverHeld = true;
         InkProbe.Log($"SNAP hold-confirm page={_snapStrokePage?.Index} eventGap={eventGap} "
-                     + $"cursorGap={cursorGap} penGap={penGap} gapUsed={gapUsed} "
+                     + $"cursorGap={cursorGap} penGap={penGap} midGap={now - _snapLastMidMoveAt} gapUsed={gapUsed} "
                      + $"cont={_snapDiagContinued} ticks={_snapDiagHoldTicks} "
                      + $"penPts={_livePenPts.Count} cursorPts={cursorPts} "
                      + $"thread={Environment.CurrentManagedThreadId}");
@@ -473,6 +593,32 @@ public sealed partial class MainWindow
             return;
         }
 
+        // 1.2.7：钢笔的自绘引擎自己就有完整点串，而且预览也是自己画的 ——
+        // 不需要纸色打底、不需要强制提交，直接把预览换成理想轮廓即可，
+        // 抬笔时由 CommitFreehand 提交这个形状（见 Ink.cs）。
+        if (_freeLiveInk && ReferenceEquals(_rulerDrawPage, page))
+        {
+            if (_freePts.Count < 8)
+            {
+                InkProbe.Log($"SNAP selfdraw live few pts={_freePts.Count}");
+                return;
+            }
+
+            var selfShape = ShapeSnap.Recognize(_freePts, holdConfirmed: true);
+            if (selfShape is null)
+            {
+                InkProbe.Log($"SNAP selfdraw live miss pts={_freePts.Count} {ShapeSnap.Explain(_freePts)}");
+                return;
+            }
+
+            ShowSelfDrawShapePreview(page, selfShape);
+            _selfDrawMorphShape = selfShape;
+            _selfDrawMorphPage = page;
+            _selfDrawMorphAnchor = _freePts[^1];
+            InkProbe.Log($"SNAP selfdraw live-overlay {selfShape.Kind} pts={_freePts.Count}");
+            return;
+        }
+
         // 自检通道：本机鼠标会驱动光标，永远走不到「拿不到坐标」的真机分支。
         // 设 FOCUSNOTE_FORCE_COMMIT=1 可假装没有实时坐标，用来验证提前提交湿墨这条路。
         if (Environment.GetEnvironmentVariable("FOCUSNOTE_FORCE_COMMIT") == "1")
@@ -488,17 +634,18 @@ public sealed partial class MainWindow
             InkProbe.Log($"SNAP live no-geometry penPts={_livePenPts.Count} "
                          + $"cursorPts={CursorPointCount()} page={page.Index}");
 
-            // 0.9.7：真机笔尖既不产生 XAML 指针事件、也不带动系统光标
-            // （本机合成笔注入实测：整段笔输入期间 GetCursorPos 一直停在原地），
-            // 所以按住期间程序拿不到任何坐标，覆盖层画不出形状。
-            // 唯一还能拿到这一笔几何的办法：此刻让系统把湿墨提前交出来 ——
-            // 瞬时摘掉这一页的笔输入触发 StrokesCollected，用真笔迹识别并替换，
-            // 笔还按着时形状就已经变了。带 250ms 自动还笔，绝不留「这页写不了字」。
-            ForceCommitLiveStroke(page);
+            // 实测（WinAppSDK 2.5.4-experimental）：摘掉笔输入不会触发
+            // StrokesCollected，反而取消湿墨；因此真机上「按住期间拿不到坐标」
+            // 时不能再强交。保留按住标记，等抬笔的 StrokesCollected 用真笔迹
+            // 在当前帧直接识别替换（不强制提交、不丢这一笔）。
+            if (Environment.GetEnvironmentVariable("FOCUSNOTE_FORCE_COMMIT") == "1")
+                ForceCommitLiveStroke(page);
+            else
+                InkProbe.Log("SNAP live no-geometry wait-release");
             return;
         }
 
-        var shape = ShapeSnap.Recognize(pts);
+        var shape = ShapeSnap.Recognize(pts, holdConfirmed: true);
         if (shape is null)
         {
             InkProbe.Log($"SNAP live miss pts={pts.Count} {ShapeSnap.Explain(pts)}");
@@ -509,6 +656,130 @@ public sealed partial class MainWindow
         // 抬笔时 TrySnapStroke 换真笔迹、覆盖同帧撤除。
         ShowSnapLiveOverlay(page, shape, pts);
         InkProbe.Log($"SNAP live-overlay {shape.Kind} pts={pts.Count}");
+    }
+
+    // ==================== 1.2.7 自绘引擎「按住即变」 ====================
+
+    /// <summary>自绘落笔：把这一笔接进 Snap 的停顿检测（StrokeInput 在这条路上整条静默）。</summary>
+    private void SnapSelfDrawStarted(PageView page)
+    {
+        SnapStrokeStarted(page);
+    }
+
+    /// <summary>
+    /// 所有笔尖坐标通道（XAML PointerMoved、WM_POINTER、自绘引擎）共用的记录点。
+    /// 0.8 DIP 抽稀；按住锚点容忍 6 DIP 抖动，只有明显移动才刷新「最后移动时间」。
+    /// </summary>
+    private bool AddLivePenPoint(Point p)
+    {
+        if (_livePenPts.Count > 0)
+        {
+            var last = _livePenPts[^1];
+            if (Math.Abs(p.X - last.X) + Math.Abs(p.Y - last.Y) < 0.8) return false;
+        }
+
+        _livePenPts.Add(p);
+        var now = Environment.TickCount64;
+        if (!_snapHoldAnchorSet)
+        {
+            _snapHoldAnchor = p;
+            _snapHoldAnchorSet = true;
+            _snapPenLastMoveAt = now;
+        }
+        else if (ShapeSnap.Distance(p, _snapHoldAnchor) > SnapHoldSlop)
+        {
+            _snapHoldAnchor = p;
+            _snapPenLastMoveAt = now;
+        }
+
+        if (_livePenPts.Count > 4000) _livePenPts.RemoveAt(0);
+        return true;
+    }
+
+    /// <summary>自绘每来一个真实点：喂给停顿判据。坐标已经是页内 DIP，无需换算。</summary>
+    private void SnapSelfDrawPoint(PageView page, Windows.Foundation.Point p)
+    {
+        if (!SnapArmed) return;
+        if (!ReferenceEquals(page, _snapStrokePage)) return;
+
+        if (!AddLivePenPoint(p)) return;
+        _snapLastPointAt = Environment.TickCount64;
+    }
+
+    /// <summary>自绘抬笔：通知 Snap 收尾（确认过的话保留形状，由 CommitFreehand 提交）。</summary>
+    private void SnapSelfDrawEnded()
+    {
+        SnapStrokeEnded();
+        // 自绘这条路不走 TrySnapStroke / StrokesCollected，别把「按住确认过」
+        // 留给下一笔系统湿墨用（否则切到书法笔的第一笔可能被误变）。
+        _snapPending = false;
+        _snapHoldLatched = false;
+    }
+
+    /// <summary>
+    /// 把自绘预览整条换成理想轮廓。无纸色打底 —— 这一页的笔输入已摘掉，
+    /// 墨迹层根本没有湿墨，预览下面就是纸，铺底色反而会盖掉方格。
+    /// </summary>
+    private void ShowSelfDrawShapePreview(PageView page, SnapShape shape)
+    {
+        HideSelfDrawShapePreview();
+
+        var outline = shape.Outline();
+        if (outline.Count < 2) return;
+
+        var attr = _freeAttr ?? CurrentInkAttributes();
+        var color = attr.DrawAsHighlighter
+            ? Windows.UI.Color.FromArgb(0x66, attr.Color.R, attr.Color.G, attr.Color.B)
+            : attr.Color;
+        // 1.2.8：钢笔预览按满宽归一化（成品用逐点压力 0.575 系数）；书法笔/圆珠笔
+        // 成品是原生 Size.Width 的恒定粗细，预览用同值，按住和抬笔才一样粗。
+        var width = _freeToolKind is ToolKind.Calligraphy or ToolKind.Ballpoint
+            ? Math.Max(1.0, attr.Size.Width)
+            : Math.Max(1.0, attr.Size.Width / PenFixedWidthScale);
+
+        var host = EnsureLiveHost();
+        if (_freeRibbon is not null) _freeRibbon.Visibility = Visibility.Collapsed;
+        if (_freeRibbonCaps is not null) _freeRibbonCaps.Visibility = Visibility.Collapsed;
+
+        var pc = new PointCollection();
+        foreach (var p in Densify(outline, 2.0)) pc.Add(p);
+
+        var line = new Microsoft.UI.Xaml.Shapes.Polyline
+        {
+            Stroke = new SolidColorBrush(color),
+            StrokeThickness = width,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            Points = pc,
+            IsHitTestVisible = false
+        };
+        host.Children.Add(line);
+        _selfDrawMorphLine = line;
+    }
+
+    /// <summary>只撤预览线，不动 _selfDrawMorphShape（抬笔提交还要用它）。</summary>
+    private void HideSelfDrawShapePreview()
+    {
+        var line = _selfDrawMorphLine;
+        _selfDrawMorphLine = null;
+        if (line is null) return;
+        try
+        {
+            if (line.Parent is Microsoft.UI.Xaml.Controls.Canvas c) c.Children.Remove(line);
+        }
+        catch { /* 页面已重建就算了 */ }
+    }
+
+    /// <summary>笔又动了：恢复手绘预览，这一笔照原样提交。</summary>
+    private void CancelSelfDrawMorph()
+    {
+        if (_selfDrawMorphShape is null && _selfDrawMorphLine is null) return;
+        HideSelfDrawShapePreview();
+        _selfDrawMorphShape = null;
+        _selfDrawMorphPage = null;
+        if (_freeRibbon is not null) _freeRibbon.Visibility = Visibility.Visible;
+        if (_freeRibbonCaps is not null) _freeRibbonCaps.Visibility = Visibility.Visible;
     }
 
     // ---- 按住期间的理想形状覆盖 ----
@@ -527,6 +798,8 @@ public sealed partial class MainWindow
     {
         if (_snapForceCommit) return;
         if (page.Ink is null) return;
+        try { InkProbe.Log($"SNAP container-pre-force={page.Container?.GetStrokes().Count}"); }
+        catch { }
 
         _snapForceCommit = true;
         _snapForceCommitPage = page;
@@ -553,6 +826,8 @@ public sealed partial class MainWindow
         _snapForceCommitPage = null;
 
         InkProbe.Log($"SNAP force-commit end why={why} page={page?.Index}");
+        try { InkProbe.Log($"SNAP container-post-force={page?.Container?.GetStrokes().Count}"); }
+        catch { }
 
         // 必须还笔，否则这一页从此写不出字。若变形成功，_snapPage 已指向这页，
         // ApplyPenInputTo 会因为 snapBlocking 继续保持摘笔（缩放框要用笔拖），
@@ -637,7 +912,8 @@ public sealed partial class MainWindow
     {
         if (_active?.Entry?.IsPdf == true) return null;
 
-        var (r, g, b) = PaperTint.ScreenRgb(page.Tint, ThemeService.IsDark);
+        // 画布固定浅色纸面，和屏幕纸样、PDF 导出一致
+        var (r, g, b) = PaperTint.ScreenRgb(page.Tint, false);
         return Windows.UI.Color.FromArgb(0xFF, r, g, b);
     }
 
@@ -699,15 +975,10 @@ public sealed partial class MainWindow
 
         if (writing || !SnapArmed) return;
 
-        // 0.9.58：系统墨迹路径（圆珠笔/书法笔/钢笔非自绘）必须「画完停了一下」才认形状。
-        // 没停顿、随手一划就抬笔的直线直接放弃 —— 这正是「随手拉条横线就自动变直线」的根因。
-        // 两个「停顿过」的证据二选一：
-        //   ① _snapEverHeld：hold-confirm 实时确认过（坐标通道有效的机器）；
-        //   ② 按住时长 ≥ SnapHoldMs：坐标通道全失效、实时确认没发生时，
-        //      用「落笔到抬笔按了多久」兜底 —— 随手快划只有几十 ms，够不上。
-        // 自绘引擎那条路（requireHold=false）没有 StrokeInput 停顿信号，保底是它唯一防线，不变。
-        var heldLongEnough = now - _snapStrokeStartAt >= SnapHoldMs;
-        if (requireHold && !_snapEverHeld && !heldLongEnough)
+        // 只有真正「按住确认过」的一笔才允许保底变形。
+        // 以前用「从落笔到抬笔 ≥600ms」兜底，结果慢慢写出来的字/线也会被认成图形；
+        // 现在统一由停顿检测给出的 _snapEverHeld 决定，不再看笔画总时长。
+        if (requireHold && !_snapEverHeld)
         {
             InkProbe.Log($"SNAP wait skip: no hold-pause (随手一划，不变形) "
                          + $"heldMs={now - _snapStrokeStartAt}");
@@ -828,7 +1099,7 @@ public sealed partial class MainWindow
         // 0.9.7：按住期间已经认出形状并画给用户看了，抬笔这一帧直接用同一个形状替换，
         // 不重新识别。实时轨迹和真笔迹是两条点串，稍有偏差就会认不出来，
         // 那样用户会看到「变直 → 弹回手绘线 → 0.6 秒后再变直」。
-        var shape = knownShape ?? ShapeSnap.Recognize(points);
+        var shape = knownShape ?? ShapeSnap.Recognize(points, holdConfirmed: _snapEverHeld);
         if (shape is null)
         {
             InkProbe.Log($"SNAP miss {ShapeSnap.Explain(points)}");
@@ -936,13 +1207,42 @@ public sealed partial class MainWindow
         {
             _snapFrame = cached.Children.OfType<Polygon>().FirstOrDefault();
             _snapPreview = cached.Children.OfType<Polygon>().Skip(1).FirstOrDefault();
+            _snapToolBar = cached.Children.OfType<Border>()
+                .FirstOrDefault(b => b.Tag as string == "selection-bar");
+            _snapToolLabel = (_snapToolBar?.Child as StackPanel)?.Children
+                .OfType<Border>().FirstOrDefault()?.Child as TextBlock;
 
-            var hosts = cached.Children.OfType<Canvas>().ToList();
+            // 辅助线层 / 角度标注层 / 旋转手柄都不是顶点手柄，按 Tag 排除。
+            var hosts = cached.Children.OfType<Canvas>()
+                .Where(c => c.Tag as string is not ("rotate" or "guides" or "angles")
+                            && !c.Children.OfType<TextBlock>().Any())
+                .ToList();
             for (var i = 0; i < _snapDots.Length; i++)
             {
                 _snapDots[i] = i < hosts.Count ? hosts[i] : null;
                 _snapDotVisuals[i] = i < hosts.Count ? hosts[i].Children.OfType<Ellipse>().FirstOrDefault() : null;
             }
+
+            var guideLayer = cached.Children.OfType<Canvas>()
+                .FirstOrDefault(c => c.Tag as string == "guides");
+            _snapGuideLayer = guideLayer;
+            _snapGuideLines.Clear();
+            if (guideLayer is not null)
+                _snapGuideLines.AddRange(guideLayer.Children.OfType<Line>());
+            _snapGuideLabel = guideLayer?.Children.OfType<TextBlock>().FirstOrDefault();
+
+            _snapAngleLayer = cached.Children.OfType<Canvas>()
+                .FirstOrDefault(c => c.Tag as string == "angles");
+            for (var i = 0; i < _snapAngleLabels.Length; i++)
+                _snapAngleLabels[i] = i < (_snapAngleLayer?.Children.Count ?? 0)
+                    ? _snapAngleLayer!.Children[i] as TextBlock
+                    : null;
+
+            _snapRotateHost = cached.Children.OfType<Canvas>()
+                .FirstOrDefault(c => c.Tag as string == "rotate");
+            _snapRotateVisual = _snapRotateHost?.Children.OfType<Ellipse>().FirstOrDefault();
+            _snapRotateLine = cached.Children.OfType<Line>()
+                .FirstOrDefault(l => l.Tag as string == "rotate-line");
 
             return cached;
         }
@@ -954,8 +1254,9 @@ public sealed partial class MainWindow
         var frame = new Polygon
         {
             Stroke = Res("Accent"),
-            StrokeThickness = 1.4,
+            StrokeThickness = SelectionFrameThickness,
             StrokeDashArray = [4, 3],
+            Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(0x12, 0x62, 0x56, 0xE8)),
             IsHitTestVisible = false
         };
         canvas.Children.Add(frame);
@@ -964,17 +1265,89 @@ public sealed partial class MainWindow
         var preview = new Polygon
         {
             Stroke = Res("Accent"),
-            StrokeThickness = 1.4,
+            StrokeThickness = SelectionFrameThickness,
             Opacity = 0.85,
+            StrokeDashArray = new DoubleCollection { 4, 3 },
             IsHitTestVisible = false,
             Visibility = Visibility.Collapsed
         };
         canvas.Children.Add(preview);
 
+        // 1.2.11：直线对齐辅助线层。水平/竖直/垂直各一条虚线 + 一个文字标签，
+        // 平时全隐藏；拖端点吸附到对齐时才亮。不吃指针，不挡手柄。
+        var guides = new Canvas
+        {
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Tag = "guides"
+        };
+        for (var g = 0; g < 3; g++)
+        {
+            var line = new Line
+            {
+                Stroke = Res("Accent"),
+                StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 6, 4 },
+                IsHitTestVisible = false
+            };
+            guides.Children.Add(line);
+            _snapGuideLines.Add(line);
+        }
+        var guideLabel = new TextBlock
+        {
+            Foreground = Res("Accent"),
+            FontSize = 12,
+            IsHitTestVisible = false
+        };
+        guides.Children.Add(guideLabel);
+        _snapGuideLabel = guideLabel;
+        canvas.Children.Add(guides);
+        _snapGuideLayer = guides;
+
+        // 三角形三个内角的标注层；手柄 host 识别时要按 Tag 排除，不能当成顶点。
+        var angles = new Canvas
+        {
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Tag = "angles"
+        };
+        for (var i = 0; i < 3; i++)
+        {
+            var label = new TextBlock
+            {
+                Foreground = Res("Accent"),
+                FontSize = 12,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                IsHitTestVisible = false
+            };
+            angles.Children.Add(label);
+            _snapAngleLabels[i] = label;
+        }
+        canvas.Children.Add(angles);
+        _snapAngleLayer = angles;
+
+        // 旋转手柄的连线放在顶点手柄下面，避免压住圆点。
+        var rotateLine = new Line
+        {
+            Stroke = Res("Accent"),
+            StrokeThickness = 1.4,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+            Tag = "rotate-line"
+        };
+        canvas.Children.Add(rotateLine);
+        _snapRotateLine = rotateLine;
+
         // 按在圆点以外的纸上 = 放弃缩放：收起框、把笔还给墨迹层（这一下不写字）
         page.Frame.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler((_, _) =>
             {
+                // 点在选中工具条上不算「点空白处」，否则删除按钮还没收到 Click 框就被收掉了
+                if (_snapBarPressed)
+                {
+                    _snapBarPressed = false;
+                    return;
+                }
                 if (_snapDrag) return;
                 if (!ReferenceEquals(_snapPage, page)) return;
                 HideSnapHandles();
@@ -1011,6 +1384,80 @@ public sealed partial class MainWindow
             _snapDotVisuals[i] = visual;
         }
 
+        // 三角形 / 矩形的旋转手柄：实心圆 + 连线，和顶点圆圈区分开。
+        var rotateHost = new Canvas
+        {
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Visibility = Visibility.Collapsed,
+            Tag = "rotate"
+        };
+        var rotateVisual = new Ellipse
+        {
+            Fill = Res("Surface"),
+            Stroke = Res("Accent"),
+            StrokeThickness = 2,
+            IsHitTestVisible = false
+        };
+        rotateHost.Children.Add(rotateVisual);
+        var rotateGlyph = new FontIcon
+        {
+            Glyph = "\uE7AD",
+            FontFamily = IconFontFamily,
+            FontSize = 12,
+            Foreground = Res("Accent"),
+            IsHitTestVisible = false
+        };
+        rotateHost.Children.Add(rotateGlyph);
+        _snapRotateGlyph = rotateGlyph;
+        rotateHost.PointerPressed += SnapRotatePressed;
+        rotateHost.PointerMoved += SnapRotateMoved;
+        rotateHost.PointerReleased += SnapRotateReleased;
+        rotateHost.PointerCaptureLost += (_, _) => EndSnapDrag(commit: true);
+        canvas.Children.Add(rotateHost);
+        _snapRotateHost = rotateHost;
+        _snapRotateVisual = rotateVisual;
+
+        // 统一选中工具条：和套索 / 图形工具同一套外观，只放图形名称 + 删除。
+        var toolLabel = new TextBlock
+        {
+            Text = "图形",
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(LassoBarAccentInk),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var toolLabelHost = new Border
+        {
+            Height = 28,
+            Padding = new Thickness(10, 0, 10, 0),
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(LassoBarLabelWash),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = toolLabel
+        };
+        var toolRows = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 2,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        toolRows.Children.Add(toolLabelHost);
+        toolRows.Children.Add(LassoBarButton("删除", 1.0, LassoBarKind.Danger,
+            "删除选中的图形", _ => DeleteSnapSelection(), "\uF34D"));
+        var toolBar = MakeSelectionBar(toolRows, 1.0);
+        toolBar.Tag = "selection-bar";
+        toolBar.RenderTransformOrigin = new Point(0, 0);
+        toolBar.RenderTransform = new ScaleTransform { ScaleX = 1, ScaleY = 1 };
+        toolBar.Visibility = Visibility.Collapsed;
+        toolBar.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) =>
+        {
+            _snapBarPressed = true;
+        }), handledEventsToo: true);
+        toolBar.PointerCaptureLost += (_, _) => _snapBarPressed = false;
+        canvas.Children.Add(toolBar);
+        _snapToolBar = toolBar;
+        _snapToolLabel = toolLabel;
+
         page.Frame.Children.Add(canvas);
         page.SnapLayer = canvas;
 
@@ -1041,6 +1488,7 @@ public sealed partial class MainWindow
         if (_snapFrame is null || _snapPage is null) return;
 
         var bounds = shape.Bounds();
+        var zoom = _zoom > 0 ? _zoom : 1;
         var corners = new[]
         {
             new Point(bounds.X, bounds.Y),
@@ -1052,18 +1500,28 @@ public sealed partial class MainWindow
         var framePoints = new PointCollection();
         foreach (var c in corners) framePoints.Add(c);
         _snapFrame.Points = framePoints;
-        _snapFrame.Visibility = Visibility.Collapsed;
+        _snapFrame.StrokeThickness = SelectionFrameThickness / zoom;
+        _snapFrame.Visibility = preview ? Visibility.Collapsed : Visibility.Visible;
 
-        var zoom = _zoom > 0 ? _zoom : 1;
-        var radius = 10 / zoom;      // 视觉圆点
+        var radius = SelectionHandleRadius / zoom;      // 视觉圆点（与套索手柄同尺寸）
         var reach = 14 / zoom;       // 命中区半径（比视觉大 4 DIP）
 
-        // 直线：手柄摆在两个端点上（0=起点 1=终点），另外两个藏起来；
-        // 其余形状：四个角照旧。
+        // 直线=两个端点；三角形=三个实际顶点；矩形=四个实际角点（会跟着旋转）；
+        // 椭圆仍用外接框四角。
         var lineMode = shape.Kind == SnapKind.Line && shape.Vertices.Count >= 2;
-        Point[] anchors = lineMode
-            ? [shape.Vertices[0], shape.Vertices[1]]
-            : corners;
+        var triangleMode = shape.Kind == SnapKind.Triangle && shape.Vertices.Count >= 3;
+        var rectMode = shape.Kind == SnapKind.Rect;
+        var outline = shape.Outline();
+
+        Point[] anchors;
+        if (lineMode)
+            anchors = [shape.Vertices[0], shape.Vertices[1]];
+        else if (triangleMode)
+            anchors = [shape.Vertices[0], shape.Vertices[1], shape.Vertices[2]];
+        else if (rectMode && outline.Count >= 5)
+            anchors = [outline[0], outline[1], outline[2], outline[3]];
+        else
+            anchors = corners;
 
         for (var i = 0; i < 4; i++)
         {
@@ -1088,13 +1546,159 @@ public sealed partial class MainWindow
             Canvas.SetTop(visual, reach - radius);
         }
 
+        // 三角形：在每个顶点内侧显示该角的角度。
+        if (_snapAngleLayer is { } angleLayer)
+        {
+            angleLayer.Visibility = triangleMode ? Visibility.Visible : Visibility.Collapsed;
+            if (triangleMode)
+            {
+                for (var i = 0; i < 3; i++)
+                {
+                    if (_snapAngleLabels[i] is not { } label) continue;
+
+                    var v = shape.Vertices[i];
+                    var prev = shape.Vertices[(i + 2) % 3];
+                    var next = shape.Vertices[(i + 1) % 3];
+                    var angle = TriangleAngleDeg(prev, v, next);
+                    label.Text = $"{angle:0.#}°";
+                    label.FontSize = Math.Max(8, 12 / zoom);
+
+                    // 沿角平分线往三角形内部放，尽量不压住顶点圆圈。
+                    var ax = prev.X - v.X;
+                    var ay = prev.Y - v.Y;
+                    var bx = next.X - v.X;
+                    var by = next.Y - v.Y;
+                    var al = Math.Sqrt(ax * ax + ay * ay);
+                    var bl = Math.Sqrt(bx * bx + by * by);
+                    var dirX = al > 1e-6 ? ax / al : 0;
+                    var dirY = al > 1e-6 ? ay / al : 0;
+                    if (bl > 1e-6)
+                    {
+                        dirX += bx / bl;
+                        dirY += by / bl;
+                    }
+                    var dirLen = Math.Sqrt(dirX * dirX + dirY * dirY);
+                    if (dirLen < 1e-6)
+                    {
+                        dirX = 0;
+                        dirY = 1;
+                        dirLen = 1;
+                    }
+                    dirX /= dirLen;
+                    dirY /= dirLen;
+
+                    var labelOffset = 24 / zoom;
+                    var lx = v.X + dirX * labelOffset;
+                    var ly = v.Y + dirY * labelOffset;
+                    label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    Canvas.SetLeft(label, lx - label.DesiredSize.Width / 2);
+                    Canvas.SetTop(label, ly - label.DesiredSize.Height / 2);
+                }
+            }
+        }
+
+        // 三角形、矩形：旋转手柄。位置跟着形状自身的方向走，拖动时绕中心转。
+        var showRotate = triangleMode || rectMode;
+        if (_snapRotateLine is { } rotateLine)
+        {
+            rotateLine.Visibility = showRotate ? Visibility.Visible : Visibility.Collapsed;
+            rotateLine.StrokeThickness = 1.4 / zoom;
+        }
+        if (_snapRotateHost is { } rotateHost)
+        {
+            rotateHost.Visibility = showRotate ? Visibility.Visible : Visibility.Collapsed;
+            if (showRotate)
+            {
+                var offset = radius * 2 + 26 / zoom;
+                Point basePoint, knob;
+
+                if (rectMode && outline.Count >= 5)
+                {
+                    basePoint = new Point((outline[0].X + outline[1].X) / 2,
+                                          (outline[0].Y + outline[1].Y) / 2);
+                    // 矩形局部上方是 -uy
+                    var uyX = -Math.Sin(shape.Angle);
+                    var uyY = Math.Cos(shape.Angle);
+                    knob = new Point(basePoint.X - uyX * offset,
+                                     basePoint.Y - uyY * offset);
+                }
+                else
+                {
+                    // 三角形：挂在最高顶点的正上方，避免选到靠下的顶点时
+                    // 旋转柄跑出页面/屏幕。
+                    var top = shape.Vertices[0];
+                    foreach (var v in shape.Vertices)
+                        if (v.Y < top.Y) top = v;
+                    basePoint = top;
+                    knob = new Point(top.X, top.Y - offset);
+                }
+
+                if (_snapRotateLine is { } rotateLine2)
+                {
+                    rotateLine2.X1 = basePoint.X;
+                    rotateLine2.Y1 = basePoint.Y;
+                    rotateLine2.X2 = knob.X;
+                    rotateLine2.Y2 = knob.Y;
+                }
+
+                rotateHost.Width = rotateHost.Height = reach * 2;
+                Canvas.SetLeft(rotateHost, knob.X - reach);
+                Canvas.SetTop(rotateHost, knob.Y - reach);
+
+                if (_snapRotateVisual is { } rotateVisual)
+                {
+                    rotateVisual.Width = rotateVisual.Height = radius * 2;
+                    rotateVisual.StrokeThickness = 2 / zoom;
+                    Canvas.SetLeft(rotateVisual, reach - radius);
+                    Canvas.SetTop(rotateVisual, reach - radius);
+                }
+                if (_snapRotateGlyph is { } rotateGlyph)
+                {
+                    rotateGlyph.FontSize = radius * 1.15;
+                    Canvas.SetLeft(rotateGlyph, reach - radius * 0.55);
+                    Canvas.SetTop(rotateGlyph, reach - radius * 0.68);
+                }
+            }
+        }
+
+        // 统一选中工具条：摆在图形正上方，放不下时翻到下方；随缩放反向缩放保持屏幕尺寸不变。
+        if (_snapToolBar is { } bar && _snapToolLabel is { } toolLabel)
+        {
+            toolLabel.Text = SnapKindName(shape.Kind);
+            var shrink = 1 / zoom;
+            if (bar.RenderTransform is ScaleTransform scale)
+            {
+                scale.ScaleX = scale.ScaleY = shrink;
+            }
+            // 先显形再 Measure：Collapsed 的元素量出来是 0，会导致工具条从图形中心开始铺
+            bar.Visibility = Visibility.Visible;
+            bar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var bw = bar.DesiredSize.Width * shrink;
+            var bh = bar.DesiredSize.Height * shrink;
+            var pageW = _snapPage?.W ?? 0;
+            var pageH = _snapPage?.H ?? 0;
+            var gap = 10 * shrink;
+            var edge = 6 * shrink;
+            var left = bounds.X + (bounds.Width - bw) / 2;
+            if (pageW > bw + edge * 2) left = Math.Clamp(left, edge, pageW - bw - edge);
+            var top = bounds.Y - bh - gap;
+            if (top < edge)
+            {
+                var below = bounds.Y + bounds.Height + gap;
+                top = pageH <= 0 || below + bh <= pageH - edge ? below : bounds.Y + gap;
+            }
+            Canvas.SetLeft(bar, left);
+            Canvas.SetTop(bar, top);
+            bar.Visibility = preview ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         if (_snapPreview is null) return;
 
         if (preview)
         {
-            var outline = shape.Outline();
+            var previewOutline = shape.Outline();
             var pts = new PointCollection();
-            foreach (var p in outline) pts.Add(p);
+            foreach (var p in previewOutline) pts.Add(p);
             _snapPreview.Points = pts;
             _snapPreview.StrokeThickness = 1.4 / zoom;
             _snapPreview.Visibility = Visibility.Visible;
@@ -1106,6 +1710,37 @@ public sealed partial class MainWindow
     }
 
     // ---- 拖角改大小 ----
+
+    /// <summary>三角形在顶点 v 处的内角（度）。</summary>
+    private static double TriangleAngleDeg(Point prev, Point v, Point next)
+    {
+        var ax = prev.X - v.X;
+        var ay = prev.Y - v.Y;
+        var bx = next.X - v.X;
+        var by = next.Y - v.Y;
+        var al = Math.Sqrt(ax * ax + ay * ay);
+        var bl = Math.Sqrt(bx * bx + by * by);
+        if (al < 1e-6 || bl < 1e-6) return 0;
+        var cos = Math.Clamp((ax * bx + ay * by) / (al * bl), -1, 1);
+        return Math.Acos(cos) * 180 / Math.PI;
+    }
+
+    /// <summary>三角形拖顶点时保证它和另外两个顶点的距离不小于最小边长。</summary>
+    private static Point ClampTriangleVertex(SnapShape shape, int index, Point p)
+    {
+        for (var i = 0; i < shape.Vertices.Count; i++)
+        {
+            if (i == index) continue;
+            var o = shape.Vertices[i];
+            var dx = p.X - o.X;
+            var dy = p.Y - o.Y;
+            var len = Math.Sqrt(dx * dx + dy * dy);
+            if (len > 0.001 && len < SnapMinSize)
+                p = new Point(o.X + dx / len * SnapMinSize,
+                              o.Y + dy / len * SnapMinSize);
+        }
+        return p;
+    }
 
     private void SnapDotPressed(int corner, object sender, PointerRoutedEventArgs e)
     {
@@ -1129,12 +1764,27 @@ public sealed partial class MainWindow
         _snapDragOrigin = ToPagePoint(_snapPage, e.GetCurrentPoint(Viewport).Position);
         _snapDragPointer = e.Pointer.PointerId;
         _snapConsumedPointer = e.Pointer.PointerId;
+        _snapVertexMode = false;
+        _snapRotateMode = false;
+        _snapDragRotateDelta = 0;
+        _snapDragTargetPoint = _snapDragOrigin;
 
         // 直线：这一角就是端点编号（0=起点 1=终点），拖动走端点路径
         _snapLineMode = _snapShape.Kind == SnapKind.Line && _snapShape.Vertices.Count >= 2;
         _snapDragLinePoint = _snapLineMode
             ? _snapShape.Vertices[Math.Min(corner, _snapShape.Vertices.Count - 1)]
             : default;
+
+        // 1.2.11：直线模式下收集当前页的其它直线作为「垂直」参考，
+        // 一次收集、整段拖动只读，避免每帧遍历墨迹。
+        if (_snapLineMode) CollectSnapReferenceLines();
+
+        // 三角形：这一角就是顶点编号 0..2，拖动只改这个顶点。
+        _snapVertexMode = _snapShape.Kind == SnapKind.Triangle
+                          && corner < _snapShape.Vertices.Count;
+        if (_snapVertexMode)
+            _snapDragTargetPoint = _snapShape.Vertices[corner];
+        InkProbe.Log($"SNAP dot down corner={corner} kind={_snapShape.Kind} vertex={_snapVertexMode}");
 
         RestartSnapIdle();
     }
@@ -1145,6 +1795,24 @@ public sealed partial class MainWindow
         if (e.Pointer.PointerId != _snapDragPointer) return;
 
         var local = ToPagePoint(_snapPage, e.GetCurrentPoint(Viewport).Position);
+        ApplySnapDragPoint(local);
+        e.Handled = true;
+    }
+
+    /// <summary>
+    /// 视口统一转来的拖动（手柄 host 的 PointerMoved 在部分设备/命中路径下收不到；
+    /// Viewport 是 handledEventsToo，移动事件一定能到这里）。
+    /// </summary>
+    private void SnapHandleMoveFromViewport(Point view)
+    {
+        if (!_snapDrag || _snapPage is null || _snapDragShape is null) return;
+        var local = ToPagePoint(_snapPage, view);
+        if (_snapRotateMode) ApplySnapRotatePoint(local);
+        else ApplySnapDragPoint(local);
+    }
+
+    private void ApplySnapDragPoint(Point local)
+    {
 
         // ---- 直线：端点跟手，另一端固定 ----
         if (_snapLineMode && _snapDragShape is { Kind: SnapKind.Line } lineShape
@@ -1160,9 +1828,29 @@ public sealed partial class MainWindow
                 local = new Point(other.X + dx / len * SnapMinSize,
                                   other.Y + dy / len * SnapMinSize);
 
+            // 1.2.11：吸附到水平 / 竖直 / 与已有直线垂直，并亮出虚线辅助线
+            local = ApplyLineAlignment(other, local);
+
             _snapDragLinePoint = local;
             UpdateSnapVisual(lineShape.WithLineEndpoint(_snapDragCorner, local), preview: true);
-            e.Handled = true;
+            return;
+        }
+
+        // ---- 三角形：只拖动的那个顶点跟手，另外两个顶点固定 ----
+        if (_snapVertexMode && _snapDragShape is { Kind: SnapKind.Triangle } triShape
+            && _snapDragCorner < triShape.Vertices.Count)
+        {
+            local = ClampTriangleVertex(triShape, _snapDragCorner, local);
+            _snapDragTargetPoint = local;
+            UpdateSnapVisual(triShape.WithVertex(_snapDragCorner, local), preview: true);
+            return;
+        }
+
+        // ---- 矩形：实际角点跟手，对角固定，保持旋转角 ----
+        if (_snapDragShape is { Kind: SnapKind.Rect } rectShape)
+        {
+            _snapDragTargetPoint = local;
+            UpdateSnapVisual(rectShape.ResizedFromCorner(_snapDragCorner, local), preview: true);
             return;
         }
 
@@ -1189,12 +1877,216 @@ public sealed partial class MainWindow
             Math.Max(SnapMinSize, Math.Abs(bottom - top)));
 
         UpdateSnapVisual(_snapDragShape.Resized(target), preview: true);
-        e.Handled = true;
+    }
+
+    // ---- 1.2.11：直线对齐辅助线 ----
+
+    /// <summary>
+    /// 收集当前页「其它直线」的首尾点当垂直参考。只认近似直线（首尾距离 / 弧长 ≥ 0.98），
+    /// 排除正在调整的这一笔（_snapInk 里的 stroke）。按下端点手柄时调一次。
+    /// </summary>
+    private void CollectSnapReferenceLines()
+    {
+        _snapRefLines.Clear();
+        var container = LayerContainerOf(_snapPageIndex, _snapLayerId);
+        if (container is null) return;
+
+        var excluded = new HashSet<long>();
+        foreach (var s in _snapInk) excluded.Add(s.Id);
+
+        foreach (var stroke in container.GetStrokes())
+        {
+            if (excluded.Contains(stroke.Id)) continue;
+            var pts = stroke.GetInkPoints();
+            if (pts.Count < 2) continue;
+
+            var a = pts[0].Position;
+            var b = pts[^1].Position;
+            var chord = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+            if (chord < 8) continue;
+
+            // 弧长：点串总长。弦/弧接近 1 才当成直线（弯曲线不算垂直参考）
+            double arc = 0;
+            for (var i = 1; i < pts.Count; i++)
+            {
+                var ax = pts[i].Position.X - pts[i - 1].Position.X;
+                var ay = pts[i].Position.Y - pts[i - 1].Position.Y;
+                arc += Math.Sqrt(ax * ax + ay * ay);
+            }
+            if (arc < 1 || chord / arc < 0.98) continue;
+
+            _snapRefLines.Add((a, b));
+        }
+        InkProbe.Log($"SNAP ref-lines collected={_snapRefLines.Count}");
+    }
+
+    /// <summary>
+    /// 把拖动端点吸附到最近的对齐目标，并画虚线提示。返回吸附后的端点。
+    /// 优先级：与已有直线垂直 > 水平 > 竖直（垂直最能体现用户意图）。
+    /// </summary>
+    private Point ApplyLineAlignment(Point anchor, Point raw)
+    {
+        HideSnapGuides();
+        var dx = raw.X - anchor.X;
+        var dy = raw.Y - anchor.Y;
+        var len = Math.Sqrt(dx * dx + dy * dy);
+        if (len < 0.001) return raw;
+
+        var ux = dx / len;
+        var uy = dy / len;                       // 当前单位方向
+        var tol = Math.Sin(SnapGuideTolDeg * Math.PI / 180.0);
+
+        // ---- 与已有直线垂直：|当前方向 · 参考方向| < sin(tol) ----
+        var bestPerp = double.MaxValue;
+        (Point A, Point B)? bestLine = null;
+        foreach (var (ra, rb) in _snapRefLines)
+        {
+            var rx = rb.X - ra.X;
+            var ry = rb.Y - ra.Y;
+            var rl = Math.Sqrt(rx * rx + ry * ry);
+            if (rl < 1) continue;
+            var dot = Math.Abs(ux * (rx / rl) + uy * (ry / rl));
+            if (dot < bestPerp) { bestPerp = dot; bestLine = (ra, rb); }
+        }
+        if (bestPerp < tol && bestLine is { } refLine)
+        {
+            // 把当前方向投影到参考线的垂线上，保持长度不变
+            var rx = refLine.B.X - refLine.A.X;
+            var ry = refLine.B.Y - refLine.A.Y;
+            var rl = Math.Sqrt(rx * rx + ry * ry);
+            var pnx = -ry / rl;                  // 参考线法向
+            var pny = rx / rl;
+            if (ux * pnx + uy * pny < 0) { pnx = -pnx; pny = -pny; }  // 取同向
+
+            var snapped = new Point(anchor.X + pnx * len, anchor.Y + pny * len);
+            // 参考线两端延长，让「垂直」关系一眼可见
+            var pad = Math.Max(50, len * 0.5);
+            var UR = new Point(rx / rl, ry / rl);
+            var ga = new Point(refLine.A.X - UR.X * pad, refLine.A.Y - UR.Y * pad);
+            var gb = new Point(refLine.B.X + UR.X * pad, refLine.B.Y + UR.Y * pad);
+            ShowSnapGuideLine(ga, gb, "垂直 90°");
+            return snapped;
+        }
+
+        // ---- 水平：竖直分量足够小。虚线覆盖两端并各延伸一段（支持反向拖）----
+        if (Math.Abs(uy) < tol)
+        {
+            var snapped = new Point(raw.X, anchor.Y);
+            var pad = Math.Max(40, len * 0.35);
+            ShowSnapGuideLine(new Point(Math.Min(anchor.X, raw.X) - pad, anchor.Y),
+                              new Point(Math.Max(anchor.X, raw.X) + pad, anchor.Y), "水平 0°");
+            return snapped;
+        }
+
+        // ---- 竖直：水平分量足够小 ----
+        if (Math.Abs(ux) < tol)
+        {
+            var snapped = new Point(anchor.X, raw.Y);
+            var pad = Math.Max(40, len * 0.35);
+            ShowSnapGuideLine(new Point(anchor.X, Math.Min(anchor.Y, raw.Y) - pad),
+                              new Point(anchor.X, Math.Max(anchor.Y, raw.Y) + pad), "竖直 90°");
+            return snapped;
+        }
+
+        return raw;
+    }
+
+    private void ShowSnapGuideLine(Point a, Point b, string label)
+    {
+        if (_snapGuideLayer is null || _snapGuideLines.Count == 0) return;
+        var line = _snapGuideLines[0];
+        line.X1 = a.X; line.Y1 = a.Y;
+        line.X2 = b.X; line.Y2 = b.Y;
+        line.Visibility = Visibility.Visible;
+
+        for (var i = 1; i < _snapGuideLines.Count; i++)
+            _snapGuideLines[i].Visibility = Visibility.Collapsed;
+
+        if (_snapGuideLabel is not null)
+        {
+            _snapGuideLabel.Text = label;
+            Canvas.SetLeft(_snapGuideLabel, (a.X + b.X) / 2 + 6);
+            Canvas.SetTop(_snapGuideLabel, (a.Y + b.Y) / 2 - 20);
+            _snapGuideLabel.Visibility = Visibility.Visible;
+        }
+        _snapGuideLayer.Visibility = Visibility.Visible;
+    }
+
+    private void HideSnapGuides()
+    {
+        if (_snapGuideLayer is not null) _snapGuideLayer.Visibility = Visibility.Collapsed;
+        if (_snapGuideLabel is not null) _snapGuideLabel.Visibility = Visibility.Collapsed;
+        foreach (var line in _snapGuideLines) line.Visibility = Visibility.Collapsed;
     }
 
     private void SnapDotReleased(object sender, PointerRoutedEventArgs e)
     {
         if (sender is Canvas handle) handle.ReleasePointerCapture(e.Pointer);
+        EndSnapDrag(commit: true);
+        e.Handled = true;
+    }
+
+    // ---- 三角形 / 矩形旋转 ----
+
+    private void SnapRotatePressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_snapShape is null || _snapPage is null) return;
+        if (_snapShape.Kind is not (SnapKind.Triangle or SnapKind.Rect)) return;
+        if (sender is not Canvas handle) return;
+
+        if (_active is not { } session || !session.Pages.Contains(_snapPage))
+        {
+            HideSnapHandles();
+            return;
+        }
+
+        e.Handled = true;
+        handle.CapturePointer(e.Pointer);
+
+        _snapDrag = true;
+        _snapDragCorner = -1;
+        _snapDragShape = _snapShape;
+        _snapDragStart = _snapShape.Bounds();
+        _snapDragOrigin = ToPagePoint(_snapPage, e.GetCurrentPoint(Viewport).Position);
+        _snapDragPointer = e.Pointer.PointerId;
+        _snapConsumedPointer = e.Pointer.PointerId;
+        _snapLineMode = false;
+        _snapVertexMode = false;
+        _snapRotateMode = true;
+        _snapDragRotateDelta = 0;
+        _snapDragTargetPoint = _snapDragOrigin;
+        _snapRotateCenter = _snapShape.C;
+        _snapRotateStartAngle = Math.Atan2(_snapDragOrigin.Y - _snapRotateCenter.Y,
+                                           _snapDragOrigin.X - _snapRotateCenter.X);
+        _snapRotateMoves = 0;
+        InkProbe.Log($"SNAP rotate down kind={_snapShape.Kind} at=({_snapDragOrigin.X:F0},{_snapDragOrigin.Y:F0})");
+        RestartSnapIdle();
+    }
+
+    private void SnapRotateMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_snapDrag || !_snapRotateMode || _snapPage is null || _snapDragShape is null) return;
+        if (e.Pointer.PointerId != _snapDragPointer) return;
+
+        var local = ToPagePoint(_snapPage, e.GetCurrentPoint(Viewport).Position);
+        ApplySnapRotatePoint(local);
+        e.Handled = true;
+    }
+
+    private void ApplySnapRotatePoint(Point local)
+    {
+        var angle = Math.Atan2(local.Y - _snapRotateCenter.Y,
+                               local.X - _snapRotateCenter.X);
+        _snapDragRotateDelta = angle - _snapRotateStartAngle;
+        if (++_snapRotateMoves == 1)
+            InkProbe.Log($"SNAP rotate first-move delta={_snapDragRotateDelta:0.##}");
+        UpdateSnapVisual(_snapDragShape.Rotated(_snapDragRotateDelta), preview: true);
+    }
+
+    private void SnapRotateReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is Canvas handle) handle.ReleasePointerCapture(e.Pointer);
+        InkProbe.Log($"SNAP rotate release moves={_snapRotateMoves} delta={_snapDragRotateDelta:0.##}");
         EndSnapDrag(commit: true);
         e.Handled = true;
     }
@@ -1205,6 +2097,11 @@ public sealed partial class MainWindow
         _snapDragShape = null;
         _snapDragPointer = 0;
         _snapLineMode = false;
+        _snapVertexMode = false;
+        _snapRotateMode = false;
+        _snapDragRotateDelta = 0;
+        HideSnapGuides();
+        _snapRefLines.Clear();
     }
 
     /// <summary>松手：按最终包围盒重建笔迹，整段拖动记一步撤销。</summary>
@@ -1212,6 +2109,8 @@ public sealed partial class MainWindow
     {
         if (!_snapDrag) return;
         _snapDrag = false;
+        HideSnapGuides();
+        _snapRefLines.Clear();
 
         if (!commit || _snapDragShape is null || _snapPage is null)
         {
@@ -1221,10 +2120,23 @@ public sealed partial class MainWindow
 
         // 直线：按拖动后的端点重建；其余：按最终包围盒重建
         SnapShape final;
-        if (_snapLineMode && _snapDragShape is { Kind: SnapKind.Line } lineShape
+        if (_snapVertexMode && _snapDragShape is { Kind: SnapKind.Triangle } vertexShape
+            && _snapDragCorner < vertexShape.Vertices.Count)
+        {
+            final = vertexShape.WithVertex(_snapDragCorner, _snapDragTargetPoint);
+        }
+        else if (_snapRotateMode)
+        {
+            final = _snapDragShape.Rotated(_snapDragRotateDelta);
+        }
+        else if (_snapLineMode && _snapDragShape is { Kind: SnapKind.Line } lineShape
             && lineShape.Vertices.Count >= 2)
         {
             final = lineShape.WithLineEndpoint(_snapDragCorner, _snapDragLinePoint);
+        }
+        else if (_snapDragShape is { Kind: SnapKind.Rect } rectShape)
+        {
+            final = rectShape.ResizedFromCorner(_snapDragCorner, _snapDragTargetPoint);
         }
         else
         {
@@ -1301,6 +2213,7 @@ public sealed partial class MainWindow
         _snapIdleTimer?.Stop();
         CancelSnapDrag();
         HideSnapLiveOverlay();
+        HideSnapGuides();
 
         var page = _snapPage;
 
@@ -1313,9 +2226,40 @@ public sealed partial class MainWindow
         _snapShape = null;
         _snapInk = [];
         _snapConsumedPointer = uint.MaxValue;
+        _snapBarPressed = false;
 
         // 把笔还给墨迹层，否则这一页会一直写不出字
         if (page is not null) ApplyPenInputTo(page);
+    }
+
+    private static string SnapKindName(SnapKind kind) => kind switch
+    {
+        SnapKind.Line => "直线",
+        SnapKind.Ellipse => "圆",
+        SnapKind.Rect => "矩形",
+        SnapKind.Triangle => "三角形",
+        _ => "图形"
+    };
+
+    /// <summary>删除当前选中的一笔成型 / 图形工具直线（可撤销）。</summary>
+    private void DeleteSnapSelection()
+    {
+        if (_snapPage is not { } page) return;
+        var removed = _snapInk.ToList();
+        if (removed.Count == 0) return;
+
+        if (page.Container is { } container) RemoveStrokes(container, removed);
+        foreach (var s in removed) page.BeautifySettled.Remove(s.Id);
+
+        Record(new UndoStep
+        {
+            Page = _snapPageIndex,
+            LayerId = _snapLayerId,
+            Removed = removed
+        });
+        MarkDirty(_snapPageIndex);
+        InkProbe.Log($"SNAP delete strokes={removed.Count}");
+        HideSnapHandles();
     }
 
     // ==================== 笔尖真实点串（0.9.6 主通道）====================
@@ -1333,6 +2277,7 @@ public sealed partial class MainWindow
     private void ResetLivePenPoints()
     {
         _livePenPts.Clear();
+        _snapPenTransform = null;
         lock (_inkThreadLock) _inkThreadPts.Clear();
     }
 
@@ -1353,21 +2298,10 @@ public sealed partial class MainWindow
             if (!_snapStrokeActive && !_writingDown && !contact) return;
 
             var view = pointer.Position;
-            var p = ToPagePoint(page, view);
+            _snapPenTransform ??= Viewport.TransformToVisual(page.Frame);
+            var p = _snapPenTransform.TransformPoint(view);
 
-            // 抽稀：0.8 DIP 以内不记，几千个点既没必要也会拖慢形状识别
-            if (_livePenPts.Count > 0)
-            {
-                var last = _livePenPts[^1];
-                if (Math.Abs(p.X - last.X) + Math.Abs(p.Y - last.Y) < 0.8) return;
-            }
-
-            _livePenPts.Add(p);
-            // 0.9.58：只有「坐标真的变了」才刷新这个时间戳。真机笔按住不动时
-            // 仍会送压力/倾斜心跳（StrokeContinued 一直来），但这里经过 0.8 DIP
-            // 抽稀，心跳不会走到这一行 —— 所以 SnapHoldTick 用它判停顿不受心跳干扰。
-            _snapPenLastMoveAt = Environment.TickCount64;
-            if (_livePenPts.Count > 4000) _livePenPts.RemoveAt(0);
+            AddLivePenPoint(p);
         }
         catch
         {
@@ -1442,6 +2376,196 @@ public sealed partial class MainWindow
 
     [DllImport("user32.dll")]
     private static extern bool ScreenToClient(IntPtr hWnd, ref NativePoint point);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetPointerInfo(uint pointerId, out Win32PointerInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32PointerInfo
+    {
+        public uint PointerType;
+        public uint PointerId;
+        public uint FrameId;
+        public uint PointerFlags;
+        public IntPtr SourceDevice;
+        public IntPtr HwndTarget;
+        public NativePoint PixelLocation;
+        public NativePoint HimetricLocation;
+        public NativePoint PixelLocationRaw;
+        public NativePoint HimetricLocationRaw;
+        public uint Time;
+        public uint HistoryCount;
+        public int InputState;
+        public uint KeyStates;
+        public ulong PerformanceCount;
+        public int ButtonChangeType;
+    }
+
+    private const uint WmPointerDown = 0x0246;
+    private const uint WmPointerUpdate = 0x0245;
+    private const uint PointerFlagInContact = 0x00000004;
+    private static readonly bool SnapPointerDiag =
+        Environment.GetEnvironmentVariable("FOCUSNOTE_SNAP_POINTER_DIAG") == "1";
+    private static int _snapPointerSeen;
+    private static int _snapSubclassMsgSeen;
+    private Microsoft.UI.Input.InputPointerSource? _inputPointerSource;
+    private int _inputPointerLogged;
+
+    /// <summary>
+    /// Windows App SDK 的窗口级指针事件源。InkPresenter 吃掉的钢笔事件在这里仍能拿到
+    /// 真实笔尖坐标和 PointerId，不需要把书写渲染改成自绘。
+    /// </summary>
+    private void HookInputPointerSource()
+    {
+        try
+        {
+            if (_inputPointerSource is not null) return;
+            var source = Microsoft.UI.Input.InputPointerSource.GetForWindowId(AppWindow.Id);
+            _inputPointerSource = source;
+            source.PointerPressed += (_, e) => InputPointerDiag("down", e);
+            source.PointerMoved += (_, e) => InputPointerDiag("move", e);
+            source.PointerReleased += (_, e) => InputPointerDiag("up", e);
+            InkProbe.Log("SNAP input-pointer-source hooked");
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log($"SNAP input-pointer-source fail {ex.GetType().Name} {ex.Message}");
+        }
+    }
+
+    private void InputPointerDiag(string stage, Microsoft.UI.Input.PointerEventArgs e)
+    {
+        try
+        {
+            if (_inputPointerLogged >= 30) return;
+            _inputPointerLogged++;
+            var cp = e.CurrentPoint;
+            InkProbe.Log($"SNAP input-source {stage} id={cp.PointerId} "
+                         + $"pos=({cp.Position.X:F0},{cp.Position.Y:F0}) "
+                         + $"type={cp.PointerDeviceType} contact={cp.IsInContact}");
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log($"SNAP input-source {stage} read fail {ex.GetType().Name}");
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
+
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    private SubclassProc? _snapPointerSubclass;
+    private readonly HashSet<IntPtr> _snapPointerHooked = [];
+    private static readonly UIntPtr SnapPointerSubclassId = new(0x1A5F);
+
+    /// <summary>
+    /// WinUI 内容在子窗口（DesktopChildSiteBridge）里，WM_POINTER 不一定发给顶层窗口。
+    /// 给顶层和所有子窗口都挂上子类化，手写笔坐标才能稳定进来。
+    /// </summary>
+    private void InstallSnapPointerHook()
+    {
+        try
+        {
+            _snapPointerSubclass ??= SnapPointerSubclass;
+            var pfn = Marshal.GetFunctionPointerForDelegate(_snapPointerSubclass);
+
+            void HookOne(IntPtr h)
+            {
+                if (h == IntPtr.Zero || _snapPointerHooked.Contains(h)) return;
+                if (SetWindowSubclass(h, pfn, SnapPointerSubclassId, IntPtr.Zero))
+                    _snapPointerHooked.Add(h);
+            }
+
+            HookOne(_hwnd);
+            EnumChildWindows(_hwnd, (h, _) =>
+            {
+                HookOne(h);
+                return true;
+            }, IntPtr.Zero);
+            InkProbe.Log($"SNAP pointer hook hwnds={_snapPointerHooked.Count}");
+        }
+        catch
+        {
+            // 挂不上只影响按住识别，不影响书写
+        }
+    }
+
+    private IntPtr SnapPointerSubclass(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam,
+        UIntPtr uIdSubclass, IntPtr dwRefData)
+    {
+        try
+        {
+            if (SnapPointerDiag)
+            {
+                var seen = Interlocked.Increment(ref _snapSubclassMsgSeen);
+                if (seen <= 12)
+                    InkProbe.Log($"SNAP subclass msg=0x{uMsg:X} hwnd=0x{hWnd.ToInt64():X} w=0x{wParam.ToInt64():X}");
+            }
+            if (uMsg == WmPointerDown || uMsg == WmPointerUpdate)
+                OnWin32PenPointer(wParam);
+        }
+        catch
+        {
+            // 窗口回调里不抛异常
+        }
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    /// <summary>
+    /// 手写笔的真实坐标通道：真机上 InkPresenter 的 StrokeInput 坐标经常读不到，
+    /// XAML 指针和系统光标也未必跟着动；但 WM_POINTER 更新仍会到窗口。
+    /// 这里从窗口子类化回调里取笔尖位置，喂给停顿判定和实时变形。
+    /// </summary>
+    private void OnWin32PenPointer(IntPtr wParam)
+    {
+        try
+        {
+            var pointerId = (uint)(wParam.ToInt64() & 0xFFFF);
+            if (!GetPointerInfo(pointerId, out var info))
+            {
+                if (SnapPointerDiag) InkProbe.Log($"SNAP win32-pointer fail id={pointerId}");
+                return;
+            }
+            // 正常路径只在前几次（尤其是手写笔）记一条，方便真机排查；
+            // FOCUSNOTE_SNAP_POINTER_DIAG=1 时才每一条都记。
+            var seen = info.PointerType == 3 ? Interlocked.Increment(ref _snapPointerSeen) : 0;
+            if (SnapPointerDiag || (info.PointerType == 3 && seen <= 3))
+                InkProbe.Log($"SNAP win32-pointer id={pointerId} type={info.PointerType} "
+                             + $"flags=0x{info.PointerFlags:X} active={_snapStrokeActive} "
+                             + $"armed={SnapArmed} target=0x{info.HwndTarget.ToInt64():X}");
+
+            if (!SnapArmed || !_snapStrokeActive) return;
+            if (_snapStrokePage is not { } page) return;
+            if (info.PointerType != 3) return;   // PT_PEN
+            if ((info.PointerFlags & PointerFlagInContact) == 0) return;
+
+            var pt = new NativePoint { X = info.PixelLocation.X, Y = info.PixelLocation.Y };
+            if (!ScreenToClient(_hwnd, ref pt)) return;
+
+            var scale = Root.XamlRoot?.RasterizationScale ?? 1;
+            Point vpOrigin;
+            try
+            {
+                vpOrigin = Viewport.TransformToVisual(Root).TransformPoint(new Point(0, 0));
+            }
+            catch
+            {
+                return;
+            }
+
+            var view = new Point(pt.X / scale - vpOrigin.X, pt.Y / scale - vpOrigin.Y);
+            if (!AddLivePenPoint(ToPagePoint(page, view))) return;
+            if (_livePenPts.Count == 1)
+                InkProbe.Log("SNAP win32-pen sample");
+            _snapLastPointAt = Environment.TickCount64;
+        }
+        catch
+        {
+            // 窗口回调里绝不能往外抛
+        }
+    }
 
     private Task? _cursorPoll;
     private CancellationTokenSource? _cursorPollCts;
@@ -1655,6 +2779,59 @@ public sealed partial class MainWindow
 
             var waitOk = _snapShape is not null && ReferenceEquals(_snapPage, page);
             InkProbe.Log($"SNAP-DEMO wait-path snapped={waitOk}（期望 True）");
+
+            // ---- 5) 手柄拖动：走视口兜底通道拖动三角形顶点 / 旋转 ----
+            if (_snapShape is { Kind: SnapKind.Triangle } triNow)
+            {
+                var original = triNow.Vertices[0];
+                var moved = new Point(original.X + 24, original.Y + 18);
+
+                _snapDrag = true;
+                _snapDragCorner = 0;
+                _snapDragShape = triNow;
+                _snapDragOrigin = ToPagePoint(page, ToViewPoint(page, original));
+                _snapDragTargetPoint = original;
+                _snapLineMode = false;
+                _snapVertexMode = true;
+                _snapRotateMode = false;
+                SnapHandleMoveFromViewport(ToViewPoint(page, moved));
+                EndSnapDrag(commit: true);
+
+                var afterVertex = _snapShape is { Vertices.Count: > 0 } vShape
+                    ? vShape.Vertices[0] : original;
+                var vertexOk = Math.Abs(afterVertex.X - moved.X)
+                               + Math.Abs(afterVertex.Y - moved.Y) < 1;
+                InkProbe.Log($"SNAP-DEMO handle-vertex moved=({afterVertex.X:F1},{afterVertex.Y:F1}) "
+                             + $"want=({moved.X:F1},{moved.Y:F1}) ok={vertexOk}");
+
+                if (_snapShape is { } beforeRotate)
+                {
+                    var center = beforeRotate.C;
+                    var start = new Point(center.X, center.Y - 100);
+                    var target = new Point(center.X + 100 * Math.Sin(Math.PI / 6),
+                                           center.Y - 100 * Math.Cos(Math.PI / 6));
+
+                    _snapDrag = true;
+                    _snapDragCorner = -1;
+                    _snapDragShape = beforeRotate;
+                    _snapDragOrigin = start;
+                    _snapDragTargetPoint = start;
+                    _snapLineMode = false;
+                    _snapVertexMode = false;
+                    _snapRotateMode = true;
+                    _snapRotateCenter = center;
+                    _snapRotateStartAngle = Math.Atan2(start.Y - center.Y, start.X - center.X);
+                    SnapHandleMoveFromViewport(ToViewPoint(page, target));
+                    EndSnapDrag(commit: true);
+
+                    var rotatedOk = _snapShape is { } afterRotate
+                        && (Math.Abs(afterRotate.Vertices[0].X - beforeRotate.Vertices[0].X)
+                            + Math.Abs(afterRotate.Vertices[0].Y - beforeRotate.Vertices[0].Y)) > 2;
+                    InkProbe.Log($"SNAP-DEMO handle-rotate kind={_snapShape?.Kind} "
+                                 + $"changed={rotatedOk}");
+                }
+            }
+
             HideSnapHandles();
 
             InkProbe.Log($"SNAP-DEMO done strokes={container.GetStrokes().Count}");
@@ -1704,11 +2881,19 @@ public sealed partial class MainWindow
             await EnsurePageInkAsync(session, page);
             await Task.Delay(400);
 
-            _tool = ToolKind.Calligraphy;
+            // 1.2.7：同一个探针能切三种笔，分别验系统湿墨（书法/圆珠）
+            // 和自绘引擎（钢笔）的「按住即变」。
+            var probeTool = Environment.GetEnvironmentVariable("FOCUSNOTE_PROBE_TOOL");
+            _tool = probeTool switch
+            {
+                "Ballpoint" => ToolKind.Ballpoint,
+                "Pen" => ToolKind.Pen,
+                _ => ToolKind.Calligraphy
+            };
             _snapOn = true;
             ApplyToolTo(page);
 
-            InkProbe.Log("SNAP-LIVE ready");
+            InkProbe.Log($"SNAP-LIVE ready tool={_tool}");
         }
         catch (Exception ex)
         {
@@ -1740,4 +2925,5 @@ public sealed partial class MainWindow
         foreach (var p in points) ink.Add(new InkPoint(p, 0.5f));
         return builder.CreateStrokeFromInkPoints(ink, System.Numerics.Matrix3x2.Identity);
     }
+
 }

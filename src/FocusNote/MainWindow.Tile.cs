@@ -120,7 +120,10 @@ public partial class MainWindow
             // PDF 区域」一对一映射渲出来的，而这页的底图已经被空白带切成好几段，
             // 同一个页面坐标现在对应两处不同的 PDF 位置，映射不再唯一。
             // 这类页在高倍下用整页位图看着也够，别为它再维护一套分段补丁。
-            if (page.Bands.Count > 0)
+            // 1.1.0 起有页面留白的页也一样：补丁是按「页内局部坐标 → PDF 区域」一对一
+            // 映射渲的，页面整体被留白挪过，(L, T) 一加就不再生效。这类页在高倍下
+            // 用整页位图看着也够，别为它再维护一套带偏移的补丁。
+            if (page.Bands.Count > 0 || page.HasMargin)
             {
                 ClearPatch(page);
                 continue;

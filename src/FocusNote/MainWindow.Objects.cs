@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using WinRT;
 using Windows.Foundation;
 using FocusNote.Services;
+using FocusNote.Services.Ink;
 using FocusNote.Views;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
@@ -59,15 +60,17 @@ public sealed partial class MainWindow
         foreach (var t in page.Texts)
         {
             var size = Math.Clamp(t.FontSize, 8, 200);
+            // 老存档没有 fit 快照：以第一次渲染时的真实宽度/字号回填，之后换字体可以回到同一槽位重排。
+            if (t.FitFontSize <= 0) t.FitFontSize = size;
+            if (t.FitWidth <= 0) t.FitWidth = Math.Max(t.Width, t.RenderWidth > 0 ? t.RenderWidth : size);
 
             var block = new TextBlock
             {
                 Text = t.Text,
                 FontFamily = new FontFamily(BeautifyFonts.XamlFamily(BeautifyFonts.Resolve(t.Font))),
                 FontSize = size,
-                // 0.9.54：存档里 t.Color 永远是标准墨黑，深色主题下屏幕上要显示成暖白。
-                // 和手写笔迹走同一套换算；导出 PDF 不用这里（导出仍取 canonical 黑）。
-                Foreground = new SolidColorBrush(InkTheme.Display(t.Color, ThemeService.IsDark)),
+                // 1.4.0：画布始终是浅色纸面，文字也按浅色显示（深色主题只压界面）。
+                Foreground = new SolidColorBrush(InkTheme.Display(t.Color, false)),
                 TextWrapping = TextWrapping.NoWrap,
                 IsTextSelectionEnabled = false,
 
@@ -83,6 +86,34 @@ public sealed partial class MainWindow
                 double.PositiveInfinity, double.PositiveInfinity));
             t.RenderWidth = block.DesiredSize.Width;
             t.RenderHeight = block.DesiredSize.Height;
+            // 逐前缀量出差分 advance（含 kerning），给擦除/改字/套索命中使用。
+            // 文字对象通常只有几个字到一行，n 次 Measure 远小于真实排版/识别的开销。
+            try
+            {
+                var advances = new double[t.Text.Length];
+                double previous = 0;
+                for (var i = 0; i < t.Text.Length; i++)
+                {
+                    var probe = new TextBlock
+                    {
+                        Text = t.Text[..(i + 1)],
+                        FontFamily = block.FontFamily,
+                        FontSize = size,
+                        LineHeight = size,
+                        LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                        TextWrapping = TextWrapping.NoWrap
+                    };
+                    probe.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                    var prefix = probe.DesiredSize.Width;
+                    advances[i] = Math.Max(0, prefix - previous);
+                    previous = prefix;
+                }
+                t.RenderAdvances = advances;
+            }
+            catch
+            {
+                t.RenderAdvances = null;
+            }
 
             // 汉字在行框里略偏上（视觉中心约 45%），补 5% 字高把它压回中线
             Canvas.SetLeft(block, t.X);
@@ -209,6 +240,12 @@ public sealed partial class MainWindow
     private Point _imgDeleteCenter;
     private double _imgDeleteR;
 
+    /// <summary>裁剪按钮：选中图片后常驻在图片外接矩形左上角外侧，点了弹裁剪面板。</summary>
+    private Border? _imgCropButton;
+    private Point _imgCropCenter;
+    private double _imgCropR;
+    private bool _imgCropDialogOpen;
+
     private void SelectImage(PageView page, ImageObject image)
     {
         _selImage = image;
@@ -235,6 +272,7 @@ public sealed partial class MainWindow
         _imgSelRotateLine = null;
         _imgDeleteButton = null;
         _imgDeleteShown = false;
+        _imgCropButton = null;
         Array.Clear(_imgSelHandles);
     }
 
@@ -307,6 +345,30 @@ public sealed partial class MainWindow
         };
         ToolTipService.SetToolTip(_imgDeleteButton, "删除这张图片");
         layer.Children.Add(_imgDeleteButton);
+
+        // 裁剪按钮：和删除按钮同一套圆形外观，钉在左上角外侧
+        _imgCropButton = new Border
+        {
+            Width = fit,
+            Height = fit,
+            CornerRadius = new CornerRadius(fit / 2),
+            Background = Res("Surface"),
+            BorderBrush = accent,
+            BorderThickness = new Thickness(1.4 / z),
+            IsHitTestVisible = false,
+            Visibility = Visibility.Visible,
+            Child = new FontIcon
+            {
+                Glyph = "\uF331",          // crop_24
+                FontSize = 13 / z,
+                FontFamily = IconFontFamily,
+                Foreground = accent,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        ToolTipService.SetToolTip(_imgCropButton, "裁剪图片");
+        layer.Children.Add(_imgCropButton);
 
         layer.Visibility = Visibility.Visible;
     }
@@ -390,6 +452,38 @@ public sealed partial class MainWindow
             Canvas.SetLeft(del, cx - dr);
             Canvas.SetTop(del, cy - dr);
         }
+
+        if (_imgCropButton is { } crop)
+        {
+            var cr = 13 / zoom;
+            _imgCropR = cr;
+
+            var minX = double.MaxValue;
+            var minY = double.MaxValue;
+            foreach (var c in corners)
+            {
+                minX = Math.Min(minX, c.X);
+                minY = Math.Min(minY, c.Y);
+            }
+
+            var cx = minX - cr * 0.15;
+            var cy = minY - cr * 0.15;
+            if (_selImagePage is { } owner)
+            {
+                cx = Math.Clamp(cx, cr, Math.Max(cr, owner.W - cr));
+                cy = Math.Clamp(cy, cr, Math.Max(cr, owner.H - cr));
+            }
+            _imgCropCenter = new Point(cx, cy);
+
+            crop.Width = crop.Height = cr * 2;
+            crop.CornerRadius = new CornerRadius(cr);
+            crop.BorderThickness = new Thickness(1.4 / zoom);
+            if (crop.Child is FontIcon icon) icon.FontSize = 13 / zoom;
+            crop.Visibility = Visibility.Visible;
+
+            Canvas.SetLeft(crop, cx - cr);
+            Canvas.SetTop(crop, cy - cr);
+        }
     }
 
     /// <summary>工具切换：离开图片工具就把选中收掉，外框留着也没法操作了。</summary>
@@ -416,6 +510,15 @@ public sealed partial class MainWindow
         var reach = _imgDeleteR + 4 / zoom;
         return Math.Abs(local.X - _imgDeleteCenter.X) <= reach
                && Math.Abs(local.Y - _imgDeleteCenter.Y) <= reach;
+    }
+
+    private bool HitImageCropButton(Point local)
+    {
+        if (_imgCropButton is null) return false;
+        var zoom = _zoom > 0 ? _zoom : 1;
+        var reach = _imgCropR + 4 / zoom;
+        return Math.Abs(local.X - _imgCropCenter.X) <= reach
+               && Math.Abs(local.Y - _imgCropCenter.Y) <= reach;
     }
 
     /// <summary>点在这只手柄上吗。返回 None 表示没点到手柄。</summary>
@@ -485,6 +588,14 @@ public sealed partial class MainWindow
 
         var local = ToPagePoint(page, view);
         var zoom = _zoom > 0 ? _zoom : 1;
+
+        // 裁剪按钮：选中图片后常驻，命中就弹裁剪面板并吃掉这次按下，不能变成拖图
+        if (HitImageCropButton(local))
+        {
+            _imgDragging = false;
+            _ = OpenImageCropAsync();
+            return true;
+        }
 
         // 0.9.12：弹出的删除按钮优先于一切。命中就删图并吃掉这次按下，
         // 不然会被当成拖图身、或者更糟——当成角手柄开始缩放。
@@ -854,6 +965,120 @@ public sealed partial class MainWindow
         MarkDirty(page.Index);
     }
 
+    /// <summary>
+    /// 裁剪选中的图片：弹面板框选 → 按像素裁出新文件 → 换文件名并按裁剪比例重算几何。
+    ///
+    /// <para>图片可能已经旋转过：裁剪框是在「未旋转的图」上框的，所以新中心要按图片自己的
+    /// 旋转角转回页面坐标；旋转角本身不变。旧文件不删 —— 撤销栈里还留着它的文件名，
+    /// 撤销时 <see cref="ImageObject.CopyFrom"/> 会把文件名和几何一起换回去。</para>
+    /// </summary>
+    private async Task OpenImageCropAsync()
+    {
+        if (_imgCropDialogOpen) return;
+        if (_selImage is not { } image || _selImagePage is not { } page) return;
+        if (_active is not { } session || !session.Pages.Contains(page)) return;
+        if (string.IsNullOrEmpty(image.FullPath) || !File.Exists(image.FullPath))
+        {
+            await ShowMessageAsync("裁剪失败", "找不到这张图片的原始文件。");
+            return;
+        }
+
+        _imgCropDialogOpen = true;
+        try
+        {
+            var nw = image.NaturalW;
+            var nh = image.NaturalH;
+            if (nw <= 0 || nh <= 0)
+            {
+                var (mw, mh) = await Task.Run(() => ImageLibrary.Measure(image.FullPath));
+                if (mw > 0 && mh > 0)
+                {
+                    nw = mw;
+                    nh = mh;
+                    image.NaturalW = nw;
+                    image.NaturalH = nh;
+                }
+            }
+            if (nw <= 0 || nh <= 0)
+            {
+                await ShowMessageAsync("裁剪失败", "量不出这张图片的尺寸，可能格式不受支持。");
+                return;
+            }
+
+            var rect = await ImageCropDialog.ShowAsync(Root.XamlRoot, image.FullPath, nw, nh);
+            if (rect is not { } crop) return;
+            if (crop.X == 0 && crop.Y == 0 && crop.W >= nw && crop.H >= nh) return;
+
+            await ApplyImageCropAsync(session, page, image, crop.X, crop.Y, crop.W, crop.H, nw, nh);
+        }
+        finally
+        {
+            _imgCropDialogOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// 把一次裁剪真正落到页面上：后台裁出新文件 → 换 File 并按比例重算几何 → 重建元素 / 记撤销。
+    /// 单独拆出来是多给自检一个不用开弹窗的入口（<see cref="ImageProbeForTestAsync"/>）。
+    /// </summary>
+    private async Task<bool> ApplyImageCropAsync(
+        EditorSession session, PageView page, ImageObject image,
+        int cropX, int cropY, int cropW, int cropH, int nw, int nh)
+    {
+        // 弹窗期间页面可能切走 / 图片被删 / 被撤销：对象还在原页上才算数
+        if (_active is not { } now || !ReferenceEquals(now, session)
+            || !session.Pages.Contains(page) || !page.Images.Contains(image)) return false;
+
+        var before = image.Clone();
+        string newFile;
+        try
+        {
+            newFile = await Task.Run(() => ImageLibrary.Crop(
+                session.Entry.Id, before.File, cropX, cropY, cropW, cropH));
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("裁剪失败", ex.Message);
+            return false;
+        }
+
+        // 后台裁剪期间状态又可能变了，再核一次
+        if (_active is not { } after || !ReferenceEquals(after, session)
+            || !session.Pages.Contains(page) || !page.Images.Contains(image)) return false;
+
+        var fx = cropW / (double)nw;
+        var fy = cropH / (double)nh;
+        var centerFx = (cropX + cropW / 2.0) / nw;
+        var centerFy = (cropY + cropH / 2.0) / nh;
+        var (dx, dy) = ImageObject.Rotate(
+            (centerFx - 0.5) * before.W,
+            (centerFy - 0.5) * before.H,
+            before.Angle);
+
+        image.File = newFile;
+        image.NaturalW = cropW;
+        image.NaturalH = cropH;
+        image.W = Math.Max(1, before.W * fx);
+        image.H = Math.Max(1, before.H * fy);
+        image.X = before.X + dx;
+        image.Y = before.Y + dy;
+
+        _imgDeleteShown = false;
+        RenderImages(page);
+        if (ReferenceEquals(_selImage, image) && ReferenceEquals(_selImagePage, page))
+            SelectImage(page, image);
+        else
+            UpdateImageOverlay();
+
+        Record(new UndoStep
+        {
+            Page = page.Index,
+            ImageChanges = [new ImageChange(image, before, image.Clone())]
+        });
+        MarkDirty(page.Index);
+        return true;
+    }
+
     // ==================== 美化 → 手写：还原 ====================
 
     /// <summary>
@@ -912,10 +1137,9 @@ public sealed partial class MainWindow
                 foreach (var stroke in temp.GetStrokes())
                 {
                     if (RebuildStroke(stroke) is not { } one) continue;
-                    // 0.9.54：备份是在美化时留的，可能是深色主题下的暖白笔迹。
-                    // 还原时按当前主题归一成该显的颜色，切主题后还原也是对的。
+                    // 备份里可能是旧版本深色主题留下的暖白笔迹；画布固定浅色，统一归一回墨色。
                     var attr = CopyAttributes(one);
-                    attr.Color = InkTheme.Display(attr.Color, ThemeService.IsDark);
+                    attr.Color = InkTheme.Display(attr.Color, false);
                     var builder = new Windows.UI.Input.Inking.InkStrokeBuilder();
                     builder.SetDefaultDrawingAttributes(attr);
                     var themed = builder.CreateStrokeFromInkPoints(
@@ -1035,10 +1259,11 @@ public sealed partial class MainWindow
     // 仍然只认笔：鼠标不参与书写也不参与擦除（用户明确要求）。
 
     /// <summary>
-    /// 橡皮半径（页内 DIP）。跟工具栏的粗细档走（_width * 5 是直径，和以前的系统橡皮一致），
-    /// 但下限提到 6：最细档擦一笔要来回蹭好几遍，比不给擦好不了多少。
+    /// 橡皮半径（页内 DIP）。0.9.121 起有自己独立的四档（见 MainWindow.EraserSize.cs），
+    /// 不再跟着笔尖宽度走：擦坐标系这种小图形要细橡皮，擦整片草稿要超粗橡皮，
+    /// 两者差别很大，共用笔的档位永远顾此失彼。
     /// </summary>
-    private double EraserRadius => Math.Clamp(_width * 2.5, 6, 24);
+    private double EraserRadius => _eraserRadius;
 
     private bool _erasing;
     private uint _erasePointerId;
@@ -1082,24 +1307,35 @@ public sealed partial class MainWindow
         return true;
     }
 
-    /// <summary>橡皮移动：两个事件点之间按半径的一半插值补点，划快了也不漏擦。</summary>
+    /// <summary>
+    /// 橡皮移动：两个事件点之间插值补点，划快了也不漏擦。
+    /// 1.2.13 性能优化：view→page 的变换矩阵只算一次（原来每个插值点都算一遍，
+    /// 120Hz 快速擦除时每秒几千次 TransformToVisual，这是卡顿主因）；步长放宽到
+    /// 一个橡皮半径（圆是实心的，半径步长有 50% 重叠，绝不会漏缝），上限 48→16。
+    /// </summary>
     private void EraseAlong(Windows.Foundation.Point viewPoint)
     {
         if (!_erasing || _erasePage is not { } page) return;
+
+        // 变换只取一次，下面所有插值点共用
+        Microsoft.UI.Xaml.Media.GeneralTransform toPage;
+        try { toPage = Viewport.TransformToVisual(page.Frame); }
+        catch { return; }
 
         var dx = viewPoint.X - _eraseLastView.X;
         var dy = viewPoint.Y - _eraseLastView.Y;
         var distance = Math.Sqrt(dx * dx + dy * dy);
 
-        // 插值步长取半个橡皮直径：再密就是白算，再疏中间会留下没擦到的缝
-        var step = Math.Max(4, EraserRadius * 0.5);
-        var count = Math.Clamp((int)Math.Ceiling(distance / step), 1, 48);
+        // 步长一个半径：相邻两圆重叠一半，快速划过也不会留下没擦到的缝
+        var step = Math.Max(6, EraserRadius);
+        var count = Math.Clamp((int)Math.Ceiling(distance / step), 1, 16);
 
         for (var i = 1; i <= count; i++)
         {
             var t = (double)i / count;
-            EraseAt(page, new Windows.Foundation.Point(
+            var local = toPage.TransformPoint(new Windows.Foundation.Point(
                 _eraseLastView.X + dx * t, _eraseLastView.Y + dy * t));
+            EraseAtLocal(page, local);
         }
 
         _eraseLastView = viewPoint;
@@ -1386,9 +1622,98 @@ public sealed partial class MainWindow
     /// 走 MenuFlyout + ShowEditorFlyout，和色板/粗细同一条路：
     /// 打开时统一把画布输入摘掉（否则笔点在菜单上会被纸面吃掉），关闭后恢复。
     /// </summary>
-    private void ShowBeautifyMenu()
+    private async void ShowBeautifyMenu()
     {
-        ShowEditorFlyout(BuildBeautifyMenu(), BeautifyButton);
+        SyncRestoreButton();
+        var panel = new StackPanel { Spacing = 10, Width = 300 };
+        var master = new Grid { ColumnSpacing = 10 };
+        master.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        master.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        master.Children.Add(new TextBlock { Text = "自动美化", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var autoSwitch = new ToggleSwitch { IsOn = _beautify, MinWidth = 0, OnContent = "", OffContent = "", Margin = new Thickness(0, 0, -10, 0) };
+        Grid.SetColumn(autoSwitch, 1); master.Children.Add(autoSwitch);
+        panel.Children.Add(new Border
+        {
+            Background = Res("AccentFaint"), BorderBrush = Res("DialogBorder"), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(13), Padding = new Thickness(12, 8, 12, 8), Child = master
+        });
+        panel.Children.Add(new TextBlock { Text = "美化字体", FontSize = 11, Foreground = Res("TextTertiary"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        var fontGrid = new Grid { ColumnSpacing = 7, RowSpacing = 7 };
+        fontGrid.ColumnDefinitions.Add(new ColumnDefinition()); fontGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        for (var r = 0; r < Math.Max(1, (BeautifyFonts.Installed.Count + 1) / 2); r++) fontGrid.RowDefinitions.Add(new RowDefinition());
+        var fontButtons = new List<Button>();
+        void RefreshFonts()
+        {
+            foreach (var b in fontButtons)
+            {
+                var on = (string)b.Tag == _beautifyFont;
+                b.Background = on ? Res("AccentSoft") : Res("Surface");
+                b.BorderBrush = on ? Res("Accent") : Res("DialogBorder");
+            }
+        }
+        for (var i = 0; i < BeautifyFonts.Installed.Count; i++)
+        {
+            var f = BeautifyFonts.Installed[i];
+            var stack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            stack.Children.Add(new TextBlock { Text = "永", FontFamily = new FontFamily(f.Uri ?? f.Family), FontSize = 23, VerticalAlignment = VerticalAlignment.Center });
+            stack.Children.Add(new TextBlock { Text = f.Label, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+            var b = new Button
+            {
+                Content = stack, Tag = f.Family, Height = 50, Padding = new Thickness(8, 4, 6, 4),
+                CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left
+            };
+            b.Click += (_, _) =>
+            {
+                _beautifyFont = f.Family;
+                AppSettings.SetBeautify(_beautify, _beautifyFont);
+                RestyleAllTexts();
+                RefreshFonts();
+            };
+            Grid.SetRow(b, i / 2); Grid.SetColumn(b, i % 2);
+            fontGrid.Children.Add(b); fontButtons.Add(b);
+        }
+        RefreshFonts();
+        panel.Children.Add(fontGrid);
+        var actionRow = new Grid { ColumnSpacing = 7 };
+        actionRow.ColumnDefinitions.Add(new ColumnDefinition()); actionRow.ColumnDefinitions.Add(new ColumnDefinition());
+        var restore = new Button { Content = "还原为手写", Height = 34, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), Background = Res("Surface"), BorderBrush = Res("DialogBorder"), IsEnabled = _canRestoreTexts, FontSize = 12 };
+        var manual = new Button { Content = "手动圈选美化", Height = 34, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), Background = Res("Surface"), BorderBrush = Res("DialogBorder"), FontSize = 12 };
+        Grid.SetColumn(manual, 1); actionRow.Children.Add(restore); actionRow.Children.Add(manual);
+        panel.Children.Add(actionRow);
+        var prefs = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        var single = new CheckBox { Content = "单字优先", IsChecked = AppSettings.BeautifySingle, FontSize = 11.5, MinWidth = 0 };
+        var memory = new CheckBox { Content = "字形记忆", IsChecked = AppSettings.PersonalGlyphsEnabled, FontSize = 11.5, MinWidth = 0 };
+        prefs.Children.Add(single); prefs.Children.Add(memory); panel.Children.Add(prefs);
+        // 1.8.11：纯数字/纯序号块（不含汉字）也自动美化。默认关；单独一行避免 300 宽面板溢出。
+        var digits = new CheckBox { Content = "数字/序号也美化（更严阈值）", IsChecked = AppSettings.BeautifyDigitsAuto, FontSize = 11.5, MinWidth = 0 };
+        panel.Children.Add(digits);
+        FocusDialog.SetAnchor(BeautifyButton);
+        var dialog = new FocusDialog
+        {
+            Title = "字迹美化", CompactBadge = AppSettings.BeautifyLineOcrAuto ? "高置信才替换" : "",
+            QuickPanel = true, Content = panel, XamlRoot = Root.XamlRoot, Anchor = BeautifyButton
+        };
+        StyleDialog(dialog);
+        autoSwitch.Toggled += (_, _) =>
+        {
+            if (autoSwitch.IsOn == _beautify) return;
+            if (autoSwitch.IsOn) ShowBeautify(); else HideBeautify();
+        };
+        single.Click += (_, _) => AppSettings.SetBeautifySingle(single.IsChecked == true);
+        memory.Click += (_, _) => AppSettings.SetPersonalGlyphsEnabled(memory.IsChecked == true);
+        digits.Click += (_, _) =>
+        {
+            AppSettings.SetBeautifyDigitsAuto(digits.IsChecked == true);
+            InkProbe.Log($"BEAUTIFY digitsAuto={digits.IsChecked == true}");
+        };
+        restore.Click += (_, _) => { dialog.Hide(); _ = RestoreTextsAsync(); };
+        manual.Click += (_, _) =>
+        {
+            dialog.Hide();
+            _tool = ToolKind.Lasso; ApplyTool(); UpdateButtons(); SyncToolUi();
+        };
+        await dialog.ShowAsync();
     }
 
     /// <summary>菜单内容与 ShowAt 分开，自检才能直接数项、看灰显状态。</summary>
@@ -1399,10 +1724,12 @@ public sealed partial class MainWindow
         var flyout = new MenuFlyout();
 
         // ---- 开关：菜单里是唯一关掉自动美化的入口 ----
+        var autoAllowed = AppSettings.BeautifyAutoCommit || AppSettings.BeautifyLineOcrAuto;
         var toggle = new ToggleMenuFlyoutItem
         {
-            Text = "自动美化 · 写完自动变成字体字",
-            IsChecked = true,
+            Text = AppSettings.BeautifyLineOcrAuto ? "自动美化（高置信才替换）" : AppSettings.BeautifyAutoCommit ? "自动美化" : "自动美化（校准模型接入前暂停）",
+            IsChecked = autoAllowed && _beautify,
+            IsEnabled = autoAllowed,
             Height = 38
         };
         toggle.Click += (_, _) =>
@@ -1413,11 +1740,18 @@ public sealed partial class MainWindow
             flyout.Hide();
         };
         flyout.Items.Add(toggle);
+        if (!autoAllowed)
+            flyout.Items.Add(new MenuFlyoutItem
+            {
+                Text = "当前仅保留：套索圈选后手动美化",
+                IsEnabled = false,
+                Height = 34
+            });
 
         // ---- 单字也美化：0.9.68 起默认开，直接采信识别器首选 ----
         var single = new ToggleMenuFlyoutItem
         {
-            Text = "单字也美化 · 直接采信识别器首选",
+            Text = "单字也美化",
             IsChecked = AppSettings.BeautifySingle,
             Height = 38
         };
@@ -1430,12 +1764,26 @@ public sealed partial class MainWindow
         };
         flyout.Items.Add(single);
 
+        // ---- 1.8.11：纯数字/纯序号块（不含汉字）也自动美化，默认关，与设置弹窗里的同项 ----
+        var digits = new ToggleMenuFlyoutItem
+        {
+            Text = "数字/序号也美化",
+            IsChecked = AppSettings.BeautifyDigitsAuto,
+            Height = 38
+        };
+        digits.Click += (_, _) =>
+        {
+            AppSettings.SetBeautifyDigitsAuto(digits.IsChecked);
+            InkProbe.Log($"BEAUTIFY digitsAuto={digits.IsChecked}");
+        };
+        flyout.Items.Add(digits);
+
         // ---- 0.9.87：个人字形记忆 ----
         // 用户用套索改过一次的字，形状再写一遍时优先按记忆认。
         // 开关只影响后续识别，不删样本；清空才真正删库。
         var memory = new ToggleMenuFlyoutItem
         {
-            Text = $"字形记忆 · 改过的字下次直接认（已记 {PersonalGlyphs.CharCount} 字）",
+            Text = "字形记忆",
             IsChecked = AppSettings.PersonalGlyphsEnabled,
             Height = 38
         };
@@ -1448,9 +1796,7 @@ public sealed partial class MainWindow
 
         var forget = new MenuFlyoutItem
         {
-            Text = PersonalGlyphs.Count > 0
-                ? $"清空字形记忆（{PersonalGlyphs.Count} 条样本）"
-                : "清空字形记忆（还没有样本）",
+            Text = "清空字形记忆",
             IsEnabled = PersonalGlyphs.Count > 0,
             Height = 38
         };
@@ -1495,7 +1841,7 @@ public sealed partial class MainWindow
 
         var restore = new MenuFlyoutItem
         {
-            Text = _canRestoreTexts ? "还原为手写" : "还原为手写（这一页没有可还原的字）",
+            Text = "还原为手写",
             IsEnabled = _canRestoreTexts,
             Height = 38
         };
@@ -1564,7 +1910,11 @@ public sealed partial class MainWindow
             {
                 if (page.Texts.Count == 0) continue;
 
-                foreach (var text in page.Texts) text.Font = _beautifyFont;
+                foreach (var text in page.Texts)
+                {
+                    text.Font = _beautifyFont;
+                    RefitTextToSlot(text);
+                }
 
                 RenderTexts(page);
                 session.Dirty.Add(page.Index);
@@ -1574,12 +1924,48 @@ public sealed partial class MainWindow
         ScheduleSave();
     }
 
+    /// <summary>
+    /// 换字体后从原始槽位/原始字号重新量真实字宽，必要时缩字号以回到原书写宽度。
+    /// 旧实现只换 FontFamily，宽字体会直接压到邻字；现在每次换字体都走同一度量函数。
+    /// 不把字号压到 9 DIP 以下：宁可保留最小可读字号，也不把字挤成不可辨的细条。
+    /// </summary>
+    private static void RefitTextToSlot(TextObject text)
+    {
+        // 不在当前页、还没经过 RenderTexts 的老对象：先把当时的字号/宽度固化成槽位快照，
+        // 否则第一次换字体后再渲染会把已缩小的结果误当成原始槽位，来回切换越缩越小。
+        if (text.FitFontSize <= 0) text.FitFontSize = Math.Clamp(text.FontSize, 8, 200);
+        if (text.FitWidth <= 0) text.FitWidth = Math.Max(text.Width, text.RenderWidth);
+        var baseSize = Math.Clamp(text.FitFontSize > 0 ? text.FitFontSize : text.FontSize, 8, 200);
+        var slot = text.FitWidth > 0 ? text.FitWidth : Math.Max(text.Width, text.RenderWidth);
+        var measured = InkBeautify.MeasureTextWidth(text.Text, text.Font, baseSize);
+        var newSize = baseSize;
+        if (measured > 0 && slot > 0 && measured > slot + 0.01)
+        {
+            var wanted = Math.Max(Math.Min(baseSize, 9.0), baseSize * slot / measured);
+            newSize = Math.Clamp(wanted, 8, 200);
+            measured = InkBeautify.MeasureTextWidth(text.Text, text.Font, newSize);
+        }
+        text.FontSize = newSize;
+        text.Height = newSize;
+        if (measured > 0) text.Width = measured;
+        text.RenderWidth = 0;
+        text.RenderHeight = 0;
+        text.RenderAdvances = null;
+    }
+
     // ==================== 手写美化：识别与替换 ====================
 
     /// <summary>抬笔后延迟一点再分析：连着写的时候不要在每一笔都跑一次。</summary>
     private void ScheduleBeautify(PageView page)
     {
         if (!_beautify || _active is null) return;
+        // 1.8.1 安全闸：系统 InkAnalyzer 没有可校准置信度，真机仍会把连笔片段自动改成错词。
+        // 在行级模型与独立校准集验收前，默认不自动提交；“圈选→美化”仍由用户主动触发。
+        if (!AppSettings.BeautifyAutoCommit && !AppSettings.BeautifyLineOcrAuto)
+        {
+            InkProbe.Log("BEAUTIFY auto suppressed: uncalibrated recognizer (manual lasso only)");
+            return;
+        }
 
         // 只有笔类才有「手写」可言；橡皮擦掉的、激光笔临时的、套索框选的都不算。
         // 胶带（0.9.29）也排除：贴完一段胶带不该顺手把整页重认一遍 ——
@@ -1595,10 +1981,21 @@ public sealed partial class MainWindow
 
         _beautifyPage = page;
         _beautifyToken++;          // 内容变了，正在等结果的旧分析作废
+        _beautifyTransientFailures = 0;
 
         _beautifyTimer?.Stop();
+        if (_beautifyTimer is not null)
+            _beautifyTimer.Interval = TimeSpan.FromMilliseconds(BeautifyQuietMs);
         _beautifyTimer?.Start();
     }
+
+    /// <summary>
+    /// 笔尖是否仍处于“正在写”状态。_writingDown 只覆盖系统墨迹路径；
+    /// 圆珠笔/直尺自绘时 ProgramInkTakeover=true，_writingDown 恒 false，必须单独看 _rulerDrawing。
+    /// 否则定时器会在下一笔写到一半时分析旧前缀，把半行当完整输入。
+    /// </summary>
+    private bool IsInkDownForBeautify =>
+        _writingDown || (_rulerDrawing && !_rulerLine);
 
     private async void BeautifyTimer_Tick(object? sender, object e)
     {
@@ -1608,7 +2005,7 @@ public sealed partial class MainWindow
 
         // 笔还按着（正在写）：等这一笔抬起来再说。
         // 美化一次判定就会把当前的笔画记成「已判定」，写到一半跑去判定等于把半行冻住。
-        if (_writingDown)
+        if (IsInkDownForBeautify)
         {
             _beautifyTimer?.Start();
             return;
@@ -1625,7 +2022,213 @@ public sealed partial class MainWindow
             return;
         }
 
-        await BeautifyPageAsync(page, null);
+        if (AppSettings.BeautifyLineOcrAuto)
+            await BeautifyLineOcrAutoAsync(page);
+        else
+            await BeautifyPageAsync(page, null);
+    }
+
+    /// <summary>
+    /// 1.8.1 新自动路径：离线行级 PP-OCRv5 逐独立书写块识别，只用保守闸门自动提交
+    /// 高置信、含汉字的短块；低置信/公式/图形保持手写。旧未校准 InkAnalyzer 自动提交仍关闭。
+    /// 与手动美化共用原件备份、原子提交、单步撤销和套索可还原，失败不改页面。
+    /// </summary>
+    private async Task<bool> BeautifyLineOcrAutoAsync(PageView page)
+    {
+        if (_active is not { } session || !session.Pages.Contains(page)) return false;
+        if (_busy || page.Container is not { } container) return false;
+        if (_beautifying) { _beautifyPage = page; _beautifyTimer?.Start(); return false; }
+        if (!LineOcrRecognizer.Available)
+        {
+            InkProbe.Log("LINEO AUTO unavailable; keep handwriting");
+            return false;
+        }
+
+        _beautifying = true;
+        var epoch = _beautifyEpoch;
+        var accepted = new List<(List<InkStroke> Source, TextObject Text)>();
+        var rejected = new HashSet<uint>();
+        List<InkStroke> all;
+        try
+        {
+            var tapes = TapeStrokeIds(page);
+            all = container.GetStrokes().Where(s => !tapes.Contains(s.Id) && !s.DrawingAttributes.DrawAsHighlighter).ToList();
+            if (all.Count == 0) return false;
+            var targetIds = all.Where(s => !page.BeautifySettled.Contains(s.Id) && !page.RestoredIds.Contains(s.Id))
+                               .Select(s => s.Id).ToHashSet();
+            if (targetIds.Count == 0) return false;
+
+            var boxes = new List<InkBox>(all.Count);
+            for (var i = 0; i < all.Count; i++)
+            {
+                var r = all[i].BoundingRect;
+                boxes.Add(new InkBox(i, r.Left, r.Top, r.Right, r.Bottom));
+            }
+            var blocks = HandwritingLayout.GroupLinesAndBlocks(boxes);
+            InkProbe.Log($"LINEO AUTO page={page.Index} strokes={all.Count} target={targetIds.Count} blocks={blocks.Count}");
+            foreach (var block in blocks.OrderBy(b => b.Top).ThenBy(b => b.Left))
+            {
+                var subset = block.Indices.Select(i => all[i]).ToList();
+                var allTarget = subset.All(s => targetIds.Contains(s.Id) && !page.RestoredIds.Contains(s.Id));
+                if (!allTarget)
+                {
+                    // 混有旧笔/已还原笔的块绝不自动动；只把其中的新笔记为已判定，避免每次抬笔重复尝试。
+                    foreach (var s in subset) if (targetIds.Contains(s.Id)) rejected.Add(s.Id);
+                    continue;
+                }
+                if (subset.Count < LineOcrAutoGate.MinStrokes || block.Height < LineOcrAutoGate.MinBlockHeight)
+                {
+                    foreach (var s in subset) rejected.Add(s.Id);
+                    continue;
+                }
+
+                var res = await LineOcrRecognizer.RecognizeStrokesAsync(subset);
+                if (!res.Available || res.Error is not null)
+                {
+                    InkProbe.Log($"LINEO AUTO transient {res.Error}; keep unsettled");
+                    return false;
+                }
+                var gate = LineOcrAutoGate.Decide(res.Text, res.AverageConfidence, res.MinConfidence,
+                    subset.Count, block.Width, block.Height, AppSettings.BeautifyDigitsAuto);
+                InkProbe.Log($"LINEO AUTO block n={subset.Count} pos=({block.Left:F0},{block.Top:F0}) "
+                             + $"text='{res.Text}' avg={res.AverageConfidence:F3} min={res.MinConfidence:F3} "
+                             + $"accept={gate.Accept} why={gate.Reason}");
+                if (!gate.Accept)
+                {
+                    foreach (var s in subset) rejected.Add(s.Id);
+                    continue;
+                }
+
+                var resolvedFont = BeautifyFonts.Resolve(_beautifyFont);
+                var fs = Math.Clamp(block.Height / 0.86, 9.0, 160.0);
+                var slot = Math.Max(4.0, block.Width * 0.97);
+                var measured = InkBeautify.MeasureTextWidth(res.Text, resolvedFont, fs);
+                if (measured <= 0)
+                {
+                    InkProbe.Log("LINEO AUTO no-font-metrics; keep handwriting");
+                    foreach (var s in subset) rejected.Add(s.Id);
+                    continue;
+                }
+                if (measured > slot)
+                {
+                    fs *= slot / measured;
+                    if (fs < 9.0)
+                    {
+                        InkProbe.Log($"LINEO AUTO would-shrink-below-9 fs={fs:F1}; keep handwriting");
+                        foreach (var s in subset) rejected.Add(s.Id);
+                        continue;
+                    }
+                    measured = InkBeautify.MeasureTextWidth(res.Text, resolvedFont, fs);
+                }
+                var argb = DominantInkArgb(subset);
+                var text = new TextObject
+                {
+                    Text = res.Text, X = block.Left, Y = block.Top + block.Height / 2 - fs / 2,
+                    Width = measured, Height = fs, FontSize = fs, Font = resolvedFont, Argb = argb,
+                    FitWidth = slot, FitFontSize = fs
+                };
+
+                // 与手动路径同样的 ISF 原件备份；一份失败整轮零改动，不先把字删掉再发现不能还原。
+                var temp = new Windows.UI.Input.Inking.InkStrokeContainer();
+                var rebuilt = new List<InkStroke>(subset.Count);
+                foreach (var s in subset) if (RebuildStroke(s) is { } one) rebuilt.Add(one);
+                temp.AddStrokes(rebuilt);
+                if (rebuilt.Count != subset.Count || temp.GetStrokes().Count != subset.Count)
+                {
+                    InkProbe.Log("LINEO AUTO backup-count-mismatch; abort zero-change");
+                    return false;
+                }
+                var isf = await InkSerializer.SaveAsync(temp);
+                if (isf is not { Length: > 0 }) return false;
+                text.Strokes = isf;
+                accepted.Add((subset, text));
+            }
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("LINEO AUTO fail " + ex.GetType().Name + " " + ex.Message);
+            return false;
+        }
+        finally { _beautifying = false; }
+
+        if (epoch != _beautifyEpoch || _active is not { } active || !ReferenceEquals(_active, active)
+            || !active.Pages.Contains(page) || !ReferenceEquals(page.Container, container))
+        {
+            InkProbe.Log("LINEO AUTO discard stale snapshot");
+            return false;
+        }
+        var liveIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+        if (accepted.Any(c => c.Source.Any(s => !liveIds.Contains(s.Id))))
+        {
+            InkProbe.Log("LINEO AUTO abort changed-source");
+            return false;
+        }
+        if (accepted.Count == 0)
+        {
+            SettleBeautify(page, container, all.Where(s => rejected.Contains(s.Id)));
+            InkProbe.Log($"LINEO AUTO none accepted rejected={rejected.Count}; all stay handwritten");
+            return false;
+        }
+
+        var toRemove = accepted.SelectMany(c => c.Source).Distinct().ToList();
+        var texts = accepted.Select(c => c.Text).ToList();
+        var wasEvents = _suppressInkEvents;
+        var wasUndo = _suppressUndo;
+        _suppressInkEvents = true;
+        _suppressUndo = true;
+        var applied = false;
+        try
+        {
+            RemoveStrokes(container, toRemove);
+            page.Texts.AddRange(texts);
+            RenderTexts(page);
+            var after = container.GetStrokes().Select(s => s.Id).ToHashSet();
+            if (toRemove.Any(s => after.Contains(s.Id))) throw new InvalidOperationException("source still present");
+            applied = true;
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("LINEO AUTO commit fail -> rollback " + ex.GetType().Name + " " + ex.Message);
+            try
+            {
+                foreach (var t in texts) page.Texts.Remove(t);
+                RenderTexts(page);
+                var back = new List<InkStroke>();
+                foreach (var s in toRemove) if (RebuildStroke(s) is { } one) back.Add(one);
+                container.AddStrokes(back);
+                InkProbe.Log($"LINEO AUTO rollback restored={back.Count}/{toRemove.Count}");
+            }
+            catch (Exception rb) { InkProbe.Log("LINEO AUTO ROLLBACK FAIL " + rb.Message); }
+        }
+        finally { _suppressInkEvents = wasEvents; _suppressUndo = wasUndo; }
+        if (!applied) return false;
+
+        SettleBeautify(page, container, all.Where(s => rejected.Contains(s.Id)));
+        if (!_suppressUndo)
+            Record(new UndoStep
+            {
+                Page = page.Index, LayerId = ActiveLayerId(page), Removed = toRemove, TextAdded = texts
+            });
+        MarkDirty(page.Index);
+        InkProbe.Log($"LINEO AUTO applied page={page.Index} blocks={accepted.Count} strokes={toRemove.Count} "
+                     + $"rejectedStrokes={rejected.Count} font={_beautifyFont}");
+        SyncRestoreButton();
+        ScheduleSave();
+        return true;
+    }
+
+    private static uint DominantInkArgb(List<InkStroke> strokes)
+    {
+        var counts = new Dictionary<uint, int>();
+        foreach (var s in strokes)
+        {
+            var c = s.DrawingAttributes.Color;
+            var argb = InkTheme.ToArgb(InkTheme.Canonical(Windows.UI.Color.FromArgb(c.A, c.R, c.G, c.B)));
+            counts[argb] = counts.TryGetValue(argb, out var n) ? n + 1 : 1;
+        }
+        uint best = 0xFF1E1B17; var max = 0;
+        foreach (var (argb, n) in counts) if (n > max) { best = argb; max = n; }
+        return best;
     }
 
     /// <summary>
@@ -1639,7 +2242,7 @@ public sealed partial class MainWindow
         try
         {
             foreach (var stroke in container.GetStrokes())
-                if (!page.BeautifySettled.Contains(stroke.Id)) return true;
+                if (!page.BeautifySettled.Contains(stroke.Id) && !page.RestoredIds.Contains(stroke.Id)) return true;
         }
         catch
         {
@@ -1752,6 +2355,7 @@ public sealed partial class MainWindow
         if (_active is not { } session || !session.Pages.Contains(page)) return false;
         if (_busy) return false;
         if (page.Container is not { } container) return false;
+        var lasso = only is not null;
 
         // 上一轮还没跑完：让 timer 稍后再来，别两边同时改容器
         if (_beautifying)
@@ -1760,180 +2364,250 @@ public sealed partial class MainWindow
             return false;
         }
 
-        _beautifying = true;
-        var epoch = _beautifyEpoch;
-
-        // 自动模式要排除两类笔画：
-        //   ① 用户点过「还原手写」的行（RestoredIds）；
-        //   ② 上一轮已经判定过、当时没美化的（BeautifySettled）—— 0.9.18 的「各自独立」。
-        // 两类合成一份传下去：InkBeautify 里是「片段里出现任一被排除的笔画就整段跳过」。
+        // 1.8.1：自动模式送“整页未还原笔迹”作只读行上下文，只有尚未判定且未还原的笔是本次目标。
+        // 旧版只把新笔送进 InkAnalyzer，写到一半/停顿后变成半个字或一个偏旁，是最常见的错字来源。
+        // InkBeautify 的 onlyIds 只决定可改哪些笔；上下文笔仍参与分组，但永远不会被消费。
+        var allStrokes = WithoutTapeStrokes(page, container) ?? [.. container.GetStrokes()];
+        HashSet<uint> targetIds;
         IReadOnlyCollection<uint>? exclude = null;
-        if (only is null && (page.RestoredIds.Count > 0 || page.BeautifySettled.Count > 0))
+        IReadOnlyCollection<uint>? hardExclude = null;
+        if (lasso)
         {
+            targetIds = new HashSet<uint>(only!);
+        }
+        else
+        {
+            targetIds = new HashSet<uint>();
+            foreach (var s in allStrokes)
+                if (!page.BeautifySettled.Contains(s.Id) && !page.RestoredIds.Contains(s.Id))
+                    targetIds.Add(s.Id);
+            if (targetIds.Count == 0) return false;
+
             var merged = new HashSet<uint>(page.RestoredIds);
             merged.UnionWith(page.BeautifySettled);
             exclude = merged;
+            hardExclude = page.RestoredIds.Count > 0 ? page.RestoredIds : null;
         }
 
-        // 0.9.40：「还原手写」是用户逐行的明确选择，任何一笔都不许再碰；
-        // 其余 exclude（上一轮落败的旧笔迹）只挡「整段全是旧笔迹」的行，
-        // 让用户先写几个字、再补成一整句时这一行能重新判定（否则永远美化不了）。
-        // 套索是用户主动圈的，不受还原记录限制。
-        IReadOnlyCollection<uint>? hardExclude =
-            only is null && page.RestoredIds.Count > 0 ? page.RestoredIds : null;
+        _beautifying = true;
+        var epoch = _beautifyEpoch;
 
         BeautifyResult result;
         List<InkStroke> fed;
         try
         {
-            // 0.9.40：普通文字仍是 2 字起判（孤立单字容易被凑成「毗」「硪」
-            // 这类一眼假的生僻字），套索是用户主动圈的，允许单字。
-            // 序号「1.」「(2)」只有一个数字，在 InkBeautify 里单独放宽。
-            // 「一大段字没美化」靠的是不再整行否决、逐字切分，不是降门槛。
-            //
-            // 还原过 / 已判定过的手写不在自动美化范围内（套索手动美化不受限）。
-            var minHan = only is not null ? 1 : 2;
+            var minHan = lasso ? 1 : 2;
+            fed = allStrokes;
+            InkProbe.Log($"BEAUTIFY feed page={page.Index} mode={(lasso ? "lasso" : "auto")} "
+                         + $"context={fed.Count} target={targetIds.Count} all={container.GetStrokes().Count} "
+                         + $"settled={page.BeautifySettled.Count} restored={page.RestoredIds.Count} "
+                         + $"safeMode={AppSettings.BeautifySafeMode}");
 
-            // 0.9.81 核心：自动模式只送「新写的笔」进识别器，老笔一个都不送。
-            // 这样老字（含认不准保持手写的、还原过的）不存在被重新认一遍的可能，
-            // 从源头掐掉「点一下美化 / 接着写新字，老字跟着变成错字」。
-            // 套索模式（only 非空）是用户主动圈的，保持原来的全量行为 —— 他圈哪些
-            // 就只认哪些，认不准的可以靠圈选逐个指定。
-            // 两种模式都走「直接喂笔迹」重载：识别与判据是同一套，只是识别器
-            // 看到的笔迹集合不同（新笔 / 圈中的笔 + 剔掉胶带色带）。
-            fed = only is null
-                ? NewStrokesForBeautify(page, container)
-                : WithoutTapeStrokes(page, container) ?? [.. container.GetStrokes()];
-
-            // 取证：自动模式下 fed 必须只含新笔（fed << 总数、settled 越多差越大）。
-            // 老笔一旦混进 fed，就会被重认成错字——这条日志是「只送新笔」是否生效的直证。
-            InkProbe.Log($"BEAUTIFY feed page={page.Index} mode={(only is null ? "auto" : "lasso")} "
-                         + $"fed={fed.Count} all={container.GetStrokes().Count} "
-                         + $"settled={page.BeautifySettled.Count} restored={page.RestoredIds.Count}");
-
-            result = await InkBeautify.RunAsync(fed, _beautifyFont, only, minHan, exclude, hardExclude);
+            result = await InkBeautify.RunAsync(
+                fed, _beautifyFont, targetIds, minHan, exclude, hardExclude, selectedByUser: lasso);
         }
         catch (Exception ex)
         {
             InkProbe.Log("BEAUTIFY fail " + ex);
-            return false;
+            result = new BeautifyResult { TransientFailure = true };
+            result.Notes.Add("beautify-exception=" + ex.GetType().Name);
+            // finally 复位后走统一的重试/日志路径
+            goto analyzed;
         }
         finally
         {
             _beautifying = false;
         }
 
-        // 这一轮判定过的笔画记账：不管美化成没成功，同一批墨迹都不再参与下一轮自动美化。
-        //
-        // 必须在 epoch 作废判断**之前**记 —— 否则切页/清空那一刻这一轮白算，
-        // 回到这页又要把同样的笔迹重认一遍，正是「写到一半整页乱掉」的来源。
-        // 套索模式不记账：那是用户主动圈的一次，圈完就该只影响这一次。
-        if (only is null) SettleBeautify(page, container, fed);
+    analyzed:
+        // 切页/回首页/清空/撤销会让 epoch 前进；页面换了活动层则 Container 引用变化。
+        // 分析期间落新笔不算作废——旧结果只消费自己的 target，新笔不在 result.Taken 里。
+        if (epoch != _beautifyEpoch || _active is not { } active || !active.Pages.Contains(page)
+            || !ReferenceEquals(page.Container, container))
+        {
+            InkProbe.Log($"BEAUTIFY discard stale page={page.Index} epoch={epoch}/{_beautifyEpoch}");
+            return false;
+        }
 
-        // 只有「切走了 / 清空了」才作废。用户接着写下一笔不算 —— 那正是最常见的用法，
-        // 作废等于永远不生效（见 _beautifyEpoch 的说明）。
-        if (epoch != _beautifyEpoch) return false;
-
-        // 失败也要留下识别过程：判断「为什么没美化」全靠这几行
         foreach (var note in result.Notes) InkProbe.Log("  " + note);
 
-        // 没有可美化的行时也要留一行汇总（含当前工具）。
-        // 用户报「这支笔美化不了」时，日志里 tool 是唯一的现场证据：
-        // 实测识别器对笔的类型完全不敏感，真正挡住的只可能是上面那些判据。
+        if (result.TransientFailure)
+        {
+            InkProbe.Log($"BEAUTIFY transient page={page.Index} mode={(lasso ? "lasso" : "auto")}");
+            if (!lasso) ArmBeautifyTransientRetry(page);
+            return false;
+        }
+        _beautifyTransientFailures = 0;
+
         if (!result.Any && !result.AnyTidy)
         {
+            // 1.8.1：没有产出≠已经处理过。旧版在这里仍把这些笔记成 BeautifySettled，
+            // 一次瞬时失败或一个暂时不达标的半行就被永久跳过。现在保持未判定，下一笔/下次可重试。
             InkProbe.Log($"BEAUTIFY none page={page.Index} tool={_tool} "
                          + $"strokes={container.GetStrokes().Count} font={_beautifyFont}");
             return false;
         }
 
-        if (_active is not { } active || !active.Pages.Contains(page)) return false;
-
-        // 0.9.67：认不准的短数字走笔迹规整（去抖 + 拉直），不硬凑印刷字。
-        // 这里就地把旧笔换成规整后的新笔。用 _suppressInkEvents 挡住 StrokesCollected，
-        // 免得新笔被当成「用户新写的」触发记撤销 / 认形状 / 再排一轮美化。
-        if (result.AnyTidy)
+        // 所有要动的原笔迹必须此刻仍在同一个容器里，否则说明期间被擦除/撤销/换层。
+        var requiredIds = new HashSet<uint>();
+        foreach (var s in result.Taken) requiredIds.Add(s.Id);
+        foreach (var pair in result.TidyPairs)
+            foreach (var s in pair.Old) requiredIds.Add(s.Id);
+        var liveIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+        if (!requiredIds.IsSubsetOf(liveIds))
         {
-            var wasSuppress = _suppressInkEvents;
-            _suppressInkEvents = true;
-            var replacedOld = new List<InkStroke>();
-            var replacedNew = new List<InkStroke>();
-            try
+            InkProbe.Log($"BEAUTIFY abort changed-source page={page.Index} "
+                         + $"need={requiredIds.Count} missing={requiredIds.Count(id => !liveIds.Contains(id))}");
+            return false;
+        }
+
+        // 1.8.1：手动圈选也先展示识别结果，由用户核对/改字/取消，绝不再点一下就直接替换。
+        // 真实试用中系统把“1、力学。”里的汉字段认成“人力学”；没有确认步骤时用户只能事后还原。
+        if (lasso && (result.Any || result.AnyTidy))
+        {
+            if (!await ConfirmBeautifyPreviewAsync(result))
             {
-                foreach (var pair in result.TidyPairs)
+                InkProbe.Log($"BEAUTIFY manual cancelled page={page.Index}");
+                return false;
+            }
+            // 对话框期间用户可能切页、撤销、擦除或换层：确认后重新验证。
+            liveIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+            if (epoch != _beautifyEpoch || _active is not { } confirmActive
+                || !ReferenceEquals(confirmActive, active) || !confirmActive.Pages.Contains(page)
+                || !ReferenceEquals(page.Container, container) || !requiredIds.IsSubsetOf(liveIds))
+            {
+                InkProbe.Log($"BEAUTIFY abort changed-during-confirm page={page.Index}");
+                return false;
+            }
+        }
+
+        // —— 提交前准备：先把每一行原笔迹真正序列化好，全部成功才允许改页面 ——
+        // 任何一行失败都返回 false，零删除、零添加、零撤销；旧版 catch 后继续删是数据丢失入口。
+        if (result.Any)
+        {
+            if (result.Texts.Count != result.Rows.Count)
+            {
+                InkProbe.Log($"BEAUTIFY abort layout texts={result.Texts.Count} rows={result.Rows.Count}");
+                return false;
+            }
+            for (var i = 0; i < result.Texts.Count; i++)
+            {
+                try
                 {
-                    RemoveStrokes(container, pair.Old);
-                    container.AddStrokes(pair.New);
-                    replacedOld.AddRange(pair.Old);
-                    replacedNew.AddRange(pair.New);
+                    var source = result.Rows[i];
+                    if (source.Count == 0) throw new InvalidOperationException("empty source row");
+                    var temp = new Windows.UI.Input.Inking.InkStrokeContainer();
+                    var row = new List<InkStroke>(source.Count);
+                    foreach (var one in source)
+                        if (RebuildStroke(one) is { } rebuilt) row.Add(rebuilt);
+
+                    temp.AddStrokes(row);
+                    if (row.Count != source.Count || temp.GetStrokes().Count != source.Count)
+                        throw new InvalidOperationException("backup stroke count mismatch");
+                    var isf = await InkSerializer.SaveAsync(temp);
+                    if (isf is not { Length: > 0 }) throw new InvalidOperationException("empty ISF");
+                    result.Texts[i].Strokes = isf;
+
+                    InkProbe.Log($"BEAUTIFY backup row={i} src={source.Count} "
+                                 + $"rebuilt={row.Count} inTemp={temp.GetStrokes().Count} isf={isf.Length}");
+                }
+                catch (Exception ex)
+                {
+                    InkProbe.Log($"BEAUTIFY backup failed -> abort row={i} {ex.GetType().Name} {ex.Message}");
+                    return false;
                 }
             }
-            finally { _suppressInkEvents = wasSuppress; }
-
-            // 新笔有新的 Id，补记 settled —— 否则每次抬笔都会把这段又规整一遍。
-            // 旧笔已删，RemoveWhere 会在下一轮 SettleBeautify 清掉它们的旧 Id。
-            // 不写 RestoredIds：那是「文字还原成手写」的专用记账，规整笔本就是手写，
-            // 塞进去只会让「还原手写」按钮误亮。
-            foreach (var s in replacedNew) page.BeautifySettled.Add(s.Id);
-
-            if (!_suppressUndo && replacedNew.Count > 0)
-                Record(new UndoStep
-                {
-                    Page = page.Index,
-                    LayerId = ActiveLayerId(page),
-                    Added = replacedNew,
-                    Removed = replacedOld
-                });
-
-            MarkDirty(page.Index);
-            InkProbe.Log($"BEAUTIFY tidy page={page.Index} groups={result.TidyPairs.Count} "
-                         + $"old={replacedOld.Count} new={replacedNew.Count}");
-
-            // 只有规整、没有文字替换：到此为止，别再记一个空的文字撤销步骤。
-            if (!result.Any) return true;
         }
 
-        // 给每一行把原笔迹留底（ISF）。
-        //
-        // 美化马上要把这些笔画从容器里删掉，不备份的话「还原为手写」就只剩 Ctrl+Z 一条路，
-        // 一存盘、撤销栈清空就彻底没救了。代价是文字对象大一截（一行几 KB），
-        // 换的是「任何时候都能改回手写」。
-        for (var i = 0; i < result.Texts.Count && i < result.Rows.Count; i++)
+        // SaveAsync 可以切换线程；恢复后必须重新核对会话、容器、代次和原件集合。
+        liveIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+        if (epoch != _beautifyEpoch || _active is not { } stillActive || !ReferenceEquals(_active, active)
+            || !stillActive.Pages.Contains(page) || !ReferenceEquals(page.Container, container)
+            || !requiredIds.IsSubsetOf(liveIds))
         {
+            InkProbe.Log($"BEAUTIFY abort changed-before-commit page={page.Index}");
+            return false;
+        }
+
+        // —— 原子提交：整个美化（规整 + 换文字）只记一步撤销。 ——
+        // 先删笔画再摆文字：反过来会有一帧两份内容同时显示。
+        var tidyOld = result.TidyPairs.SelectMany(p => p.Old).ToList();
+        var tidyNew = result.TidyPairs.SelectMany(p => p.New).ToList();
+        var removedOriginals = new List<InkStroke>();
+        var addedNow = new List<InkStroke>();
+        var wasInkEvents = _suppressInkEvents;
+        var wasUndo = _suppressUndo;
+        _suppressInkEvents = true;
+        _suppressUndo = true;
+        var applied = false;
+        try
+        {
+            foreach (var pair in result.TidyPairs)
+            {
+                foreach (var s in pair.Old) removedOriginals.Add(s);
+                RemoveStrokes(container, pair.Old);
+                // 先登记再 Add：即便 AddStrokes 部分成功后才抛/少加，回滚也能把已进去的新笔移走。
+                addedNow.AddRange(pair.New);
+                container.AddStrokes(pair.New);
+                var nowIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+                if (pair.New.Any(s => !nowIds.Contains(s.Id)))
+                    throw new InvalidOperationException("tidy add not committed");
+            }
+
+            if (result.Any)
+            {
+                foreach (var s in result.Taken) removedOriginals.Add(s);
+                RemoveStrokes(container, result.Taken);
+                page.Texts.AddRange(result.Texts);
+                RenderTexts(page);
+                var afterIds = container.GetStrokes().Select(s => s.Id).ToHashSet();
+                if (result.Taken.Any(s => afterIds.Contains(s.Id)))
+                    throw new InvalidOperationException("beautify source still present");
+            }
+            applied = true;
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log($"BEAUTIFY commit failed -> rollback {ex.GetType().Name} {ex.Message}");
             try
             {
-                var temp = new Windows.UI.Input.Inking.InkStrokeContainer();
+                // 只移走本次已经加进去的对象，再按几何把本次移走的原件重建回容器。
+                var stillThere = container.GetStrokes().Select(s => s.Id).ToHashSet();
+                var undoAdded = addedNow.Where(s => stillThere.Contains(s.Id)).ToList();
+                if (undoAdded.Count > 0) RemoveStrokes(container, undoAdded);
+                foreach (var t in result.Texts) page.Texts.Remove(t);
+                if (result.Any) RenderTexts(page);
 
-                // 跨容器直接 AddStrokes 会静默失败（墨迹层那个容器不接受外面搬来的笔画），
-                // 所以先按几何数据重建，再加进离线容器
-                var row = new List<InkStroke>(result.Rows[i].Count);
-                foreach (var source in result.Rows[i])
-                    if (RebuildStroke(source) is { } one) row.Add(one);
-
-                temp.AddStrokes(row);
-                result.Texts[i].Strokes = await InkSerializer.SaveAsync(temp);
-
-                InkProbe.Log($"BEAUTIFY backup row={i} src={result.Rows[i].Count} "
-                             + $"rebuilt={row.Count} inTemp={temp.GetStrokes().Count} "
-                             + $"isf={result.Texts[i].Strokes?.Length ?? 0}");
+                var restored = new List<InkStroke>(removedOriginals.Count);
+                foreach (var s in removedOriginals)
+                    if (RebuildStroke(s) is { } one) restored.Add(one);
+                if (restored.Count > 0) container.AddStrokes(restored);
+                InkProbe.Log($"BEAUTIFY rollback restored={restored.Count}/{removedOriginals.Count}");
             }
-            catch (Exception ex)
+            catch (Exception rollbackEx)
             {
-                InkProbe.Log("BEAUTIFY backup fail " + ex.Message);
+                InkProbe.Log($"BEAUTIFY ROLLBACK FAIL {rollbackEx.GetType().Name} {rollbackEx.Message}");
             }
         }
+        finally
+        {
+            _suppressInkEvents = wasInkEvents;
+            _suppressUndo = wasUndo;
+        }
+        if (!applied) return false;
 
-        // 先删笔画再摆文字：反过来会有那么一帧两份内容同时显示（重影）
-        RemoveStrokes(container, result.Taken);
-        page.Texts.AddRange(result.Texts);
-        RenderTexts(page);
+        // 规整后的新笔有新的 Id，必须继续排除在自动识别之外；被换掉的文字原件已不在容器。
+        foreach (var s in tidyNew) page.BeautifySettled.Add(s.Id);
+        SettleBeautify(page, container, []);
 
         if (!_suppressUndo)
         {
             Record(new UndoStep
             {
                 Page = page.Index,
-                Removed = result.Taken,
+                LayerId = ActiveLayerId(page),
+                Added = tidyNew,
+                Removed = removedOriginals,
                 TextAdded = result.Texts
             });
         }
@@ -1941,10 +2615,123 @@ public sealed partial class MainWindow
         MarkDirty(page.Index);
 
         InkProbe.Log($"BEAUTIFY page={page.Index} tool={_tool} lines={result.Texts.Count} "
-                     + $"strokes={result.Taken.Count} font={_beautifyFont}");
+                     + $"strokes={result.Taken.Count} tidy={result.TidyPairs.Count} "
+                     + $"removed={removedOriginals.Count} font={_beautifyFont} safeMode={AppSettings.BeautifySafeMode}");
 
         SyncRestoreButton();
+        if (_beautify && !lasso) ScheduleBeautify(page);
 
+        return true;
+    }
+
+    /// <summary>
+    /// 分析器瞬时失败后的有界指数退避。次数耗尽后保持笔迹未判定：
+    /// 用户下一次落笔仍会重新尝试，而不是像旧版那样把这次失败写成永久终态。
+    /// </summary>
+    private void ArmBeautifyTransientRetry(PageView page)
+    {
+        if (_beautifyTransientFailures >= BeautifyRetryMax)
+        {
+            InkProbe.Log($"BEAUTIFY retry exhausted page={page.Index}; will retry on next stroke");
+            _beautifyTransientFailures = 0;
+            _beautifyPage = null;
+            return;
+        }
+
+        _beautifyTransientFailures++;
+        var delay = BeautifyRetryBaseMs * (1 << (_beautifyTransientFailures - 1));
+        _beautifyPage = page;
+        if (_beautifyTimer is not null)
+        {
+            _beautifyTimer.Stop();
+            _beautifyTimer.Interval = TimeSpan.FromMilliseconds(delay);
+            _beautifyTimer.Start();
+        }
+        InkProbe.Log($"BEAUTIFY retry armed page={page.Index} attempt={_beautifyTransientFailures} delay={delay}ms");
+    }
+
+    /// <summary>
+    /// 1.8.1：手动套索美化的确认/改字对话框。没有“直接替换”的快捷键，默认按钮是保持手写；
+    /// 只有用户点主按钮且文字非空才返回 true。改字后在原槽位重新量宽，不改变圈选对应的笔迹备份。
+    /// </summary>
+    private async Task<bool> ConfirmBeautifyPreviewAsync(BeautifyResult result)
+    {
+        var body = new StackPanel { Spacing = 10, MinWidth = 300 };
+        body.Children.Add(new TextBlock
+        {
+            Text = "请核对系统识别结果。认错、缺字、多字时请直接改字，或点“保持手写”取消。",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = ThemeService.Brush("TextPrimary")
+        });
+
+        var boxes = new List<TextBox>(result.Texts.Count);
+        for (var i = 0; i < result.Texts.Count; i++)
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = result.Texts.Count == 1 ? "将替换为" : $"第 {i + 1} 段将替换为",
+                FontSize = 12,
+                Foreground = ThemeService.Brush("TextSecondary")
+            });
+            var box = new TextBox
+            {
+                Text = result.Texts[i].Text,
+                AcceptsReturn = false,
+                MinWidth = 280,
+                FontSize = 20,
+                TextWrapping = TextWrapping.NoWrap
+            };
+            boxes.Add(box);
+            body.Children.Add(box);
+        }
+        if (result.AnyTidy)
+            body.Children.Add(new TextBlock
+            {
+                Text = $"另会将 {result.TidyPairs.Count} 组未定字的笔画做轻微规整（不改成印刷字）。",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = ThemeService.Brush("TextSecondary")
+            });
+        body.Children.Add(new TextBlock
+        {
+            Text = "提示：序号和标点建议留在手写层，只圈选要换成印刷体的汉字；修改后的文字将从最小可读字号重新适配原位置。",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = ThemeService.Brush("TextTertiary")
+        });
+
+        var dialog = new FocusDialog
+        {
+            Title = "确认美化结果",
+            Content = new ScrollViewer
+            {
+                Content = body,
+                MaxHeight = Math.Clamp(Root.ActualHeight - 260, 180, 380),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            },
+            PrimaryButtonText = result.Any ? "按此文字替换" : "规整笔迹",
+            CloseButtonText = "保持手写",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Root.XamlRoot
+        };
+        StyleDialog(dialog);
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return false;
+
+        for (var i = 0; i < boxes.Count && i < result.Texts.Count; i++)
+        {
+            var edited = boxes[i].Text?.Trim() ?? "";
+            if (edited.Length == 0)
+            {
+                InkProbe.Log($"BEAUTIFY manual rejected empty text index={i}");
+                return false;
+            }
+            var old = result.Texts[i].Text;
+            if (!string.Equals(old, edited, StringComparison.Ordinal))
+            {
+                result.Texts[i].Text = edited;
+                RefitTextToSlot(result.Texts[i]);
+                InkProbe.Log($"BEAUTIFY manual corrected index={i} oldLen={old.Length} newLen={edited.Length}");
+            }
+        }
         return true;
     }
 
@@ -2358,9 +3145,8 @@ public sealed partial class MainWindow
     private Ellipse? _shapePrevEllipse;
     private Polyline? _shapePrevCurve;
 
-    // 0.9.120 坐标系预览：X/Y 两轴 + 4 条箭头短线 + 原点 O
+    // 坐标系预览：X/Y 两轴 + 4 条箭头短线（原点不标 O）
     private readonly List<Line> _shapeAxesPrevLines = new();
-    private TextBlock? _shapeAxesPrevO;
 
     /// <summary>按下这一下之前，图形按钮是不是已经选中了：区分「第一次点」和「再点一次」。</summary>
     private bool _shapePressedWasChecked;
@@ -2404,8 +3190,10 @@ public sealed partial class MainWindow
         FocusDialog.SetAnchor(ToolShape);
         dialog = new FocusDialog
         {
+            Title = "图形",
             Content = panel,
             QuickPanel = true,             // 编辑页工具栏小窗：右上角 ✓✕ 一个都不要
+            CompactBadge = "选择即应用",
             XamlRoot = Root.XamlRoot,
             Anchor = ToolShape,
             // 面板里全是几何示意图，没有说明文字可清理
@@ -2442,8 +3230,8 @@ public sealed partial class MainWindow
     /// </summary>
     private StackPanel BuildShapePanel(Action close)
     {
-        // 5×46 + 4×6 = 254（0.9.120 加了坐标系格），显式写宽度，小窗才不会被撑成默认 250
-        var panel = new StackPanel { Spacing = 6, Width = 262 };
+        // 5×48 + 4×6 = 264（0.9.120 加了坐标系格），显式写宽度，小窗才不会被撑成默认宽
+        var panel = new StackPanel { Spacing = 8, Width = 264 };
         var shapeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var dashRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
 
@@ -2487,7 +3275,22 @@ public sealed partial class MainWindow
         dashRow.Children.Add(solidCell);
         dashRow.Children.Add(dashedCell);
 
+        TextBlock SectionLabel(string text)
+        {
+            var label = new TextBlock
+            {
+                Text = text,
+                FontSize = 11.5,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = ThemeService.Brush("TextSecondary"),
+                Margin = new Thickness(2, 0, 0, 0)
+            };
+            return label;
+        }
+
+        panel.Children.Add(SectionLabel("形状"));
         panel.Children.Add(shapeRow);
+        panel.Children.Add(SectionLabel("线型"));
         panel.Children.Add(dashRow);
 
         Refresh();
@@ -2502,8 +3305,8 @@ public sealed partial class MainWindow
             // 复用工具栏那套「背景只由代码控制」的模板：默认 ToggleButton 样式会用
             // 自己的 Checked 高亮，和这里手工刷的选中底打架
             Style = ThemeService.Find("ToolToggle") as Style,
-            Width = 46,
-            Height = 40,
+            Width = 48,
+            Height = 44,
             Content = glyph
         };
 
@@ -2643,11 +3446,24 @@ public sealed partial class MainWindow
         const double ox = 4, oy = 16, ex = 18, ey = 3;   // 原点 / X 末端 / Y 末端（屏幕 Y 向下）
         Seg(ox, oy, ex, oy);                              // X 轴
         Seg(ox, oy, ox, ey);                              // Y 轴
-        Seg(ex, oy, ex - 3.5, oy - 2.8);                  // X 箭头
-        Seg(ex, oy, ex - 3.5, oy + 2.8);
-        Seg(ox, ey, ox - 2.8, ey + 3.5);                  // Y 箭头
-        Seg(ox, ey, ox + 2.8, ey + 3.5);
+        Seg(ex, oy, ex - 2.4, oy - 1.2);                  // X 箭头（小一点，别抢轴线）
+        Seg(ex, oy, ex - 2.4, oy + 1.2);
+        Seg(ox, ey, ox - 1.2, ey + 2.4);                  // Y 箭头
+        Seg(ox, ey, ox + 1.2, ey + 2.4);
         return host;
+    }
+
+    /// <summary>
+    /// 坐标系箭头翼长：预览和落笔共用这一套，所见即所得。
+    /// 按短边 4%、封顶 4 DIP（原来封顶 10 DIP，用细笔时翼线能有笔宽的七八倍，
+    /// 看着像两把剪刀）。极小图保底 2 DIP 且不超过短边 1/5。
+    /// </summary>
+    private static double AxesArrowWing(double w, double h)
+    {
+        var side = Math.Min(w, h);
+        var wing = side * 0.04;
+        if (wing < 2) wing = Math.Min(2, side * 0.2);
+        return Math.Min(4, wing);
     }
 
     private void CancelShapeDraw()
@@ -2748,7 +3564,7 @@ public sealed partial class MainWindow
             ShapePreview.Children.Add(_shapePrevEllipse);
             ShapePreview.Children.Add(_shapePrevCurve);
 
-            // 0.9.120 坐标系预览件：6 条线（两轴 + 四个箭头翼）+ 原点 O 文字
+            // 坐标系预览件：6 条线（两轴 + 四个箭头翼），原点不标字母
             for (var i = 0; i < 6; i++)
             {
                 var ln = new Line
@@ -2763,15 +3579,6 @@ public sealed partial class MainWindow
                 _shapeAxesPrevLines.Add(ln);
                 ShapePreview.Children.Add(ln);
             }
-            _shapeAxesPrevO = new TextBlock
-            {
-                Text = "O",
-                Foreground = stroke,
-                FontSize = Math.Max(11, thick * 7),
-                IsHitTestVisible = false,
-                Visibility = Visibility.Collapsed
-            };
-            ShapePreview.Children.Add(_shapeAxesPrevO);
         }
         ShapePreview.Visibility = Visibility.Visible;
     }
@@ -2787,7 +3594,6 @@ public sealed partial class MainWindow
         if (_shapePrevCurve is not null)
             _shapePrevCurve.Visibility = _shapeKind == ShapeKind.Curve ? Visibility.Visible : Visibility.Collapsed;
         foreach (var ln in _shapeAxesPrevLines) ln.Visibility = axes ? Visibility.Visible : Visibility.Collapsed;
-        if (_shapeAxesPrevO is not null) _shapeAxesPrevO.Visibility = axes ? Visibility.Visible : Visibility.Collapsed;
 
         // 0.9.120 坐标系：拖出第一象限矩形，原点在左下 (x0,y1)，X 向右、Y 向上。
         if (axes)
@@ -2796,27 +3602,25 @@ public sealed partial class MainWindow
             var x1 = Math.Max(a.X, b.X);
             var y0 = Math.Min(a.Y, b.Y);
             var y1 = Math.Max(a.Y, b.Y);
-            var wing = Math.Min(14, Math.Max(5, Math.Min(x1 - x0, y1 - y0) * 0.18));
+            // 预览是视口坐标、落笔是页内坐标：先除缩放还原成页内尺寸算翼长，再乘回去，
+            // 这样任何缩放级别下预览和抬笔后的箭头都一样大。
+            var z = _zoom > 0 ? _zoom : 1;
+            var wing = AxesArrowWing(Math.Abs(x1 - x0) / z, Math.Abs(y1 - y0) / z) * z;
             // 线序与 BuildAxesStrokes 一致：X轴 / Y轴 / X两翼 / Y两翼
             var segs = new (double x1, double y1, double x2, double y2)[]
             {
                 (x0, y1, x1, y1),                 // X 轴
                 (x0, y1, x0, y0),                 // Y 轴
-                (x1, y1, x1 - wing, y1 - wing * 0.7),
-                (x1, y1, x1 - wing, y1 + wing * 0.7),
-                (x0, y0, x0 - wing * 0.7, y0 + wing),
-                (x0, y0, x0 + wing * 0.7, y0 + wing),
+                (x1, y1, x1 - wing, y1 - wing * 0.5),
+                (x1, y1, x1 - wing, y1 + wing * 0.5),
+                (x0, y0, x0 - wing * 0.5, y0 + wing),
+                (x0, y0, x0 + wing * 0.5, y0 + wing),
             };
             for (var i = 0; i < _shapeAxesPrevLines.Count && i < segs.Length; i++)
             {
                 var s = segs[i];
                 var ln = _shapeAxesPrevLines[i];
                 ln.X1 = s.x1; ln.Y1 = s.y1; ln.X2 = s.x2; ln.Y2 = s.y2;
-            }
-            if (_shapeAxesPrevO is not null)
-            {
-                Canvas.SetLeft(_shapeAxesPrevO, x0 - 14);
-                Canvas.SetTop(_shapeAxesPrevO, y1 + 2);
             }
             return;
         }
@@ -2925,6 +3729,8 @@ public sealed partial class MainWindow
                 _lassoTexts.Clear();
                 _lassoImages.Clear();
                 _lassoOwner = page;
+                _lassoIsShapeSelection = true;
+                _lassoShapeLabel = ShapeKindName(_shapeKind);
 
                 if (page.Lasso is { } lassoLayer && lassoLayer.Visibility != Visibility.Visible)
                     lassoLayer.Visibility = Visibility.Visible;
@@ -2937,6 +3743,16 @@ public sealed partial class MainWindow
             InkProbe.Log($"SHAPE commit failed: {ex.GetType().Name}");
         }
     }
+
+    private static string ShapeKindName(ShapeKind kind) => kind switch
+    {
+        ShapeKind.Line => "直线",
+        ShapeKind.Rect => "矩形",
+        ShapeKind.Circle => "圆",
+        ShapeKind.Curve => "曲线",
+        ShapeKind.Axes => "坐标系",
+        _ => "图形"
+    };
 
     private static List<InkStroke> BuildShapeStrokes(Windows.Foundation.Point pa, Windows.Foundation.Point pb,
         ShapeKind kind, bool dashed, InkDrawingAttributes attr)
@@ -2996,8 +3812,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// 0.9.120 第一象限坐标系：原点在拖动框左下角，X 轴向右、Y 轴向上，各带箭头，
-    /// 原点旁写一个 O。每部分各成一笔（系统墨迹按笔保存/撤销，互不影响）。
+    /// 第一象限坐标系：原点在拖动框左下角，X 轴向右、Y 轴向上，各带箭头，
+    /// 原点不标字母。每部分各成一笔（系统墨迹按笔保存/撤销，互不影响）。
     /// </summary>
     private static List<InkStroke> BuildAxesStrokes(Windows.Foundation.Point pa,
         Windows.Foundation.Point pb, InkDrawingAttributes attr)
@@ -3011,8 +3827,7 @@ public sealed partial class MainWindow
         var h = y1 - y0;
         if (w < 8 || h < 8) return strokes;
 
-        var wing = Math.Min(w, h) * 0.16;
-        if (wing < 4) wing = Math.Min(w, h) * 0.25;
+        var wing = AxesArrowWing(w, h);
 
         var builder = new InkStrokeBuilder();
         builder.SetDefaultDrawingAttributes(attr);
@@ -3028,24 +3843,10 @@ public sealed partial class MainWindow
 
         strokes.Add(Seg(origin, xEnd));                                   // X 轴
         strokes.Add(Seg(origin, yEnd));                                   // Y 轴
-        strokes.Add(Seg(xEnd, new Windows.Foundation.Point(x1 - wing, y1 - wing * 0.7))); // X 箭头两翼
-        strokes.Add(Seg(xEnd, new Windows.Foundation.Point(x1 - wing, y1 + wing * 0.7)));
-        strokes.Add(Seg(yEnd, new Windows.Foundation.Point(x0 - wing * 0.7, y0 + wing))); // Y 箭头两翼
-        strokes.Add(Seg(yEnd, new Windows.Foundation.Point(x0 + wing * 0.7, y0 + wing)));
-
-        // 原点 O：用一圈椭圆近似，避免依赖字体渲染成墨迹（要能被保存/导出）
-        var oR = Math.Max(2.5, Math.Min(w, h) * 0.05);
-        var oCx = x0 - oR * 1.6;
-        var oCy = y1 + oR * 1.6;
-        var o = new List<Windows.Foundation.Point>();
-        var steps = 16;
-        for (var i = 0; i <= steps; i++)
-        {
-            var t = 2 * Math.PI * i / steps;
-            o.Add(new Windows.Foundation.Point(oCx + oR * Math.Cos(t), oCy + oR * Math.Sin(t)));
-        }
-        var oPts = o.Select(p => new InkPoint(p, 0.5f)).ToList();
-        strokes.Add(builder.CreateStrokeFromInkPoints(oPts, System.Numerics.Matrix3x2.Identity));
+        strokes.Add(Seg(xEnd, new Windows.Foundation.Point(x1 - wing, y1 - wing * 0.5))); // X 箭头两翼
+        strokes.Add(Seg(xEnd, new Windows.Foundation.Point(x1 - wing, y1 + wing * 0.5)));
+        strokes.Add(Seg(yEnd, new Windows.Foundation.Point(x0 - wing * 0.5, y0 + wing))); // Y 箭头两翼
+        strokes.Add(Seg(yEnd, new Windows.Foundation.Point(x0 + wing * 0.5, y0 + wing)));
 
         return strokes;
     }
@@ -3500,7 +4301,9 @@ public sealed partial class MainWindow
      *  - 纯本地 UI + ~40 行递归下降解析器，零外部依赖、零体积增加。
      *  - 入口在工具栏最右（计算器图标）；浮层从画布右下角浮出，可拖动。
      *  - 非模态：只在自身范围收点击、不遮罩画布，可以边看题边算。
-     *  - Z 必须 > 激光层(Z=15)，否则点数字会被当成激光笔落纸（OnViewportPressed 有 PressInOverlay 守卫）。
+     *  - 1.8.13 起面板挂在紧贴自身大小的窗口级 Popup 上（EnsureOverlayPopup）；
+     *    留在 Viewport 里会被 InkCanvas 的独立合成层盖住，手写会横穿面板；
+     *    铺满窗口的 Popup 又会挡住整张纸，所以只让 Popup 覆盖面板那一块。
      *  - 只响应屏幕点按，不抢物理键盘（数字键 1-8 是切工具快捷键，抢键盘会误切）。
      *  - 用 decimal（不是 double），避开 0.1+0.2 的浮点误差；除法最多 10 位有效数字、去尾零。
      *  - 除以零 → 显示「不能除以 0」，不崩。关计算器/回首页 → 清零不持久化。
@@ -3512,11 +4315,141 @@ public sealed partial class MainWindow
     private bool _calcDragging;
     private uint _calcDragPointer;
     private double _calcDragX, _calcDragY;
+
+    // 1.8.13：所有工具浮层（计算器 / 点名 / 电路图）都离开 Viewport，挂在窗口级 Popup 上。
+    // InkCanvas 的笔迹走独立合成层，普通 XAML 浮层哪怕 ZIndex=120 也会被它盖住
+    //（胶带层、FocusDialog 都踩过同一个坑；见 MainWindow.Tape.cs 顶部注释）。
+    //
+    // ⚠️ Popup 是独立顶层 HWND：它的 Child 有多大、窗口就拦多大一块的输入。
+    // 1.8.12 外层铺了整窗 Canvas，结果面板开着时整张纸都写不了字。
+    // 1.8.13 起 Child 直接就是面板本身，Popup 窗口紧贴面板：
+    //   · 面板内 → 命中 Popup，浮在墨迹层之上；
+    //   · 面板外 → 不归 Popup 管，输入直接回到主窗口画布，照常书写。
+    // 面板原本的 TranslateTransform（CalcOffset 等）只留作偏移数据，不再挂到面板上；
+    // 位置由 SyncOverlayPopup 换算成 Popup 相对 XamlRoot 的偏移。
+    private sealed class OverlayPopupState
+    {
+        public Popup Popup = null!;
+        public TranslateTransform Offset = null!;
+        public double Width;
+    }
+    private readonly Dictionary<FrameworkElement, OverlayPopupState> _overlayPopups = new();
     // 落在画布浮层（计算器 / 点名）上的手指/指针 id：按下时登记，移动/抬起阶段用它直接排除，
     // 避免手指拖动浮层时画布一起平移（OnViewportMoved 只对 Touch 做平移，
     // 所以鼠标拖浮层正常、手指拖却会带动画布；点按钮时轻微移动也会误触发平移）。
     // 所有非模态浮层共用这一个集合 —— 每个浮层各存一份的话，漏登记一处就是一次「点不动」。
     private readonly HashSet<uint> _overlayPointerIds = new();
+
+    /// <summary>
+    /// 第一次打开某个工具浮层时，把面板从 Viewport 迁到窗口级 Popup 里。
+    /// 只迁一次；之后面板一直活在 Popup 中，靠 Visibility 开关。
+    /// </summary>
+    private void EnsureOverlayPopup(FrameworkElement panel)
+    {
+        if (_overlayPopups.ContainsKey(panel)) return;
+
+        // 每个面板的基准宽度和拖动偏移（点和展开都在 Ensure 之前读，避免被布局改动带偏）
+        TranslateTransform offset;
+        double baseWidth;
+        if (ReferenceEquals(panel, CalcPanel)) { offset = CalcOffset; baseWidth = 252; }
+        else if (ReferenceEquals(panel, CircuitPanel)) { offset = CircuitOffset; baseWidth = 248; }
+        else { offset = RollOffset; baseWidth = 360; }
+
+        // 必须先摘掉原父级再挂进 popup：WinUI 不允许把「还挂在 Viewport 里」的元素
+        // 直接 Add 到另一棵树，会抛 COMException 0x800F1000，点击就没反应。
+        if (panel.Parent is Panel oldParent) oldParent.Children.Remove(panel);
+
+        // 面板的布局改由 SyncOverlayPopup 接手：Popup 窗口大小 = 面板自身大小。
+        // TranslateTransform 从视觉树摘下来（对象仍被 CalcOffset 等字段引用，留着存偏移量）。
+        panel.RenderTransform = null;
+        panel.Margin = new Thickness(0);
+        panel.HorizontalAlignment = HorizontalAlignment.Left;
+        panel.VerticalAlignment = VerticalAlignment.Top;
+        panel.Width = baseWidth;
+        panel.Height = double.NaN;
+
+        var state = new OverlayPopupState { Offset = offset, Width = baseWidth };
+        var popup = new Popup
+        {
+            XamlRoot = Root.XamlRoot,
+            ShouldConstrainToRootBounds = false,   // 窗口级 popup，层级压得住墨迹合成层
+            Child = panel
+        };
+        state.Popup = popup;
+        _overlayPopups[panel] = state;
+
+        // 内容变高/变矮（点名全屏切换、状态换行等）时重算位置。
+        // 延后一拍：SizeChanged 在布局过程中触发，这里再调 Measure 会重入布局。
+        panel.SizeChanged += (_, _) =>
+            panel.DispatcherQueue.TryEnqueue(() => SyncOverlayPopup(panel));
+
+        if (_overlayPopups.Count == 1)
+        {
+            Root.SizeChanged += (_, _) => SyncAllOverlayPopups();
+            Viewport.SizeChanged += (_, _) => SyncAllOverlayPopups();
+        }
+        SyncOverlayPopup(panel);
+    }
+
+    private void SyncAllOverlayPopups()
+    {
+        foreach (var panel in _overlayPopups.Keys.ToArray()) SyncOverlayPopup(panel);
+    }
+
+    /// <summary>
+    /// 让 popup 窗口始终只包住面板本身，并摆到该在的位置：
+    /// 常规 = 视口右下角（Margin 16 + 拖动偏移）；点名全屏 = 铺满整个视口。
+    /// Popup 坐标以 XamlRoot 左上角为原点，所以加上 Viewport 相对 Root 的 origin。
+    /// </summary>
+    private void SyncOverlayPopup(FrameworkElement panel)
+    {
+        if (!_overlayPopups.TryGetValue(panel, out var st)) return;
+        if (panel.Visibility != Visibility.Visible) return;
+        double vw = Viewport.ActualWidth, vh = Viewport.ActualHeight;
+        if (vw <= 0 || vh <= 0) return;
+        var origin = Viewport.TransformToVisual(Root).TransformPoint(new Point(0, 0));
+
+        if (ReferenceEquals(panel, RollPanel) && _rollFullscreen)
+        {
+            // 全屏点名就是要盖住整块视口（投屏用）
+            panel.Width = vw;
+            panel.Height = vh;
+            panel.Margin = new Thickness(0);
+            panel.HorizontalAlignment = HorizontalAlignment.Left;
+            panel.VerticalAlignment = VerticalAlignment.Top;
+            st.Popup.HorizontalOffset = origin.X;
+            st.Popup.VerticalOffset = origin.Y;
+            return;
+        }
+
+        panel.Width = st.Width;
+        panel.Height = double.NaN;
+        panel.Margin = new Thickness(0);
+        panel.HorizontalAlignment = HorizontalAlignment.Left;
+        panel.VerticalAlignment = VerticalAlignment.Top;
+        panel.Measure(new Size(st.Width, double.PositiveInfinity));
+        var ph = panel.DesiredSize.Height;
+        if (double.IsNaN(ph) || ph <= 0) ph = panel.ActualHeight;
+        st.Popup.HorizontalOffset = origin.X + vw - st.Width - 16 + st.Offset.X;
+        st.Popup.VerticalOffset = origin.Y + vh - ph - 16 + st.Offset.Y;
+    }
+
+    /// <summary>显示工具浮层（计算器 / 点名 / 电路图共用）。</summary>
+    private void ShowOverlayPopup(FrameworkElement panel)
+    {
+        EnsureOverlayPopup(panel);
+        panel.Visibility = Visibility.Visible;
+        SyncOverlayPopup(panel);   // 先量好面板高度、把窗口摆到正确位置，再打开
+        _overlayPopups[panel].Popup.IsOpen = true;
+    }
+
+    /// <summary>收起工具浮层并关掉对应 popup。</summary>
+    private void HideOverlayPopup(FrameworkElement panel)
+    {
+        panel.Visibility = Visibility.Collapsed;
+        if (_overlayPopups.TryGetValue(panel, out var entry) && entry.Popup.IsOpen)
+            entry.Popup.IsOpen = false;
+    }
 
     private void CalcToggle_Click(object sender, RoutedEventArgs e)
     {
@@ -3528,7 +4461,7 @@ public sealed partial class MainWindow
         _calcExpr = "";
         _calcJustEvaluated = false;
         CalcShow("0");
-        CalcPanel.Visibility = Visibility.Visible;
+        ShowOverlayPopup(CalcPanel);
         SyncCanvasInput();   // 0.9.25：浮层开着时摘掉纸面的笔，笔才能点计算器的按钮
     }
 
@@ -3537,7 +4470,7 @@ public sealed partial class MainWindow
     /// <summary>收起计算器并清零（关浮层 / 回首页都会调）。</summary>
     private void HideCalc()
     {
-        CalcPanel.Visibility = Visibility.Collapsed;
+        HideOverlayPopup(CalcPanel);
         _overlayPointerIds.Clear();
         _calcExpr = "";
         _calcJustEvaluated = false;
@@ -3622,6 +4555,7 @@ public sealed partial class MainWindow
         var p = e.GetCurrentPoint(CalcPanel).Position;
         CalcOffset.X += p.X - _calcDragX;
         CalcOffset.Y += p.Y - _calcDragY;
+        SyncOverlayPopup(CalcPanel);   // 面板在 Popup 里，拖动 = 挪弹窗位置
     }
 
     private void CalcPanel_Released(object sender, PointerRoutedEventArgs e)

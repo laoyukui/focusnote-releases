@@ -78,22 +78,33 @@ public sealed class CardGridPanel : Panel
         var (columns, columnWidth) = Solve(availableSize.Width);
 
         double y = 0, rowHeight = 0;
-        var index = 0;
+        var col = 0;
 
         foreach (var child in Children)
         {
-            child.Measure(new Size(columnWidth, double.PositiveInfinity));
-            rowHeight = Math.Max(rowHeight, child.DesiredSize.Height);
-
-            if (++index % columns == 0)
+            var span = SpanOf(child, columns);
+            if (col > 0 && col + span > columns)
             {
                 y += rowHeight + VerticalSpacing;
                 rowHeight = 0;
+                col = 0;
+            }
+
+            var width = columnWidth * span + HorizontalSpacing * (span - 1);
+            child.Measure(new Size(width, double.PositiveInfinity));
+            rowHeight = Math.Max(rowHeight, child.DesiredSize.Height);
+            col += span;
+
+            if (col >= columns)
+            {
+                y += rowHeight + VerticalSpacing;
+                rowHeight = 0;
+                col = 0;
             }
         }
 
-        // 最后一行没排满也要算进来
-        if (index % columns != 0) y += rowHeight;
+        // 最后一行没排满也要算进来（排满时上一轮已经把这一行算过了，不再多加一个行间距）
+        if (col > 0) y += rowHeight;
 
         return new Size(availableSize.Width, y);
     }
@@ -103,27 +114,40 @@ public sealed class CardGridPanel : Panel
         var (columns, columnWidth) = Solve(finalSize.Width);
 
         double y = 0, rowHeight = 0;
-        var index = 0;
+        var col = 0;
 
         foreach (var child in Children)
         {
-            var column = index % columns;
-            var height = child.DesiredSize.Height;
-
-            child.Arrange(new Rect(column * (columnWidth + HorizontalSpacing), y, columnWidth, height));
-
-            rowHeight = Math.Max(rowHeight, height);
-            index++;
-
-            if (index % columns == 0)
+            var span = SpanOf(child, columns);
+            if (col > 0 && col + span > columns)
             {
                 y += rowHeight + VerticalSpacing;
                 rowHeight = 0;
+                col = 0;
+            }
+
+            var width = columnWidth * span + HorizontalSpacing * (span - 1);
+            var height = child.DesiredSize.Height;
+
+            child.Arrange(new Rect(col * (columnWidth + HorizontalSpacing), y, width, height));
+
+            rowHeight = Math.Max(rowHeight, height);
+            col += span;
+
+            if (col >= columns)
+            {
+                y += rowHeight + VerticalSpacing;
+                rowHeight = 0;
+                col = 0;
             }
         }
 
         return finalSize;
     }
+
+    /// <summary>首页「继续上次」主卡跨两列；只有一列可用时退回占一列。</summary>
+    private static int SpanOf(UIElement child, int columns)
+        => columns > 1 && child is HomeResumeCard ? 2 : 1;
 
     // ---------- 固定宽流式 ----------
 

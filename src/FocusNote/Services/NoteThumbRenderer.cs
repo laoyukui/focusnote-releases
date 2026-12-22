@@ -74,11 +74,20 @@ public static class NoteThumbRenderer
 
         if (file is null || file.Count == 0) return null;
 
+        // 1.1.0：有留白的页，缩略图也得按「整页」出，不然笔迹会挤在原纸那一块的左上角。
+        // 旧空白带（Bands）也算进整页高度里，和存储 / 屏幕上的口径一致。
+        var margin = file.Margins.Count > 0 ? file.Margins[0] : PageMargin.None;
+        var bandTotal = file.Bands.Count > 0 ? PageBand.Total(file.Bands[0]) : 0;
+
         var data = new PageInkData
         {
-            DisplayWidth = PageWidthDip,
-            DisplayHeight = PageHeightDip,
-            BaseDisplayHeight = PageHeightDip
+            DisplayWidth = PageWidthDip + margin.SumX,
+            DisplayHeight = PageHeightDip + margin.SumY + bandTotal,
+            BaseDisplayWidth = PageWidthDip,
+            BaseDisplayHeight = PageHeightDip,
+            MarginL = margin.L,
+            MarginT = margin.T,
+            MarginB = margin.B
         };
 
         if (file.Bands.Count > 0)
@@ -130,7 +139,9 @@ public static class NoteThumbRenderer
         {
             await Task.Run(() =>
             {
-                PdfExporter.ExportNote(tempPdf, [data], [paper], entry.Tint);
+                // 首页缩略图按屏幕纸色渲染（米黄本就米黄），普通 PDF 导出仍走白纸省墨。
+                PdfExporter.ExportNote(tempPdf, [data], [paper], entry.Tint,
+                    matchScreenPaper: true);
 
                 using var doc = PdfDocument.Open(tempPdf);
                 if (doc.PageCount == 0) return;

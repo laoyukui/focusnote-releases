@@ -113,7 +113,7 @@ public sealed partial class MainWindow
 
         RollOffset.X = 0;
         RollOffset.Y = 0;
-        RollPanel.Visibility = Visibility.Visible;
+        ShowOverlayPopup(RollPanel);
         SyncCanvasInput();   // 0.9.25：点名面板也要能用手写笔点
 
         // 每次打开都重读名单：用户可能刚在对话框里改过，也可能换了台机器
@@ -135,7 +135,7 @@ public sealed partial class MainWindow
     {
         StopRollSpin();
 
-        RollPanel.Visibility = Visibility.Collapsed;
+        HideOverlayPopup(RollPanel);
         SyncCanvasInput();              // 0.9.25：收起后立刻把笔还给纸面
         _overlayPointerIds.Clear();     // 和计算器共用一个集合，清干净不留幽灵指针
         _rollSpinning = false;
@@ -753,6 +753,9 @@ public sealed partial class MainWindow
         else SetRollResult(RollResultName.Text, big: false);
 
         RebuildWheel();
+
+        // 面板在 popup 里时，全屏 ⇄ 小窗要立刻改 popup 窗口的尺寸与位置
+        SyncOverlayPopup(RollPanel);
     }
 
     /// <summary>转盘直径变了：Canvas、外圈、指针、开始按钮要一起改，全按比例缩放。</summary>
@@ -835,6 +838,7 @@ public sealed partial class MainWindow
         var p = e.GetCurrentPoint(RollPanel).Position;
         RollOffset.X += p.X - _rollDragX;
         RollOffset.Y += p.Y - _rollDragY;
+        SyncOverlayPopup(RollPanel);   // 面板在 Popup 里，拖动 = 挪弹窗位置
     }
 
     private void RollPanel_Released(object sender, PointerRoutedEventArgs e)

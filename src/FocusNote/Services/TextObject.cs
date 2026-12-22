@@ -50,6 +50,20 @@ public sealed class TextObject
     [JsonIgnore] public double RenderWidth { get; set; }
     [JsonIgnore] public double RenderHeight { get; set; }
 
+    /// <summary>
+    /// 新版排版快照：最初允许占用的横向空间，以及未因换字体而缩放前的字号。
+    /// 字体切换时从这两个值重新量真实字宽，而不是在当前已经缩小的字号上越缩越小。
+    /// 老存档没有这两个字段时为 0，渲染时用当时的 Width/FontSize 回填。
+    /// </summary>
+    [JsonPropertyName("fw")] public double FitWidth { get; set; }
+    [JsonPropertyName("ffs")] public double FitFontSize { get; set; }
+
+    /// <summary>
+    /// RenderTexts 用真实字体逐字量出的增量宽度（DIP，含 kerning 的累计差）。
+    /// 不落盘：它依赖本机字体；命中测试优先用它，而不是半角/全角估算。
+    /// </summary>
+    [JsonIgnore] public double[]? RenderAdvances { get; set; }
+
     /// <summary>参与几何判定的宽度：优先用渲染出来的，没有就退回存档值。</summary>
     [JsonIgnore] public double BoxWidth =>
         RenderWidth > 0 ? RenderWidth : Math.Max(Width, FontSize);
@@ -73,6 +87,25 @@ public sealed class TextObject
     {
         var spans = new List<(double, double)>(Text.Length);
         var em = FontSize > 0 ? FontSize : 16;
+
+        // 新版：以 RenderTexts 实测的逐字增量定位。旧估算在比例字体的 Latin/数字上
+        // 可以偏几十个百分点，会让“擦一个字/改一个字”命中邻字；有真实度量时不再使用它。
+        if (RenderAdvances is { Length: > 0 } advances && advances.Length == Text.Length)
+        {
+            var measuredTotal = advances.Sum();
+            if (measuredTotal > 1e-9)
+            {
+                var scaleMeasured = RenderWidth > 0 ? RenderWidth / measuredTotal : 1.0;
+                var gx = X;
+                for (var i = 0; i < advances.Length; i++)
+                {
+                    var w = Math.Max(0, advances[i]) * scaleMeasured;
+                    spans.Add((gx, gx + w));
+                    gx += w;
+                }
+                return spans;
+            }
+        }
 
         var total = 0.0;
         foreach (var ch in Text) total += CharWidth(ch, em);
@@ -171,7 +204,9 @@ public sealed class TextObject
                     Height = Height,
                     FontSize = FontSize,
                     Font = Font,
-                    Argb = Argb
+                    Argb = Argb,
+                    FitWidth = Math.Max(1, r - l),
+                    FitFontSize = FontSize
                 });
             }
 
@@ -187,7 +222,9 @@ public sealed class TextObject
         FontSize = FontSize, Font = Font, Argb = Argb, Strokes = Strokes,
         // 量出来的尺寸也要带上：缩放/搬动时拿快照重算，丢了它就退回存档里的估算值，
         // 字会被越缩越扁
-        RenderWidth = RenderWidth, RenderHeight = RenderHeight
+        RenderWidth = RenderWidth, RenderHeight = RenderHeight,
+        FitWidth = FitWidth, FitFontSize = FitFontSize,
+        RenderAdvances = RenderAdvances
     };
 }
 

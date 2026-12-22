@@ -1,4 +1,4 @@
-# 一次性自检：验证「新建笔记」弹窗里的纸张底色选项
+﻿# 一次性自检：验证「新建笔记」弹窗里的纸张底色选项
 #   1) 弹窗里有 纯白 / 米黄 两项，且默认选中纯白
 #   2) 点米黄后纸型小样变色（人工看截图）
 #   3) 点创建后落盘的 Tint 就是选的那一项
@@ -161,7 +161,7 @@ def find_btn(node, depth=0):
         return
     for c in node.GetChildren():
         try:
-            if c.ControlTypeName == "ButtonControl" and (c.Name or "").strip() == "创建":
+            if c.ControlTypeName == "ButtonControl" and (c.Name or "").strip() == "创建并打开":
                 create = c
                 return
         except Exception:

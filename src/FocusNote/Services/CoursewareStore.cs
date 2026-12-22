@@ -46,6 +46,9 @@ internal static class CoursewareStore
     private static string Dir => Path.Combine(NoteLibrary.Current.RootDir, "courseware");
     private static string IndexPath => Path.Combine(Dir, "index.json");
 
+    /// <summary>还原备份/设置变化后丢掉内存缓存，下次访问重新读 index.json。</summary>
+    public static void Invalidate() => _items = null;
+
     /// <summary>全部课件，最近播放的在前；没播过的按添加时间倒序。</summary>
     public static IReadOnlyList<CoursewareItem> All
     {
@@ -196,7 +199,10 @@ internal static class CoursewareStore
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(IndexPath, JsonSerializer.Serialize(_items ?? [], Json));
+            var json = JsonSerializer.Serialize(_items ?? [], Json);
+            var temp = IndexPath + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, IndexPath, overwrite: true);
         }
         catch
         {

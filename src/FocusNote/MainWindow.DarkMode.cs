@@ -32,7 +32,8 @@ public sealed partial class MainWindow
     /// 当前工具落笔该用的颜色：浅色纸上就是原来的墨色，深色纸上默认墨色换成暖白。
     /// 彩色笔（红/蓝/琥珀荧光）不受影响 —— InkTheme.Display 会让它们原样返回。
     /// </summary>
-    private Color PenColorForTheme => InkTheme.Display(_color, ThemeService.IsDark);
+    // 1.4.0：画布 / 纸张永远按浅色显示，落笔颜色不再跟深色主题翻成暖白。
+    private Color PenColorForTheme => InkTheme.Display(_color, false);
 
     /// <summary>
     /// 把容器里的墨色笔迹按当前主题归一化（墨黑↔暖白）。只重建"确实需要换色"的笔，
@@ -126,7 +127,17 @@ public sealed partial class MainWindow
     private async Task RefreshPaperForThemeAsync()
     {
         var pages = 0;
-        var dark = ThemeService.IsDark;
+        // 1.4.0：纸张不再跟深色主题重画；这里固定按浅色主题处理。
+        const bool dark = false;
+
+        // 纸底色板先单独刷一遍：不重画任何位图，成本为零。
+        // PDF 页的底板不走 ApplyPagePaperAsync（它的底是 PDF 位图），
+        // 但有留白的页那圈留白是“白纸 / 深色下深纸色”，切主题时必须跟着翻，
+        // 漏了它就会出现「深色界面上 PDF 页外面镶一圈白框」。
+        foreach (var session in _sessions)
+            foreach (var page in session.Pages)
+                SyncPaperBase(page);
+
         foreach (var session in _sessions)
         {
             if (session.Doc is not null) continue;
@@ -170,7 +181,9 @@ public sealed partial class MainWindow
             do
             {
                 _contentThemePending = false;
-                var dark = ThemeService.IsDark;
+                // 1.4.0：画布内容固定浅色；切换主题只刷新界面（标签栏 / 工具栏），
+                // 但仍跑一遍归一化，把旧版本留下的暖白笔迹收回墨黑。
+                const bool dark = false;
                 try
                 {
                     await LetCompositorSettleAsync();

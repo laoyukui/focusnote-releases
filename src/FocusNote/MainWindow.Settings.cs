@@ -38,6 +38,34 @@ public sealed partial class MainWindow
 {
     // ==================== 自动保存 ====================
 
+    /// <summary>
+    /// 串行化 .fnote / index.json 的保存。定时保存、切标签保存、备份前 flush
+    /// 可能同时请求；以前没有互斥，重入时 <c>Dirty.Clear()</c> 会吞掉新一轮的脏页。
+    /// 锁只占住「序列化快照 + 等待写盘」，写盘本身在线程池，UI 线程在 await 期间可继续书写。
+    /// </summary>
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+
+    /// <summary>交给后台写盘的不可变快照：对象列表已在 UI 线程深拷贝，后台只读。</summary>
+    private sealed record SaveSnapshot(
+        string NoteId,
+        List<byte[]?> Pages,
+        List<List<StoredLayer>> Layers,
+        List<List<TextObject>> Texts,
+        List<List<ImageObject>> Images,
+        List<List<TapeObject>> Tapes,
+        List<List<PageBand>> Bands,
+        List<PageMargin> Margins,
+        List<string> MarginPapers,
+        string IndexJson,
+        long IndexGeneration);
+
+    private static Task PersistSnapshotAsync(SaveSnapshot snapshot) => Task.Run(() =>
+    {
+        NoteStore.Save(snapshot.NoteId, snapshot.Pages, snapshot.Texts, snapshot.Images,
+            snapshot.Layers, snapshot.Tapes, snapshot.Bands, snapshot.Margins, snapshot.MarginPapers);
+        NoteLibrary.Current.SaveIndexSnapshot(snapshot.IndexJson, snapshot.IndexGeneration);
+    });
+
     private void ScheduleSave()
     {
         if (_active is null) return;
@@ -54,9 +82,10 @@ public sealed partial class MainWindow
         {
             await SaveActiveAsync();
         }
-        catch
+        catch (Exception ex)
         {
-            // 落盘失败不打断书写，下次落笔会再试
+            // 落盘失败不打断书写，下次落笔会再试；但至少留下失败原因，别再完全静默。
+            InkProbe.Log("SAVE timer fail " + ex.GetType().Name + " " + ex.Message);
         }
     }
 
@@ -65,41 +94,83 @@ public sealed partial class MainWindow
         if (_active is null) return;
         var session = _active;
 
-        // 激光笔迹是一次性的，绝不能写进存档
-        FlushLaserStrokes();
-
-        // 只序列化改过的页：整本都 dump 一遍在几十页时会明显卡手
-        await FlushDirtyInkAsync(session);
-
-        // PDF 的页数由文件固定，**绝不能按「写过字的页」裁剪**：一份 6 页的试卷
-        // 只要一道批注都没写，保存后 PageCount 就变成 1，卡片、备份清单、缩略图
-        // 全跟着少 5 页（打开时虽然会重新读 PDF 修正，但落盘的数据是错的）。
-        // 每页纸型的真值在 PageView 上（页序会变，列表容易错位），落盘时才反推回来
-        if (session.Doc is null)
+        await _saveGate.WaitAsync();
+        try
         {
-            session.Entry.PageCount = CountUsedPages(session);
-            session.Entry.PagePapers = [.. session.Pages.Select(p => p.Paper)];
+            // 激光笔迹是一次性的，绝不能写进存档
+            FlushLaserStrokes();
+
+            // 只序列化改过的页：整本都 dump 一遍在几十页时会明显卡手
+            await FlushDirtyInkAsync(session);
+
+            // PDF 的页数由文件固定，**绝不能按「写过字的页」裁剪**：一份 6 页的试卷
+            // 只要一道批注都没写，保存后 PageCount 就变成 1，卡片、备份清单、缩略图
+            // 全跟着少 5 页（打开时虽然会重新读 PDF 修正，但落盘的数据是错的）。
+            // 每页纸型的真值在 PageView 上（页序会变，列表容易错位），落盘时才反推回来
+            if (session.Doc is null)
+            {
+                session.Entry.PageCount = CountUsedPages(session);
+                session.Entry.PagePapers = [.. session.Pages.Select(p => p.Paper)];
+            }
+
+            session.Entry.LastPage = session.PageIndex;
+            session.Entry.UpdatedAt = DateTime.Now;
+
+            // 手写笔记改过内容 → 首页缩略图作废，回首页时会重新生成。
+            // 必须在序列化索引之前做：ThumbFile 置空要跟着 index.json 一起落盘。
+            if (session.Doc is null) Services.NoteThumbRenderer.Invalidate(session.Entry);
+
+            var (pages, layers, texts, images, tapes, bands, margins, marginPapers) = TrimForSave(session);
+            var index = NoteLibrary.Current.CreateIndexSnapshot();
+            var snapshot = new SaveSnapshot(
+                session.Entry.Id, pages, layers, texts, images, tapes, bands,
+                margins, marginPapers, index.Json, index.Generation);
+
+            // 磁盘 IO 和 JSON 序列化都交给后台；UI 线程只等它完成，不在这里卡住。
+            await PersistSnapshotAsync(snapshot);
+
+            // 落盘成功 → 标记「有改动待备份 / 待打点」。后台服务到点会增量追加，不在这里直接打。
+            BackupRepoService.Instance.MarkDirty();
+            TimelineService.Instance.MarkDirty();
         }
-
-        session.Entry.LastPage = session.PageIndex;
-        session.Entry.UpdatedAt = DateTime.Now;
-
-        var (pages, layers, texts, images, tapes, bands) = TrimForSave(session);
-        NoteStore.Save(session.Entry.Id, pages, texts, images, layers, tapes, bands);
-
-        // 手写笔记改过内容 → 首页那张首页缩略图作废，回首页时会重新生成
-        if (session.Doc is null) Services.NoteThumbRenderer.Invalidate(session.Entry);
-        NoteLibrary.Current.Save();
-
-        // 落盘成功 → 标记「有改动待备份」。自动备份定时器到点会据此打包，不在这里直接打。
-        AutoBackupService.Instance.MarkDirty();
+        finally
+        {
+            _saveGate.Release();
+        }
     }
 
     /// <summary>
-    /// 自动备份打包前由 <see cref="AutoBackupService"/> 回调：把所有打开的会话先落盘，
-    /// 保证包里是最新内容（和「立即备份」按钮里那段 flush 同款）。
+    /// 时间线 / 备份库打包前回调：把所有打开的会话先落盘，
+    /// 保证快照里是最新内容（和「立即备份」按钮里那段 flush 同款）。
     /// </summary>
-    private async Task FlushAllSessionsForAutoBackup()
+    private Task FlushAllSessionsForAutoBackup()
+    {
+        // 两个服务的“补跑”分支都可能在线程池续体上调用 FlushAll，而
+        // SaveSessionAsync 会碰 InkStrokeContainer / ObservableCollection。
+        // 统一回到 UI 线程执行，否则那些保存会在后台线程静默失败、备份包里缺最新内容。
+        if (DispatcherQueue.HasThreadAccess) return FlushAllSessionsOnUiAsync();
+
+        var done = new TaskCompletionSource();
+        if (!DispatcherQueue.TryEnqueue(async () =>
+            {
+                try
+                {
+                    await FlushAllSessionsOnUiAsync();
+                    done.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    done.TrySetException(ex);
+                }
+            }))
+        {
+            done.TrySetException(new InvalidOperationException("UI 线程不可用，无法落盘打开的会话"));
+        }
+
+        return done.Task;
+    }
+
+    private async Task FlushAllSessionsOnUiAsync()
     {
         foreach (var session in _sessions.ToList())
         {
@@ -108,14 +179,12 @@ public sealed partial class MainWindow
         }
     }
 
-    /// <summary>自动备份状态变化时刷新面板那一行字（面板没开就什么都不做）。</summary>
+    /// <summary>备份 / 时间线状态变化时刷新面板（面板没开就什么都不做）。</summary>
     private void OnAutoBackupStateChanged()
     {
-        if (_autoStatusText is null) return;
         DispatcherQueue?.TryEnqueue(() =>
         {
-            if (_autoStatusText is not null)
-                _autoStatusText.Text = AutoBackupService.Instance.StatusText;
+            BackupPanelRefresh?.Invoke();
         });
     }
 
@@ -135,7 +204,7 @@ public sealed partial class MainWindow
             var dlg = new FocusDialog
             {
                 Title = "发现旧版笔记库",
-                Content = "你在「焦点笔记」安装版里的笔记库还在本地。要导入到这个 Microsoft Store 版本吗？\n（导入后两个版本相互独立；以后也能在设置里再次导入）",
+                Content = "检测到本地有旧版本留下的笔记库，要导入到当前应用吗？\n（导入后原数据保持不变，以后也能在设置里再次导入）",
                 PrimaryButtonText = "导入",
                 CloseButtonText = "暂不导入"
             };
@@ -263,21 +332,64 @@ public sealed partial class MainWindow
         _storeBanner = banner;
     }
 
+    private bool _exitFlushStarted;
+    private bool _windowCloseAllowed;
+
     /// <summary>
-    /// 关窗兜底：有改动且距上次成功超过 5 分钟，就同步补一次自动备份，最多等 60 秒。
-    /// 超时就放弃——丢的只是一次云端快照，本地库本身是真相、完好无损。
+    /// 关窗兜底：有改动就补一次自动备份，最多等 60 秒（不再因为 5 分钟间隔跳过最后一次改动）。
+    ///
+    /// <para>这里绝不调用 <c>Wait()</c>：备份里的 FlushAll 需要回到 UI 线程，
+    /// 在 Closing 事件里同步等待会把 UI 线程堵死，两边只能等到超时。
+    /// 所以先取消这次关闭，异步把备份做完（或超时）后再真正 Close。</para>
     /// </summary>
-    private void OnMainWindowClosed(object sender, Microsoft.UI.Xaml.WindowEventArgs e)
+    private void OnMainWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_windowCloseAllowed) return;
+
+        bool needRepo, needTimeline;
+        try
+        {
+            needRepo = AppSettings.AutoBackup && BackupRepoService.Instance.NeedExitFlush(TimeSpan.Zero);
+            needTimeline = TimelineService.Instance.IsDirty;
+            if (!needRepo && !needTimeline) return;
+        }
+        catch
+        {
+            return;
+        }
+
+        args.Cancel = true;
+        if (_exitFlushStarted) return;
+        _exitFlushStarted = true;
+        _ = FinishExitBackupAsync(needRepo, needTimeline);
+    }
+
+    private async Task FinishExitBackupAsync(bool needRepo, bool needTimeline)
     {
         try
         {
-            if (!AppSettings.AutoBackup) return;
-            if (!AutoBackupService.Instance.NeedExitFlush(TimeSpan.FromMinutes(5))) return;
+            var jobs = new List<Task>();
+            if (needRepo) jobs.Add(BackupRepoService.Instance.FlushNowAsync());
+            if (needTimeline) jobs.Add(TimelineService.Instance.SnapshotNowAsync("exit", flush: true));
 
-            var task = AutoBackupService.Instance.FlushNowAsync();
-            task.Wait(TimeSpan.FromSeconds(60));
+            if (jobs.Count > 0)
+            {
+                var all = Task.WhenAll(jobs);
+                // 最多等 60 秒：超时就不等了，丢的只是一次快照，本地库本身是真相、完好无损。
+                if (await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(60))) == all)
+                    await all;
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            InkProbe.Log("EXIT-BACKUP fail " + ex.Message);
+        }
+        finally
+        {
+            _windowCloseAllowed = true;
+            try { Close(); }
+            catch (Exception ex) { InkProbe.Log("EXIT-BACKUP close fail " + ex.Message); }
+        }
     }
 
     /// <summary>
@@ -308,7 +420,8 @@ public sealed partial class MainWindow
     /// （实测攒到过 10 页，页码显示 1/10）。只保留「最后一页有内容 + 1 页缓冲」。
     /// </summary>
     private static (List<byte[]?> Pages, List<List<StoredLayer>> Layers, List<List<TextObject>> Texts,
-        List<List<ImageObject>> Images, List<List<TapeObject>> Tapes, List<List<PageBand>> Bands)
+        List<List<ImageObject>> Images, List<List<TapeObject>> Tapes, List<List<PageBand>> Bands,
+        List<PageMargin> Margins, List<string> MarginPapers)
         TrimForSave(EditorSession session)
     {
         var total = Math.Max(session.PageInk.Count, session.Pages.Count);
@@ -330,33 +443,49 @@ public sealed partial class MainWindow
             // 还没来得及写就存盘，这份版面会被当成空白尾页裁掉，白插一次。
             var hasBand = i < session.Pages.Count && session.Pages[i].Bands.Count > 0;
 
-            if (hasInk || hasText || hasImage || hasTape || hasBand) last = i;
+            // 只调过留白的页同理（1.1.0）
+            var hasMargin = i < session.Pages.Count && session.Pages[i].HasMargin;
+
+            if (hasInk || hasText || hasImage || hasTape || hasBand || hasMargin) last = i;
         }
 
         var keep = Math.Max(1, last + 2);
         var pages = session.PageInk.Count > keep
             ? session.PageInk.GetRange(0, keep)
-            : session.PageInk;
+            : new List<byte[]?>(session.PageInk);
 
         // 文字 / 图片对象以 PageView 为准（页面上摆的就是它），和笔迹一起对齐到同一段页
         var texts = new List<List<TextObject>>(pages.Count);
         var images = new List<List<ImageObject>>(pages.Count);
         var tapes = new List<List<TapeObject>>(pages.Count);
         var bands = new List<List<PageBand>>(pages.Count);
+        var margins = new List<PageMargin>(pages.Count);
+        var marginPapers = new List<string>(pages.Count);
 
         // 图层数据：以 PageLayers 为准，但对齐到同一段页；缺的从 PageView 反推
         var layers = new List<List<StoredLayer>>(pages.Count);
 
         for (var i = 0; i < pages.Count; i++)
         {
-            texts.Add(i < session.Pages.Count ? [.. session.Pages[i].Texts] : []);
-            images.Add(i < session.Pages.Count ? [.. session.Pages[i].Images] : []);
-            tapes.Add(i < session.Pages.Count ? [.. session.Pages[i].Tapes] : []);
-            bands.Add(i < session.Pages.Count ? [.. session.Pages[i].Bands] : []);
+            // 深拷贝一层：后台写盘期间用户还会继续写，列表/对象可能被下一页操作替换。
+            texts.Add(i < session.Pages.Count ? [.. session.Pages[i].Texts.Select(t => t.Clone())] : []);
+            images.Add(i < session.Pages.Count ? [.. session.Pages[i].Images.Select(t => t.Clone())] : []);
+            tapes.Add(i < session.Pages.Count ? [.. session.Pages[i].Tapes.Select(t => t.Clone())] : []);
+            bands.Add(i < session.Pages.Count ? [.. session.Pages[i].Bands.Select(t => t.Clone())] : []);
+            margins.Add(i < session.Pages.Count ? session.Pages[i].Margin.Clone().Clamped() : PageMargin.None);
+            marginPapers.Add(i < session.Pages.Count
+                ? PaperKind.CleanMargin(session.Pages[i].MarginPaper)
+                : PaperKind.Blank);
 
             if (i < session.PageLayers.Count && session.PageLayers[i].Count > 0)
             {
-                layers.Add(session.PageLayers[i]);
+                layers.Add([.. session.PageLayers[i].Select(l => new StoredLayer
+                {
+                    Id = l.Id,
+                    Name = l.Name,
+                    Visible = l.Visible,
+                    Ink = l.Ink
+                })]);
             }
             else if (i < session.Pages.Count && session.Pages[i].Layers.Count > 0)
             {
@@ -383,7 +512,7 @@ public sealed partial class MainWindow
             }
         }
 
-        return (pages, layers, texts, images, tapes, bands);
+        return (pages, layers, texts, images, tapes, bands, margins, marginPapers);
     }
 
     private async Task SaveSessionAsync(EditorSession session)
@@ -394,23 +523,35 @@ public sealed partial class MainWindow
             return;
         }
 
-        await FlushDirtyInkAsync(session);
-
-        // 同上：PDF 的页数由文件固定，不能按「写过字的页」裁剪
-        if (session.Doc is null)
+        await _saveGate.WaitAsync();
+        try
         {
-            session.Entry.PageCount = CountUsedPages(session);
-            session.Entry.PagePapers = [.. session.Pages.Select(p => p.Paper)];
+            await FlushDirtyInkAsync(session);
+
+            // 同上：PDF 的页数由文件固定，不能按「写过字的页」裁剪
+            if (session.Doc is null)
+            {
+                session.Entry.PageCount = CountUsedPages(session);
+                session.Entry.PagePapers = [.. session.Pages.Select(p => p.Paper)];
+            }
+
+            session.Entry.LastPage = session.PageIndex;
+
+            // 改过内容 → 旧缩略图作废；同样要在序列化索引前更新 ThumbFile。
+            if (session.Doc is null) Services.NoteThumbRenderer.Invalidate(session.Entry);
+
+            var (pages, layers, texts, images, tapes, bands, margins, marginPapers) = TrimForSave(session);
+            var index = NoteLibrary.Current.CreateIndexSnapshot();
+            var snapshot = new SaveSnapshot(
+                session.Entry.Id, pages, layers, texts, images, tapes, bands,
+                margins, marginPapers, index.Json, index.Generation);
+
+            await PersistSnapshotAsync(snapshot);
         }
-
-        session.Entry.LastPage = session.PageIndex;
-
-        var (pages, layers, texts, images, tapes, bands) = TrimForSave(session);
-        NoteStore.Save(session.Entry.Id, pages, texts, images, layers, tapes, bands);
-
-        // 手写笔记改过内容 → 首页那张首页缩略图作废，回首页时会重新生成
-        if (session.Doc is null) Services.NoteThumbRenderer.Invalidate(session.Entry);
-        NoteLibrary.Current.Save();
+        finally
+        {
+            _saveGate.Release();
+        }
     }
 
     // ==================== 标签栏右侧 - 全部文档 ====================
@@ -446,6 +587,7 @@ public sealed partial class MainWindow
         {
             ExitWidthTune(save: true);   // 切工具时退出粗细微调，恢复圆点显示
             _tool = tool;
+            if (tool != ToolKind.Eraser) HideEraserCursor();
 
             // 0.9.79：每支笔各自记粗细。切过去先把这支笔上次用的档换回来，
             // 再刷圆点（SyncWidthUi）和笔尖（ApplyTool）。颜色本来就已经分笔记了。
@@ -456,9 +598,10 @@ public sealed partial class MainWindow
             }
 
             // 刚被选中这一下不算「再点一次」：键盘空格激活时收不到 PointerPressed，
-            // 那个标志会是上一次的陈旧值，会把形状面板一起弹出来。
+            // 那个标志会是上一次的陈旧值，会把形状 / 图片 / 橡皮面板一起弹出来。
             _shapePressedWasChecked = false;
             _imageToolPressedWasChecked = false;   // 键盘 / 快捷键切工具时不算「再点一次」
+            _eraserPressedWasChecked = false;
 
             SyncToolUi();
             ApplyTool();
@@ -480,16 +623,12 @@ public sealed partial class MainWindow
     /// <para>0.9.33：书法笔再点一次什么都不弹。它没有可调参数（0.9.29 起回到最原始、
     /// 抬笔不做后处理的写法），按用户要求把那张说明小窗整个删了。</para>
     /// </summary>
-    private async void PenTool_Click(object sender, RoutedEventArgs e)
+    private void PenTool_Click(object sender, RoutedEventArgs e)
     {
         if (!_penToolPressedWasChecked) return;
         _penToolPressedWasChecked = false;
-
-        if (_tool != ToolKind.Pen) return;
-
-        // 0.9.32：小窗要贴在这枚笔图标的正下方
-        if (sender is FrameworkElement penIcon) FocusDialog.SetAnchor(penIcon);
-        await ShowPenSettingsAsync();
+        // 阶段 3：再点一次钢笔打开笔感浮窗；里面同时有「统一内核实时预览」开关。
+        _ = ShowPenSettingsAsync();
     }
 
     /// <summary>
@@ -499,6 +638,7 @@ public sealed partial class MainWindow
     {
         if (_tool != ToolKind.Pen) return;
 
+        // 1.8.1：钢笔重新由统一内核自绘预览，压力灵敏度/出墨量/收锋/自绘开关都是真实参数。
         var current = new Views.PenSettingsDialog.Tuning(
             AppSettings.PenPressure, AppSettings.PenFlow, AppSettings.PenTaper,
             AppSettings.PenTaperStrength, AppSettings.LiveInkEnabled);
@@ -506,29 +646,19 @@ public sealed partial class MainWindow
         try
         {
             await Views.PenSettingsDialog.ShowAsync(
-                Root.XamlRoot, "钢笔", current, _color, true, Root.ActualHeight,
+                Root.XamlRoot, "钢笔手感", current, _color, true, Root.ActualHeight,
                 applied =>
                 {
-                    var liveChanged = applied.LiveInk != AppSettings.LiveInkEnabled;
-
                     AppSettings.SetPenTuning(true, applied.Pressure, applied.Flow,
                         applied.Taper, applied.TaperStrength);
-
-                    // 0.9.28：自绘引擎开关变了，摘笔 / 还笔状态要立刻重配，
-                    // 否则下一笔还走老引擎（或者反过来，笔被摘掉却没人描线）。
-                    if (liveChanged)
-                    {
+                    if (AppSettings.LiveInkEnabled != applied.LiveInk)
                         AppSettings.SetLiveInkEnabled(applied.LiveInk);
-                        if (_active is { } liveSession)
-                            foreach (var p in liveSession.Pages) ApplyPenInputTo(p);
-                    }
 
-                    // 出墨速度改的是笔尖基础粗细，刷一遍绘制属性，湿墨当场就跟着变
+                    // 压力/出墨/收锋都进入自绘内核的预览与提交路径，切回/切出系统湿墨也立刻生效。
                     if (_tool != ToolKind.Eraser) ApplyTool();
 
-                    InkProbe.Log($"PEN-TUNE live pressure={applied.Pressure} flow={applied.Flow} "
-                                 + $"taper={applied.Taper} strength={applied.TaperStrength} "
-                                 + $"liveInk={applied.LiveInk}");
+                    InkProbe.Log($"PEN-TUNE pressure={applied.Pressure} flow={applied.Flow} "
+                                 + $"taper={applied.Taper} strength={applied.TaperStrength} live={applied.LiveInk}");
                 });
         }
         catch (Exception ex)
@@ -555,7 +685,9 @@ public sealed partial class MainWindow
             EnsurePageInk(session, page);
             if (page.Container is not { } box || page.Ink is null) return;
 
-            _tool = ToolKind.Pen;
+            // 默认注入钢笔；合成探针可设置 FOCUSNOTE_E2E_CALLIGRAPHY=1 验证书法笔自绘路径。
+            _tool = Environment.GetEnvironmentVariable("FOCUSNOTE_E2E_CALLIGRAPHY") == "1"
+                ? ToolKind.Calligraphy : ToolKind.Pen;
             _liveInkProbeBypass = true;
             AppSettings.SetLiveInkEnabled(true);
             AppSettings.SetBeautify(false, "");   // 别让美化把对比用的直线换成印刷体
@@ -571,6 +703,34 @@ public sealed partial class MainWindow
             for (var i = 1; i <= 70; i++)
                 RulerPenMove(V(80 + i * 3.4, 170 + 7 * Math.Sin(i * 0.11)), 0.5f);
             RulerPenUp(V(80 + 71 * 3.4, 170 + 7 * Math.Sin(71 * 0.11)), 0.5f);
+
+            // BLOB 模式：一组典型短笔画（点/短横/竖/横折/长撇）全部提交为干墨，
+            // 专门看收笔端有没有「细颈+圆球」串珠墨团。走真实落笔/抬笔入口。
+            if (Environment.GetEnvironmentVariable("FOCUSNOTE_PROBE_BLOB") == "1")
+            {
+                void Stroke(params Point[] poly)
+                {
+                    if (poly.Length < 2) return;
+                    RulerPenDown(V(poly[0].X, poly[0].Y), 0.5f, 1);
+                    for (var i = 1; i < poly.Length; i++)
+                    {
+                        // 段内补齐采样点，模拟真笔密集采样（每 3 DIP 一点）
+                        var a = poly[i - 1]; var b = poly[i];
+                        var dx = b.X - a.X; var dy = b.Y - a.Y;
+                        var steps = Math.Max(1, (int)(Math.Sqrt(dx * dx + dy * dy) / 3));
+                        for (var k = 1; k <= steps; k++)
+                            RulerPenMove(V(a.X + dx * k / steps, a.Y + dy * k / steps), 0.5f);
+                    }
+                    RulerPenUp(V(poly[^1].X, poly[^1].Y), 0.5f);
+                }
+                // 一排：点、短横、短竖、横折、长撇（y=120 一带）
+                Stroke(new Point(90, 120), new Point(92, 122));                  // 点
+                Stroke(new Point(120, 120), new Point(160, 120));                // 短横
+                Stroke(new Point(190, 100), new Point(190, 145));                // 短竖
+                Stroke(new Point(220, 105), new Point(260, 105), new Point(260, 145)); // 横折
+                Stroke(new Point(290, 100), new Point(310, 145));                // 长撇
+                Stroke(new Point(340, 100), new Point(340, 145), new Point(380, 145)); // 竖折
+            }
 
             // 下排：同一条轨迹、同一组参数，只画到「写字中」，整体下移 190 DIP。
             // 必须走真实落笔入口 RulerPenDown 再移动（不能直接 BeginFreehand）：
@@ -593,7 +753,7 @@ public sealed partial class MainWindow
                 var r = s.BoundingRect;
                 return $"{r.X:0.#},{r.Y:0.#},{r.Width:0.#},{r.Height:0.#}";
             }));
-            InkProbe.Log($"LIVE-INK PREVIEW segs={_freeSegs.Count} "
+            InkProbe.Log($"LIVE-INK PREVIEW pts={_freePts.Count} "
                          + $"p0={_freePressure[0]:0.000} pEnd={_freePressure[^1]:0.000} "
                          + $"| view0={v0.X:0.#},{v0.Y:0.#} view1={v1.X:0.#},{v1.Y:0.#} "
                          + $"| free0={_freePts[0].X:0.#},{_freePts[0].Y:0.#} "
@@ -613,6 +773,77 @@ public sealed partial class MainWindow
     /// 前面几个探针都是直接调函数，验不到「XAML 到底收不收得到笔、坐标对不对、
     /// 摘笔之后笔还能不能正常落到纸上」——这三件事只能靠真指针走一遍。
     /// </summary>
+    /// <summary>
+    /// 只读行级 OCR 探针：对已打开笔记的现有手写按 Y 粗分视觉行，整行渲染并识别，不改页面。
+    /// 只用于临时复制的评测库 + --open-title ... --line-ocr-probe。
+    /// </summary>
+    public async Task LineOcrNoteProbeForTestAsync()
+    {
+        try
+        {
+            if (_active is not { } session || session.Pages.Count == 0) return;
+            var page = session.Pages[Math.Clamp(session.PageIndex, 0, session.Pages.Count - 1)];
+            if (page.Container is not { } box) return;
+            var all = box.GetStrokes().Where(s => !s.DrawingAttributes.DrawAsHighlighter).ToList();
+            if (all.Count == 0) { InkProbe.Log("LINEO NOTE no-strokes"); return; }
+            var boxes = new List<FocusNote.Services.Ink.InkBox>(all.Count);
+            for (var i = 0; i < all.Count; i++)
+            {
+                var r = all[i].BoundingRect;
+                boxes.Add(new FocusNote.Services.Ink.InkBox(i, r.Left, r.Top, r.Right, r.Bottom));
+            }
+            var blocks = FocusNote.Services.Ink.HandwritingLayout.GroupLinesAndBlocks(boxes);
+            blocks = blocks.OrderBy(b => b.Top).ThenBy(b => b.Left).Take(24).ToList();
+            InkProbe.Log($"LINEO NOTE start strokes={all.Count} blocks={blocks.Count} available={LineOcrRecognizer.Available}");
+            var idx = 0;
+            foreach (var block in blocks)
+            {
+                idx++;
+                var subset = block.Indices.Select(i => all[i]).ToList();
+                var res = await LineOcrRecognizer.RecognizeStrokesAsync(subset);
+                InkProbe.Log($"LINEO NOTE block={idx} n={subset.Count} at=({block.Left:F0},{block.Top:F0}) wh={block.Width:F0}x{block.Height:F0} available={res.Available} "
+                             + $"text='{res.Text}' avg={res.AverageConfidence:F3} min={res.MinConfidence:F3} "
+                             + $"W={res.Width} h={res.Height} ms={res.ElapsedMs} err={res.Error}");
+            }
+            Title = "PROBE LINE-OCR NOTE";
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("LINEO NOTE fail " + ex.GetType().Name + " " + ex.Message);
+        }
+    }
+
+    /// <summary>只在临时评测库：让整页现有笔迹作为新目标走一次新自动美化，验证提交/撤销后可完整还原。</summary>
+    public async Task LineOcrAutoProbeForTestAsync()
+    {
+        try
+        {
+            if (_active is not { } session || session.Pages.Count == 0) return;
+            var page = session.Pages[Math.Clamp(session.PageIndex, 0, session.Pages.Count - 1)];
+            if (page.Container is not { } box) return;
+            var beforeStrokes = box.GetStrokes().Count;
+            var beforeTexts = page.Texts.Count;
+            page.BeautifySettled.Clear();
+            AppSettings.SetBeautify(true, _beautifyFont);
+            _beautify = true;
+            var ok = await BeautifyLineOcrAutoAsync(page);
+            var afterStrokes = box.GetStrokes().Count;
+            var afterTexts = page.Texts.Count;
+            InkProbe.Log($"LINEO AUTO PROBE applied={ok} strokes={beforeStrokes}->{afterStrokes} "
+                         + $"texts={beforeTexts}->{afterTexts} settled={page.BeautifySettled.Count}");
+            if (ok)
+            {
+                Undo();
+                var undoStrokes = box.GetStrokes().Count;
+                var undoTexts = page.Texts.Count;
+                InkProbe.Log($"LINEO AUTO PROBE undo strokes={undoStrokes} texts={undoTexts} "
+                             + $"restored={undoStrokes == beforeStrokes} textsRestored={undoTexts == beforeTexts}");
+            }
+            Title = "PROBE LINE-OCR-AUTO";
+        }
+        catch (Exception ex) { InkProbe.Log("LINEO AUTO PROBE fail " + ex); }
+    }
+
     public async Task LiveInkE2EForTestAsync()
     {
         try
@@ -625,7 +856,11 @@ public sealed partial class MainWindow
             var page = session.Pages[0];
             EnsurePageInk(session, page);
 
-            _tool = ToolKind.Pen;
+            // 默认注入钢笔；FOCUSNOTE_E2E_CALLIGRAPHY=1 / FOCUSNOTE_E2E_BALLPOINT=1 可切换同探针的笔种。
+            _tool = Environment.GetEnvironmentVariable("FOCUSNOTE_E2E_BALLPOINT") == "1"
+                ? ToolKind.Ballpoint
+                : Environment.GetEnvironmentVariable("FOCUSNOTE_E2E_CALLIGRAPHY") == "1"
+                    ? ToolKind.Calligraphy : ToolKind.Pen;
             AppSettings.SetLiveInkEnabled(true);
             AppSettings.SetBeautify(false, "");   // 端到端只看笔迹，别让美化换掉
             _snapOn = false;
@@ -691,18 +926,18 @@ public sealed partial class MainWindow
             box.Clear();
             Check("落笔被接管", RulerPenDown(V(80, 120), 0.5f, 1));
 
-            // 0.9.55：步长收到 1.5 DIP —— 60 点约 95 DIP，落在正常笔画的
-            // 出锋区间(4w~60w)。原来 4.0 DIP 步长≈240 DIP 正好是长直线阈值，
-            // 那就变成「本来就不该出锋」的笔画，测不到笔锋了。
+            // 步长 1.5 DIP：60 点约 95 DIP，覆盖正常的出锋区间。
+            // 1.2.3 起长笔画也出锋，不再有 60w 上限。
             for (var i = 1; i <= 60; i++)
                 RulerPenMove(V(80 + i * 1.5, 120 + 2 * Math.Sin(i * 0.2)), 0.5f);
 
             // 关键：抬笔**之前**就看预览，笔尖必须已经收细
-            var widths = _freeSegs.Select(s => s.StrokeThickness).ToArray();
-            var body = widths.Skip(5).Take(15).Average();
-            var bodySwing = widths.Skip(5).Take(15).Max() - widths.Skip(5).Take(15).Min();
+            var widths = _freeWidths.ToArray();
+            // 阶段 3 起钢笔有 10% 弧长的起笔收锋，跳过前 40 点再取主体，避免把起笔算进“跳变”。
+            var body = widths.Skip(40).Take(40).Average();
+            var bodySwing = widths.Skip(40).Take(40).Max() - widths.Skip(40).Take(40).Min();
             var tip = widths[^1];
-            Check("写字过程中笔尖已收细", widths.Length > 30 && tip < body * 0.75,
+            Check("写字过程中笔尖已收细", widths.Length > 80 && tip < body * 0.75,
                 $"body={body:0.00} tip={tip:0.00} n={widths.Length}");
             Check("主体粗细恒定不跳", bodySwing < 0.5, $"swing={bodySwing:0.000}");
 
@@ -714,14 +949,15 @@ public sealed partial class MainWindow
             if (strokes.Count == 1)
             {
                 var inkPts = strokes[0].GetInkPoints();
-                var bodyP = inkPts.Skip(5).Take(15).Average(x => x.Pressure);
+                var bodyP = inkPts.Skip(60).Take(60).Average(x => x.Pressure);
                 Check("成品读逐点压力", !strokes[0].DrawingAttributes.IgnorePressure,
                     $"ignore={strokes[0].DrawingAttributes.IgnorePressure}");
                 Check("抬笔前后末端压力一致（不割裂）",
                     Math.Abs(inkPts[^1].Pressure - previewTip) < 0.02,
                     $"preview={previewTip:0.000} stroke={inkPts[^1].Pressure:0.000}");
+                // 内核宽度下限 0.30×基准，反算压力约 0.026；这里是宽度下限，不是细针。
                 Check("成品有笔锋且不出细针",
-                    inkPts[^1].Pressure < bodyP * 0.75 && inkPts[^1].Pressure > 0.05,
+                    inkPts[^1].Pressure < bodyP * 0.75 && inkPts[^1].Pressure > 0.02,
                     $"last={inkPts[^1].Pressure:0.000} body={bodyP:0.000}");
             }
 
@@ -746,6 +982,59 @@ public sealed partial class MainWindow
         var allOk = results.Count > 0 && !results.Any(r => r.StartsWith("FAIL"));
         InkProbe.Log($"LIVE-INK {(allOk ? "ALL PASS" : "HAS FAIL")} | {string.Join(" | ", results)}");
         Title = "PROBE " + (allOk ? "LIVE-INK OK" : "LIVE-INK FAIL");
+    }
+
+    /// <summary>
+    /// 临时标定：直接造几条水平直线，量 InkPresenter 真正画出来的线宽。
+    /// 用来校准湿墨/干墨宽度映射，不参与正常功能。
+    /// </summary>
+    public async Task InkWidthCalibrationForTestAsync()
+    {
+        try
+        {
+            var entry = NoteLibrary.Current.CreateNote(null, "Ink宽度标定", PaperKind.Blank);
+            await OpenEntryAsync(entry);
+            await Task.Delay(600);
+            if (_active is not { } session || session.Pages.Count == 0) return;
+            var page = session.Pages[0];
+            EnsurePageInk(session, page);
+            if (page.Container is not { } box || page.Ink is null) return;
+            box.Clear();
+
+            void Add(string tag, double w, double h, bool ignore, float pressure, double y)
+            {
+                var attr = new InkDrawingAttributes
+                {
+                    Color = Colors.Black,
+                    Size = new Windows.Foundation.Size(w, h),
+                    PenTip = PenTipShape.Circle,
+                    FitToCurve = false,
+                    IgnorePressure = ignore,
+                    IgnoreTilt = true
+                };
+                var builder = new InkStrokeBuilder();
+                builder.SetDefaultDrawingAttributes(attr);
+                var pts = new[]
+                {
+                    new InkPoint(new Point(100, y), pressure),
+                    new InkPoint(new Point(300, y), pressure)
+                };
+                var stroke = builder.CreateStrokeFromInkPoints(pts, Matrix3x2.Identity);
+                box.AddStroke(stroke);
+                InkProbe.Log($"INK-WIDTH {tag} size={w:0.00}x{h:0.00} ignore={ignore} p={pressure:0.000} "
+                             + $"rect={stroke.BoundingRect.Width:0.00}x{stroke.BoundingRect.Height:0.00}");
+            }
+
+            Add("pen8-p50", 8, 8, false, 0.50f, 80);
+            Add("pen13.9-p286", 13.9, 13.9, false, 0.286f, 140);
+            Add("ball3.4-ignore", 3.4, 3.4, true, 0.50f, 200);
+            Add("calli10x4.5-ignore", 10, 4.55, true, 0.50f, 260);
+            Title = "PROBE INK-WIDTH CALIB";
+        }
+        catch (Exception ex)
+        {
+            InkProbe.Log("INK-WIDTH fail " + ex.GetType().Name + " " + ex.Message);
+        }
     }
 
     /// <summary>
@@ -1001,7 +1290,7 @@ public sealed partial class MainWindow
                   ReferenceEquals(cached, _freePageTransform),
                   $"same={ReferenceEquals(cached, _freePageTransform)}");
 
-            var widths = _freeSegs.Select(s => s.StrokeThickness).ToArray();
+            var widths = _freeWidths.ToArray();
             var body = widths.Length >= 4 ? widths.Take(widths.Length - 3).Average() : 0;
             var tip = widths.Length > 0 ? widths[^1] : 0;
             Check("短笔画写字当下就出锋", widths.Length >= 4 && tip < body * 0.75,
@@ -1026,15 +1315,15 @@ public sealed partial class MainWindow
             Check("抬笔后清掉变换缓存", _freePageTransform is null,
                   $"cached={_freePageTransform is not null}");
 
-            // ---- 回归：长直线仍不出锋（别把 60w 上限改没了）----
+            // ---- 1.2.3：长直线同样出锋（老版有 60w 上限，长横写着写着锋就没了）----
             box.Clear();
             RulerPenDown(V(60, 160), 0.5f, 1);
             for (var i = 1; i <= 60; i++)
                 RulerPenMove(V(60 + i * 4.0, 160), 0.5f);
-            var longWidths = _freeSegs.Select(s => s.StrokeThickness).ToArray();
+            var longWidths = _freeWidths.ToArray();
             var longBody = longWidths.Skip(5).Take(15).Average();
             var longTip = longWidths[^1];
-            Check("长直线仍不出锋（回归）", longTip > longBody * 0.90,
+            Check("长直线也出锋", longTip < longBody * 0.75,
                   $"body={longBody:0.00} tip={longTip:0.00}");
             RulerPenUp(V(60 + 61 * 4.0, 160), 0.5f);
         }
@@ -1568,7 +1857,7 @@ public sealed partial class MainWindow
             Check("图形面板QuickPanel", shapeDlg?.QuickPanel == true);
             Check("图形面板无√×", shapeDlg is not null && !HasDialogActionButtons(shapeDlg.Card));
             var shapeCells = shapeDlg is null ? 0 : FindControls<ToggleButton>(shapeDlg.Card).Count;
-            Check("图形面板五格齐全", shapeCells == 5);
+            Check("图形面板选项齐全", shapeCells == 7);
             FocusDialog.CloseAll();
             await Task.Delay(280);
             Check("图形面板可收起", FocusDialog.OpenCount == 0);
@@ -1833,17 +2122,19 @@ public sealed partial class MainWindow
 
             if (mode == "calc")
             {
-                // 页面内浮层（计算器）到底压不压得住墨迹？这是「把弹窗改成计算器那样」的
-                // 可行性前提，必须实测：如果连计算器都被墨迹穿，那这个改法就没有意义。
+                // 1.8.13 起计算器是紧贴面板自身的窗口级 Popup，这个探针做回归验证：
+                // 墨迹不该再横穿面板，且面板外照常能写（canvasInput 应为 True）。
                 CalcToggle_Click(this, new RoutedEventArgs());
                 await Task.Delay(500);
                 // 计算器默认在右下角空白区，跟纸面不重叠 —— 挪到纸面上才有意义
                 CalcOffset.X = -430;
                 CalcOffset.Y = -260;
+                SyncOverlayPopup(CalcPanel);
                 await Task.Delay(900);
 
                 InkProbe.Log($"DIALOG-INK-DEMO calc strokes={box.GetStrokes().Count} "
-                             + $"calcVisible={CalcPanel.Visibility} canvasInput={_canvasInputEnabled}");
+                             + $"calcVisible={CalcPanel.Visibility} canvasInput={_canvasInputEnabled} "
+                             + $"popup={CalcPanel.Parent?.GetType().Name} {CalcPanel.ActualWidth:F0}x{CalcPanel.ActualHeight:F0}");
                 Title = "PROBE DIALOG-INK";
                 return;
             }
@@ -2261,11 +2552,11 @@ public sealed partial class MainWindow
     /// <summary>
     /// 这支笔吃不吃粗细档。只有会落到纸上的工具才算——套索/图片/图形/胶带
     /// 不改笔尖，给它们记档位没有意义，反而会让「切回来档位莫名变了」。
-    /// 橡皮算在内：它的半径就是 <c>_width * 2.5</c>，用户确实会按图形大小调。
+    /// 0.9.121 起橡皮有自己的四档（见 MainWindow.EraserSize.cs），不再占笔的档位。
     /// </summary>
     private static bool UsesWidthStep(ToolKind tool) => tool is
         ToolKind.Pen or ToolKind.Calligraphy or ToolKind.Ballpoint or
-        ToolKind.Highlighter or ToolKind.Laser or ToolKind.Eraser;
+        ToolKind.Highlighter or ToolKind.Laser;
 
     /// <summary>某支笔该用第几档：优先它自己的记录，没有就退回全局上次的档位。</summary>
     private int WidthStepFor(ToolKind tool) =>
@@ -2289,6 +2580,14 @@ public sealed partial class MainWindow
         if (!_uiReady || _syncingToolUi) return;
         if (sender is not RadioButton { Tag: string raw } dot) return;
         if (!int.TryParse(raw, out var idx) || idx < 0 || idx >= _widthSteps.Length) return;
+
+        // 橡皮模式下这三个圆点改的是橡皮大小，不动笔的档位。
+        // 第四档「超粗」放不进三个点里，点橡皮图标再点一次那个小窗选。
+        if (_tool == ToolKind.Eraser)
+        {
+            SetEraserSize(idx);
+            return;
+        }
 
         _widthStep = idx;
         _widthTuneStep = idx;
@@ -2627,7 +2926,7 @@ public sealed partial class MainWindow
         FocusDialog.SetAnchor(anchor);
         var dialog = new FocusDialog
         {
-            Title = "粗细",
+            Title = "笔尖粗细",
             Content = row,
             QuickPanel = true,   // 0.9.33：右上角 ✓✕ 一个都不要
             XamlRoot = Root.XamlRoot,
@@ -3165,10 +3464,9 @@ public sealed partial class MainWindow
     /// </summary>
     private bool HasOpenContentDialog() => FocusDialog.AnyOpen;
 
-    /// <summary>编辑页里两块非模态浮层（计算器 / 点名）有没有开着。</summary>
-    private bool HasOpenEditorPanel() =>
-        CalcPanel is { Visibility: Visibility.Visible } ||
-        RollPanel is { Visibility: Visibility.Visible };
+    // 1.8.14：删掉了 HasOpenEditorPanel()（计算器 / 点名是否开着）。
+    // 1.8.13 起两块面板是紧贴自身的窗口级 Popup，不再据此摘画布输入或停用笔尾；
+    // 见 SyncCanvasInput 与 PenTailActive。
 
     /// <summary>
     /// 0.9.25：ContentDialog 和两块非模态浮层都不发 Opened/Closed 给主窗口，
@@ -3256,20 +3554,17 @@ public sealed partial class MainWindow
         if (FocusDialog.AnyOpen) FocusDialog.SyncHostSizes();
 
         // 模态：对话框、Flyout、缩略图预览——连页面的命中一起挡。
-        // 非模态：计算器 / 点名只摘墨迹输入，页面仍能被鼠标/手指碰到。
+        // 1.8.13：计算器 / 点名已改成紧贴面板自身的独立 Popup 窗口，面板外不拦输入，
+        // 所以不再摘墨迹输入——开着计算器/点名也能照常落笔书写。
+        // 电路图画线时仍要把笔当普通指针用（custom 里的 _circuitOpen），保留原逻辑。
         // 套索和图片工具只摘掉墨迹输入——它们的图层本身就长在页面里，
         // 页面不能一起禁，否则点不到自己画的东西。
         var modal = HasOpenContentDialog()
                     || ThumbPanel.Visibility == Visibility.Visible
                     || _openFlyouts.Count > 0;
-        var overlay = modal || HasOpenEditorPanel();
+        var custom = _tool is ToolKind.Lasso or ToolKind.Image || _circuitOpen;
 
-        // 选点加空白、画电路图：只摘墨迹输入，页面仍要吃指针——这些操作全靠点 / 拖位置。
-        // 不登记在这里的话，90ms 后的这一轮会把它又打开，笔一落就多出一笔。
-        var custom = _tool is ToolKind.Lasso or ToolKind.Image || _bandMode != BandMode.None
-                     || _circuitOpen;
-
-        SetCanvasInputEnabled(!(overlay || custom), blockHost: modal);
+        SetCanvasInputEnabled(!(modal || custom), blockHost: modal);
 
         // 0.9.30 在这行收过一次墨迹，0.9.31 撤掉了：
         // 弹窗换成自家的 FocusDialog（窗口级 Popup，层级在墨迹之上），
@@ -3512,7 +3807,11 @@ public sealed partial class MainWindow
     /// <summary>上一次是否连页面命中一起挡掉了，见 SetCanvasInputEnabled。</summary>
     private bool _canvasHostBlocked = false;
 
-    /// <summary>三个大小不同的圆点：直径反映各自的实际粗细，选中态跟着当前档走。</summary>
+    /// <summary>
+    /// 三个大小不同的圆点：直径反映各自的实际粗细，选中态跟着当前档走。
+    /// 0.9.121：橡皮模式下这三个点改画橡皮的前三档（第四档在橡皮图标小窗里），
+    /// 颜色也换成强调色，免得用户误以为调的还是笔尖。
+    /// </summary>
     private void SyncWidthUi()
     {
         var wasSyncing = _syncingToolUi;
@@ -3520,9 +3819,14 @@ public sealed partial class MainWindow
 
         var dots = new[] { WidthDot0, WidthDot1, WidthDot2 };
         var circles = new[] { WidthCircle0, WidthCircle1, WidthCircle2 };
-        var ink = new SolidColorBrush(IconInk(_toolColors.TryGetValue(_tool, out var c)
-            ? c
-            : Color.FromArgb(255, 0x1E, 0x1B, 0x17)));
+        var eraserMode = _tool == ToolKind.Eraser;
+        var penTips = new[] { "细 · 再点一次调粗细", "中 · 再点一次调粗细", "粗 · 再点一次调粗细" };
+        var ink = eraserMode
+            ? Res("Accent")
+            : new SolidColorBrush(IconInk(_toolColors.TryGetValue(_tool, out var c)
+                ? c
+                : Color.FromArgb(255, 0x1E, 0x1B, 0x17)));
+        var active = eraserMode ? Math.Min(_eraserSizeIndex, dots.Length - 1) : _widthStep;
 
         for (var i = 0; i < dots.Length; i++)
         {
@@ -3530,17 +3834,23 @@ public sealed partial class MainWindow
             var circle = circles[i];
             if (dot is null || circle is null) continue;
 
-            // 档值 → 圆点直径：默认 2/4/8 DIP 对应约 7/10/17，三档一眼能分出大小；
-            // 用户微调过之后最粗封顶 18（按钮只有 38 宽，再大就顶到边了）。
-            var d = Math.Clamp(4.0 + _widthSteps[i] * 1.6, 6.0, 18.0);
+            // 笔：档值 → 圆点直径，默认 2/4/8 DIP 约 7/10/17；
+            // 橡皮：半径 6/12/22 DIP 约 7/10/15，封顶 18（按钮只有 38 宽）。
+            var d = eraserMode
+                ? Math.Clamp(3.0 + EraserRadii[i] * 0.55, 6.0, 18.0)
+                : Math.Clamp(4.0 + _widthSteps[i] * 1.6, 6.0, 18.0);
             circle.Width = d;
             circle.Height = d;
             circle.Fill = ink;
 
-            dot.IsChecked = i == _widthStep;
+            dot.IsChecked = i == active;
+            ToolTipService.SetToolTip(dot, eraserMode
+                ? $"橡皮{EraserSizeNames[i]} · 直径 {EraserRadii[i] * 2:0.#}"
+                : penTips[i]);
         }
 
         _syncingToolUi = wasSyncing;
+        SyncEraserBadge();
     }
 
     /// <summary>
@@ -3659,12 +3969,24 @@ public sealed partial class MainWindow
 
     private async void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        // 首页不需要画笔快捷键
-        if (EditorView.Visibility != Visibility.Visible || _active is null) return;
-
         var ctrl = Microsoft.UI.Input.InputKeyboardSource
             .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+        // 首页快捷键（1.3.0）：Ctrl+K 聚焦搜索。
+        // 编辑页的工具快捷键与这里无关，所以先处理首页再按原逻辑退出。
+        if (HomeView.Visibility == Visibility.Visible)
+        {
+            if (ctrl && e.Key == Windows.System.VirtualKey.K)
+            {
+                e.Handled = true;
+                SearchBox?.Focus(FocusState.Programmatic);
+            }
+            return;
+        }
+
+        // 编辑页以外的视图不需要画笔快捷键
+        if (EditorView.Visibility != Visibility.Visible || _active is null) return;
 
         if (ctrl)
         {
@@ -3730,6 +4052,12 @@ public sealed partial class MainWindow
             // 套索选中后按删除：这是最顺手的删法（图形上也有同样的按钮）
             case Windows.System.VirtualKey.Delete:
             case Windows.System.VirtualKey.Back:
+                if (_snapPage is not null)
+                {
+                    e.Handled = true;
+                    DeleteSnapSelection();
+                    break;
+                }
                 if (_selImage is not null)
                 {
                     e.Handled = true;
@@ -3758,10 +4086,10 @@ public sealed partial class MainWindow
                 break;
             case Windows.System.VirtualKey.Escape:
                 e.Handled = true;
-                // 逐层退：画线加空白 → 预览面板 → 取消选中（图片 / 套索）→ 回首页
-                if (_bandMode != BandMode.None) { FinishBand(); return; }
-                else if (ThumbPanel.Visibility == Visibility.Visible) CloseThumbs();
+                // 逐层退：预览面板 → 取消选中（图片 / 套索）→ 回首页
+                if (ThumbPanel.Visibility == Visibility.Visible) CloseThumbs();
                 else if (_selImage is not null) DeselectImage();
+                else if (_snapPage is not null) HideSnapHandles();
                 else if (_lassoStrokes.Count > 0 || _lassoTexts.Count > 0 || _lassoImages.Count > 0
                          || _lassoPdfRegion is not null) ClearLasso();
                 else ShowHome();
@@ -3862,7 +4190,13 @@ public sealed partial class MainWindow
 
         foreach (var session in _sessions)
         {
-            if (session.TitleText is { } title) title.Foreground = Res("TabIdleText");
+            if (session.TabCloseImage is { } closeImage) closeImage.Source = ChromeCloseBitmap();
+            if (session.TitleText is not { } title) continue;
+            var isActive = ReferenceEquals(session, _active);
+            title.Foreground = Res(isActive ? "Accent" : "TabIdleText");
+            title.FontWeight = isActive
+                ? Microsoft.UI.Text.FontWeights.SemiBold
+                : Microsoft.UI.Text.FontWeights.Normal;
         }
     }
 
@@ -4213,7 +4547,7 @@ public sealed partial class MainWindow
             // home 要多等：PDF 缩略图是后台一张张补的，补完还要等 BitmapImage 解码
             await Task.Delay(mode == "home" ? 7000 : 1200);
 
-            // sheet：把 48 张真实照片封面按 6 行 × 8 列排一张大图，一次看全，不用滚首页。
+            // sheet：把 32 张设计封面按 4 行 × 8 列排一张大图，一次看全，不用滚首页。
             // 放进 Popup 而不是替换 Root 内容——替换会把 Ink 初始化搅乱。
             FrameworkElement? sheetRoot = null;
             if (mode == "sheet")
@@ -4230,11 +4564,11 @@ public sealed partial class MainWindow
                 for (var r = 0; r < CoverPhotos.GroupCount; r++)
                     grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-                // Id 不再连续（老段 100..123 + 新段 200..223），必须走 IdOf 查表
+                // 新封面 Id 在 300..331，必须走 IdOf 查表
                 for (var g = 0; g < CoverPhotos.GroupCount; g++)
                     for (var s = 0; s < CoverPhotos.PerGroup; s++)
                     {
-                        var cell = CoverPhotos.Sample(CoverPhotos.IdOf(g, s), 168, 150, 8);
+                        var cell = CoverPhotos.Sample(CoverPhotos.IdOf(g, s), 168, 210, 8);
                         Grid.SetRow(cell, g);
                         Grid.SetColumn(cell, s);
                         grid.Children.Add(cell);
@@ -4261,7 +4595,23 @@ public sealed partial class MainWindow
                 var note = NoteLibrary.Current.Notes.FirstOrDefault(n => !n.IsPdf && !n.Trashed);
                 if (note is not null)
                 {
-                    _ = Views.CoverPicker.ShowAsync(Root.XamlRoot, note.CoverIndex);
+                    _ = Views.CoverPicker.ShowAsync(Root.XamlRoot, note.CoverId);
+                    await Task.Delay(1600);
+                }
+            }
+            else if (mode.StartsWith("folder:", StringComparison.Ordinal))
+            {
+                // 用于核对文件夹视图（返回按钮、居中日期、简洁卡片）
+                NavigateToFolder(mode["folder:".Length..]);
+                await Task.Delay(1200);
+            }
+            else if (mode == "tags")
+            {
+                // 用于核对标签选择器（已有标签、已选标签、输入新标签）
+                var note = NoteLibrary.Current.Notes.FirstOrDefault(n => !n.Trashed);
+                if (note is not null)
+                {
+                    _ = Views.TagPicker.ShowAsync(Root.XamlRoot, note);
                     await Task.Delay(1600);
                 }
             }
@@ -4766,100 +5116,353 @@ public sealed partial class MainWindow
     /// 设置面板：外观（主题）与数据（备份与还原）都收在这里，
     /// 左栏底部只留一个入口，笔记再多也不会被挤走。
     /// </summary>
-    private async Task ShowSettingsDialogAsync()
+    private async Task ShowSettingsDialogAsync(string initialPanel = "通用")
     {
-        // 主页的设置项按用户要求「保持原来的样子不变」：单列、带说明、原来的宽度。
-        // 0.9.32 一度改成两列紧凑布局，已撤销 —— 小窗化只限编辑页工具栏弹窗。
-        var body = new StackPanel { Spacing = 10, Width = 400 };
-        void Add(UIElement el) => body.Children.Add(el);
+        // 弹窗系统 2.0：左侧分类 + 右侧内容，常用项一屏可见。
+        const double PanelW = 538;
+        StackPanel NewPanel(string title, string subtitle)
+        {
+            var p = new StackPanel { Spacing = 9, Width = PanelW };
+            p.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 15,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = Res("TextPrimary")
+            });
+            p.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 11.5,
+                Foreground = Res("TextTertiary"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            return p;
+        }
+        var generalPanel = NewPanel("通用", "外观与启动偏好");
+        var writingPanel = NewPanel("书写", "笔、压感与防误触");
+        var dataPanel = NewPanel("数据", "备份与更新");
+        var aiPanel = NewPanel("AI 解题", "DeepSeek 与解题偏好");
+        var licensePanel = NewPanel("授权", "查看授权状态与恢复购买");
+        var aboutPanel = NewPanel("关于", "版本信息与程序目录");
+        var target = generalPanel;
+        void Add(UIElement el) => target.Children.Add(el);
 
         FocusDialog? settingsDialog = null;
-
-        // 回填选中项时会触发 Checked，那一次不能当成"用户切换主题"
-        var suppressThemeEvent = false;
+        // 代码里赋的色都是建面板那一刻的「快照」，切主题不会自己跟着变：
+        // 所以点主题按钮时把整个设置窗收掉、按新主题重建，并回到刚才那一页。
+        var currentPanelLabel = string.IsNullOrEmpty(initialPanel) ? "通用" : initialPanel;
+        var reopeningForTheme = false;
 
         // ---------- 外观 ----------
-        Add(SectionLabel("外观"));
-
-        var themeRow = new StackPanel { Spacing = 2, Margin = new Thickness(0, 2, 0, 0) };
-        var themeButtons = new List<(RadioButton Btn, ThemeMode Mode)>();
+        var themeOptions = new List<(Button Btn, ThemeMode Mode)>();
+        var themeTrack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+        void RefreshThemeOptions()
+        {
+            foreach (var (btn, mode) in themeOptions)
+            {
+                var on = mode == ThemeService.Current;
+                btn.Background = on ? Res("Surface") : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                if (btn.Content is TextBlock tb)
+                {
+                    tb.Foreground = Res(on ? "AccentDeep" : "TextSecondary");
+                    tb.FontWeight = on
+                        ? Microsoft.UI.Text.FontWeights.SemiBold
+                        : Microsoft.UI.Text.FontWeights.Normal;
+                }
+            }
+        }
+        var themeRow = new Grid { ColumnSpacing = 12 };
+        themeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        themeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        themeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var themeIcon = new FontIcon
+        {
+            Glyph = "\uF8A2",
+            FontFamily = IconFace,
+            FontSize = 16,
+            Foreground = Res("TextSecondary"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var themeIconHost = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Background = Res("HoverBg"),
+            Child = themeIcon
+        };
+        themeRow.Children.Add(themeIconHost);
+        var themeTexts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        themeTexts.Children.Add(new TextBlock
+        {
+            Text = "主题",
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary")
+        });
+        themeTexts.Children.Add(new TextBlock
+        {
+            Text = "切换整个界面的浅色 / 深色外观",
+            FontSize = 11,
+            Foreground = Res("TextTertiary")
+        });
+        Grid.SetColumn(themeTexts, 1);
+        themeRow.Children.Add(themeTexts);
 
         foreach (var mode in new[] { ThemeMode.System, ThemeMode.Light, ThemeMode.Dark })
         {
-            var radio = new RadioButton
+            var btn = new Button
             {
-                GroupName = "ThemeMode",
-                Content = ThemeOptionContent(mode),
-                Padding = new Thickness(4, 6, 4, 6),
-                MinHeight = 44,
-                Tag = mode
+                Content = new TextBlock
+                {
+                    Text = ThemeService.Label(mode),
+                    FontSize = 11.5,
+                    VerticalAlignment = VerticalAlignment.Center
+                },
+                Height = 30,
+                MinHeight = 0,
+                MinWidth = 0,
+                Padding = new Thickness(11, 0, 11, 0),
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(0),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                UseSystemFocusVisuals = false
             };
-
-            radio.Checked += (s, _) =>
+            AutomationProperties.SetName(btn, "主题：" + ThemeService.Label(mode));
+            var picked = mode;
+            btn.Click += async (_, _) =>
             {
-                if (suppressThemeEvent || s is not RadioButton { Tag: ThemeMode picked }) return;
-
                 ApplyTheme(picked, save: true);
-
-                // 对话框是独立 Popup，不跟着 Root 变，得单独刷一次
-                if (settingsDialog is not null) StyleDialog(settingsDialog);
+                RefreshThemeOptions();
+                if (settingsDialog is null || reopeningForTheme) return;
+                reopeningForTheme = true;
+                var keep = currentPanelLabel;
+                settingsDialog.Hide();
+                await Task.Delay(160);
+                await ShowSettingsDialogAsync(keep);
             };
+            themeOptions.Add((btn, picked));
+            themeTrack.Children.Add(btn);
+        }
+        RefreshThemeOptions();
+        var themeTrackHost = new Border
+        {
+            Background = Res("HoverBg"),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = themeTrack
+        };
+        Grid.SetColumn(themeTrackHost, 2);
+        themeRow.Children.Add(themeTrackHost);
+        Add(new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 11, 12, 11),
+            Child = themeRow
+        });
 
-            themeButtons.Add((radio, mode));
-            themeRow.Children.Add(radio);
+        // ---------- 首页问候语 ----------
+        var greetingBox = new TextBox
+        {
+            Text = AppSettings.HomeGreetingCustom,
+            PlaceholderText = "欢迎回来",
+            MaxLength = AppSettings.HomeGreetingMaxLength,
+            FontSize = 12.5,
+            Height = 34,
+            MinHeight = 34,
+            Padding = new Thickness(10, 5, 10, 5),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Background = Res("Surface"),
+            BorderBrush = Res("DialogInputBorder"),
+            Foreground = Res("TextPrimary"),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        AutomationProperties.SetName(greetingBox, "首页问候语");
+        greetingBox.GotFocus += (_, _) => greetingBox.BorderBrush = Res("Accent");
+        greetingBox.LostFocus += (_, _) => greetingBox.BorderBrush = Res("DialogInputBorder");
+
+        var greetingReset = new HyperlinkButton
+        {
+            Content = "恢复默认",
+            FontSize = 11.5,
+            Padding = new Thickness(0),
+            Foreground = Res("AccentDeep"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = string.IsNullOrEmpty(AppSettings.HomeGreetingCustom) ? Visibility.Collapsed : Visibility.Visible
+        };
+        AutomationProperties.SetName(greetingReset, "恢复默认问候语");
+
+        var greetingHead = new Grid();
+        greetingHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        greetingHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        greetingHead.Children.Add(new TextBlock
+        {
+            Text = "首页欢迎语",
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        Grid.SetColumn(greetingReset, 1);
+        greetingHead.Children.Add(greetingReset);
+
+        var greetingStack = new StackPanel { Spacing = 7 };
+        greetingStack.Children.Add(greetingHead);
+        greetingStack.Children.Add(greetingBox);
+        greetingStack.Children.Add(new TextBlock
+        {
+            Text = "只换首页大标题逗号后的「欢迎回来」，前半句（夜深了 / 上午好 / 下午好 / 晚上好）仍随时间自动变。留空 = 欢迎回来。",
+            FontSize = 11,
+            Foreground = Res("TextTertiary"),
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        void ApplyGreeting()
+        {
+            AppSettings.SetHomeGreeting(greetingBox.Text ?? "");
+            greetingReset.Visibility = string.IsNullOrEmpty(AppSettings.HomeGreetingCustom)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+            UpdateHomeTitle();
         }
 
-        Add(themeRow);
+        greetingBox.TextChanged += (_, _) => ApplyGreeting();
+        greetingReset.Click += (_, _) =>
+        {
+            greetingBox.Text = "";
+            ApplyGreeting();
+        };
+
+        Add(new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 11, 12, 11),
+            Child = greetingStack
+        });
 
         // ---------- 书写 ----------
-        Add(SettingsDivider());
-        Add(SectionLabel("书写"));
+        target = writingPanel;
 
-        var snapRow = new Grid { Margin = new Thickness(4, 2, 4, 4) };
+        var snapRow = new Grid { ColumnSpacing = 12 };
+        snapRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         snapRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         snapRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var snapIcon = new FontIcon
+        {
+            Glyph = "\uEE38",
+            FontFamily = IconFace,
+            FontSize = 16,
+            Foreground = Res("TextSecondary"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var snapIconHost = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Background = Res("HoverBg"),
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = snapIcon
+        };
+        Grid.SetColumn(snapIconHost, 0);
+        snapRow.Children.Add(snapIconHost);
 
         var snapTexts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         snapTexts.Children.Add(new TextBlock
         {
             Text = "一笔成型",
-            FontSize = 13.5,
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = Res("TextPrimary")
         });
         snapTexts.Children.Add(new TextBlock
         {
-            Text = "用书法笔或圆珠笔画完停一下再松手，自动变成直线、圆、方框或三角；变形后可拖四角改大小",
-            FontSize = 11.5,
+            Text = "圆珠笔按住不动约半秒，笔不抬就变成直线、圆、方框或三角；钢笔/书法笔停住后抬笔的瞬间变形。直接松手不会变。变形后可拖四角改大小",
+            FontSize = 11,
             Foreground = Res("TextTertiary"),
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 322
+            TextWrapping = TextWrapping.Wrap
         });
+        Grid.SetColumn(snapTexts, 1);
         snapRow.Children.Add(snapTexts);
 
-        var snapSwitch = new ToggleSwitch
+        // 自绘开关：和弹窗系统 2.0 其它控件同一套视觉，不依赖 ToggleSwitch 默认模板
+        var switchTrack = new Border
         {
-            IsOn = _snapOn,
-            OnContent = "",
-            OffContent = "",
-            MinWidth = 0,
-            VerticalAlignment = VerticalAlignment.Center
+            Width = 38,
+            Height = 22,
+            CornerRadius = new CornerRadius(11)
         };
-        snapSwitch.Toggled += (_, _) =>
+        var switchThumb = new Ellipse
         {
-            _snapOn = snapSwitch.IsOn;
+            Width = 16,
+            Height = 16,
+            Fill = new SolidColorBrush(Microsoft.UI.Colors.White),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(3, 0, 3, 0)
+        };
+        var switchShell = new Grid { Width = 38, Height = 22 };
+        switchShell.Children.Add(switchTrack);
+        switchShell.Children.Add(switchThumb);
+        void RefreshSnapSwitch()
+        {
+            switchTrack.Background = Res(_snapOn ? "Accent" : "DialogInputBorder");
+            switchThumb.HorizontalAlignment = _snapOn ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        }
+        var snapSwitch = new Button
+        {
+            Width = 44,
+            Height = 30,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(15),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Content = switchShell
+        };
+        ToolTipService.SetToolTip(snapSwitch, "开启 / 关闭一笔成型");
+        AutomationProperties.SetName(snapSwitch, "一笔成型开关");
+        RefreshSnapSwitch();
+        snapSwitch.Click += (_, _) =>
+        {
+            _snapOn = !_snapOn;
+            RefreshSnapSwitch();
             AppSettings.SetSnapShapes(_snapOn);
             if (!_snapOn) HideSnapHandles();
         };
-        Grid.SetColumn(snapSwitch, 1);
+        Grid.SetColumn(snapSwitch, 2);
         snapRow.Children.Add(snapSwitch);
-        Add(snapRow);
+        Add(new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 10),
+            Child = snapRow
+        });
 
         // ---------- 数据 ----------
-        Add(SettingsDivider());
-        Add(SectionLabel("数据"));
+        target = dataPanel;
+        Add(SectionLabel("备份"));
 
         var backupRow = SettingsRow("\uF2E5", "备份与还原",
-            "把笔记与文件夹打包备份到网盘，或从备份还原");
+            "本机时间线自动记历史版本，备份库管换机；丢了的笔记可以从这里找回");
 
         backupRow.Click += async (_, _) =>
         {
@@ -4872,7 +5475,7 @@ public sealed partial class MainWindow
         Add(backupRow);
 
         // ---------- AI 解题（0.9.20） ----------
-        Add(SectionLabel("AI 解题"));
+        target = aiPanel;
 
         AiCredentials.EnsureLoaded();
 
@@ -4892,8 +5495,7 @@ public sealed partial class MainWindow
         Add(aiRow);
 
         // ---------- 授权 ----------
-        Add(SettingsDivider());
-        Add(SectionLabel("授权"));
+        target = licensePanel;
 
         var licenseRow = SettingsRow("\uF2E5", "我的授权",
             "查看授权状态、恢复购买，了解换电脑后怎么继续用");
@@ -4907,8 +5509,7 @@ public sealed partial class MainWindow
         Add(licenseRow);
 
         // ---------- 关于 ----------
-        Add(SettingsDivider());
-        Add(SectionLabel("关于"));
+        target = aboutPanel;
 
         var about = new StackPanel { Spacing = 3, Margin = new Thickness(4, 2, 0, 0) };
         about.Children.Add(new TextBlock
@@ -4930,27 +5531,127 @@ public sealed partial class MainWindow
         });
         Add(about);
 
-        // ---------- 整页滚动（0.9.23） ----------
-        // 0.9.16 加了「授权」、0.9.20 又加了「AI 解题」之后，这一页已经比窗口高：
-        // ContentDialog 只会把超出部分直接裁掉，而且自己不带滚动容器 ——
-        // 表现就是用户报的「设置页无法上下滑动」，底下的项根本点不到。
-        // 和备份面板（ShowBackupDialogAsync）是同一个坑，照它套一层 ScrollViewer。
+        // ---------- 在线更新（1.2.0） ----------
+        target = dataPanel;
+        Add(SectionLabel("更新"));
+        var appVersion = typeof(App).Assembly.GetName().Version?.ToString(3) ?? "";
+        var updateRow = SettingsRow("\uF2E5", "检查更新",
+            Packaging.IsPackaged
+                ? $"当前 {appVersion} · 由 Microsoft Store 自动更新"
+                : GitHubUpdater.IsConfigured
+                    ? $"当前 {appVersion} · 启动时自动检查新版本"
+                    : $"当前 {appVersion} · 还没配置更新源，可手动检查");
+        updateRow.Click += async (_, _) =>
+        {
+            // 两个弹窗不能叠着开：先收设置，等这一轮布局过去再查
+            settingsDialog?.Hide();
+            await Task.Delay(120);
+            await CheckForUpdateAsync(manual: true);
+        };
+        Add(updateRow);
+
+        // ---------- 左侧分类 + 右侧内容（弹窗系统 2.0） ----------
+        var panels = new (string Label, string Glyph, StackPanel Panel)[]
+        {
+            ("通用", "\uF6AA", generalPanel),
+            ("书写", "\uF253", writingPanel),
+            ("数据", "\uF2E5", dataPanel),
+            ("AI 解题", "\uEE38", aiPanel),
+            ("授权", "\uF28E", licensePanel),
+            ("关于", "\uE558", aboutPanel)
+        };
+        var nav = new StackPanel { Spacing = 3 };
+        var navItems = new List<(Button Btn, FontIcon Icon, TextBlock Text, StackPanel Panel, string Label)>();
+        var contentHost = new Border { Padding = new Thickness(24, 14, 24, 20), Child = generalPanel };
         var contentScroll = new ScrollViewer
         {
-            Content = body,
-            // 400 正文 + 12 滚动条：宽度写死，免得滚动条一出现/消失整页文字就重排
-            Width = 412,
-            // 下限 160：窗口极矮时宁可滚动区小一点，也不能让对话框整体超出屏幕
-            // （那会把「关闭」按钮顶出窗口，比滚不动更糟）
-            MaxHeight = Math.Clamp(Root.ActualHeight - 230, 160, 620),
+            Content = contentHost,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollMode = ScrollMode.Auto,
             HorizontalScrollMode = ScrollMode.Disabled
         };
+        foreach (var (label, glyph, panel) in panels)
+        {
+            var icon = new FontIcon
+            {
+                Glyph = glyph,
+                FontFamily = IconFace,
+                FontSize = 16,
+                Foreground = Res("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var text = new TextBlock
+            {
+                Text = label,
+                FontSize = 12.5,
+                Foreground = Res("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9 };
+            content.Children.Add(icon);
+            content.Children.Add(text);
+            var navBtn = new Button
+            {
+                Content = content,
+                Style = ThemeService.Find("DialogNavButton") as Style,
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            };
+            AutomationProperties.SetName(navBtn, "设置分类：" + label);
+            var capturedPanel = panel;
+            navBtn.Click += (_, _) => SelectPanel(capturedPanel);
+            nav.Children.Add(navBtn);
+            navItems.Add((navBtn, icon, text, panel, label));
+        }
 
-        // 诊断（0.9.23）：scrollable>0 才算真的能滚。用户再报「滑不动」时，
-        // 一看日志就知道是「没有可滚内容」还是「有内容但手指/滚轮没进来」。
+        void SelectPanel(StackPanel panel)
+        {
+            foreach (var item in navItems)
+            {
+                if (ReferenceEquals(item.Panel, panel)) currentPanelLabel = item.Label;
+                var on = ReferenceEquals(item.Panel, panel);
+                item.Btn.Background = on
+                    ? Res("AccentSoft")
+                    : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                var fg = Res(on ? "AccentDeep" : "TextSecondary");
+                item.Icon.Foreground = fg;
+                item.Text.Foreground = fg;
+                item.Text.FontWeight = on
+                    ? Microsoft.UI.Text.FontWeights.SemiBold
+                    : Microsoft.UI.Text.FontWeights.Normal;
+            }
+            contentHost.Child = panel;
+            contentScroll.ChangeView(null, 0, null, true);
+        }
+
+        var navHost = new Border
+        {
+            Background = Res("DialogFooterBg"),
+            BorderBrush = Res("DialogBorder"),
+            BorderThickness = new Thickness(0, 0, 1, 0),
+            Padding = new Thickness(10, 12, 10, 12),
+            Child = nav
+        };
+        Grid.SetColumn(navHost, 0);
+        Grid.SetColumn(contentScroll, 1);
+
+        var settingsRoot = new Grid
+        {
+            Width = 746,
+            Height = Math.Clamp(Root.ActualHeight - 420, 340, 380)
+        };
+        settingsRoot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
+        settingsRoot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        settingsRoot.Children.Add(navHost);
+        settingsRoot.Children.Add(contentScroll);
+        SelectPanel(generalPanel);
+        if (currentPanelLabel != "通用")
+        {
+            foreach (var item in navItems)
+                if (item.Label == currentPanelLabel) { SelectPanel(item.Panel); break; }
+        }
+
+        // 诊断（0.9.23）：scrollable>0 才算真的能滚。
         contentScroll.Loaded += (_, _) => InkProbe.Log(
             $"SETTINGS-SCROLL extent={contentScroll.ExtentHeight:F0} "
             + $"viewport={contentScroll.ViewportHeight:F0} "
@@ -4959,21 +5660,19 @@ public sealed partial class MainWindow
         settingsDialog = new FocusDialog
         {
             Title = "设置",
-            Content = contentScroll,
-            QuickPanel = true,   // 0.9.33：编辑页不再画右上角 ✕；主页仍保留底部「关闭」
+            Subtitle = "外观、书写与数据都在这里",
+            FooterHint = "更改即时生效并自动保存",
+            Content = settingsRoot,
+            QuickPanel = true,
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Root.XamlRoot
         };
+        // 双栏设置面板需要更宽：默认 ClassicMaxWidth=640 会把右侧开关/内容裁掉
+        settingsDialog.Resources["ContentDialogMaxWidth"] = 840.0;
+        settingsDialog.Resources["ContentDialogMinWidth"] = 760.0;
 
         StyleDialog(settingsDialog);
-
-        suppressThemeEvent = true;
-        foreach (var (btn, mode) in themeButtons)
-        {
-            if (mode == ThemeService.Current) btn.IsChecked = true;
-        }
-        suppressThemeEvent = false;
 
         await settingsDialog.ShowAsync();
     }
@@ -5006,34 +5705,141 @@ public sealed partial class MainWindow
             extra = "新建笔记、书写、PDF 批注等写入功能暂停，买断后解锁全部功能。";
         }
 
-        var body = new StackPanel { Spacing = 10, Width = 400 };
-        body.Children.Add(new TextBlock
+        var body = new StackPanel { Spacing = 12, Width = 456 };
+
+        // 顶部渐变卡片：状态 + 大字 + 副说明 + 进度条
+        var cardText = new StackPanel { Spacing = 2 };
+        var stateRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+        stateRow.Children.Add(new FontIcon
+        {
+            Glyph = "\uF28E",
+            FontFamily = IconFace,
+            FontSize = 14,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        stateRow.Children.Add(new TextBlock
+        {
+            Text = LicenseGate.IsPaid ? "已买断" : LicenseGate.IsTrial ? "免费试用中" : "试用已结束",
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        cardText.Children.Add(stateRow);
+        cardText.Children.Add(new TextBlock
+        {
+            Text = LicenseGate.IsPaid ? "全部功能已解锁" : LicenseGate.IsTrial ? $"还剩 {LicenseGate.TrialDaysLeft} 天" : "当前为只读",
+            FontSize = 26,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            Margin = new Thickness(0, 4, 0, 0)
+        });
+        cardText.Children.Add(new TextBlock
         {
             Text = detail,
-            FontSize = 13.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = Res("TextPrimary")
-        });
-        body.Children.Add(new TextBlock
-        {
-            Text = extra,
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = Res("TextSecondary")
-        });
-        body.Children.Add(new TextBlock
-        {
-            Text = "官网安装包版目前免费提供全部功能，不含商店已购凭据与自动更新；两个版本的笔记数据相互独立，卸载都不会删除笔记。",
             FontSize = 11.5,
+            Foreground = new SolidColorBrush(Color.FromArgb(0xD9, 0xFF, 0xFF, 0xFF)),
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Res("TextTertiary")
+            Margin = new Thickness(0, 0, 0, 4)
         });
+        var cardBar = new ProgressBar
+        {
+            MinWidth = 0,
+            Minimum = 0,
+            Maximum = 14,
+            Value = LicenseGate.IsPaid ? 14 : LicenseGate.IsTrial ? Math.Clamp(14 - LicenseGate.TrialDaysLeft, 0, 14) : 14,
+            Height = 5,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            Background = new SolidColorBrush(Color.FromArgb(0x3D, 0xFF, 0xFF, 0xFF))
+        };
+        cardText.Children.Add(cardBar);
+        var planCard = new Border
+        {
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(16, 15, 16, 15),
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Color.FromArgb(0xFF, 0x6E, 0x63, 0xF0), Offset = 0 },
+                    new GradientStop { Color = Color.FromArgb(0xFF, 0x5A, 0x4E, 0xE4), Offset = 0.55 },
+                    new GradientStop { Color = Color.FromArgb(0xFF, 0x4C, 0x41, 0xD8), Offset = 1 }
+                }
+            },
+            Child = cardText
+        };
+        body.Children.Add(planCard);
+
+        var features = new Grid { ColumnSpacing = 14, RowSpacing = 8 };
+        features.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        features.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        features.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        features.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        string[] featLabels = ["无限笔记与文件夹", "PDF 批注与导出", "AI 解题与讲评", "课件与试卷分析"];
+        for (var i = 0; i < featLabels.Length; i++)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+            row.Children.Add(new FontIcon
+            {
+                Glyph = "\uF28E",
+                FontFamily = IconFace,
+                FontSize = 13,
+                Foreground = Res("OkSoftText"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            row.Children.Add(new TextBlock
+            {
+                Text = featLabels[i],
+                FontSize = 12,
+                Foreground = Res("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetColumn(row, i % 2);
+            Grid.SetRow(row, i / 2);
+            features.Children.Add(row);
+        }
+        body.Children.Add(features);
+
+        var warnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        warnRow.Children.Add(new TextBlock
+        {
+            Text = "ⓘ",
+            FontFamily = new FontFamily("Segoe UI Symbol"),
+            FontSize = 14,
+            Foreground = Res(LicenseGate.IsPaid ? "Accent" : "WarnSoftText"),
+            VerticalAlignment = VerticalAlignment.Top
+        });
+        warnRow.Children.Add(new TextBlock
+        {
+            Text = LicenseGate.IsPaid
+                ? extra
+                : "试用结束后转为只读：已有笔记仍可打开、查看并导出 PDF，不会丢失或被锁定；新建与书写功能在买断后解锁。",
+            FontSize = 12,
+            Foreground = Res(LicenseGate.IsPaid ? "TextSecondary" : "WarnSoftText"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 402
+        });
+        body.Children.Add(new Border
+        {
+            Padding = new Thickness(11, 10, 11, 10),
+            CornerRadius = new CornerRadius(11),
+            Background = Res(LicenseGate.IsPaid ? "AccentFaint" : "WarnSoftBg"),
+            Child = warnRow
+        });
+        // 1.2.5：删掉原先「官网安装包版免费提供全部功能」那句 —— 商店审核会实际运行应用，
+        // 授权弹窗里出现引导去官网拿免费版的字眼，正好坐实 10.1.5「促进商店外获取软件」。
+        // 这里只讲本商店版本身的规则，不再提任何商店外的渠道。
 
         var dlg = new FocusDialog
         {
             Title = title,
+            Subtitle = "一次买断，无订阅、无广告",
             Content = body,
             PrimaryButtonText = LicenseGate.IsPaid ? "完成" : $"买断 {LicenseGate.PriceText}",
+            PrimaryButtonIcon = "\uF28E",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Root.XamlRoot
@@ -5109,20 +5915,37 @@ public sealed partial class MainWindow
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        icon.Margin = new Thickness(0, 0, 12, 0);
-        grid.Children.Add(icon);
+        if (icon is FontIcon fi)
+        {
+            fi.FontSize = 16;
+            fi.Foreground = Res("TextSecondary");
+            fi.HorizontalAlignment = HorizontalAlignment.Center;
+            fi.VerticalAlignment = VerticalAlignment.Center;
+        }
+        var iconHost = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Background = Res("HoverBg"),
+            Margin = new Thickness(0, 0, 12, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = icon
+        };
+        grid.Children.Add(iconHost);
 
         var texts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         texts.Children.Add(new TextBlock
         {
             Text = title,
-            FontSize = 13.5,
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = Res("TextPrimary")
         });
         texts.Children.Add(new TextBlock
         {
             Text = subtitle,
-            FontSize = 11.5,
+            FontSize = 11,
             Foreground = Res("TextTertiary"),
             TextWrapping = TextWrapping.Wrap
         });
@@ -5134,24 +5957,27 @@ public sealed partial class MainWindow
             Glyph = "\uF2B1",
             FontSize = 12,
             FontFamily = IconFace,
-            Foreground = Res("IconMuted"),
+            Foreground = Res("TextTertiary"),
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(arrow, 2);
         grid.Children.Add(arrow);
 
-        return new Button
+        var button = new Button
         {
             Content = grid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Background = Res("HoverBg"),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(14, 11, 14, 11),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(12, 10, 12, 10),
             MinHeight = 56,
             UseSystemFocusVisuals = false
         };
+        AutomationProperties.SetName(button, title);
+        return button;
     }
 
     /// <summary>「AI」文字徽标，占位和 18 号的 FontIcon 对齐。</summary>
@@ -5179,751 +6005,12 @@ public sealed partial class MainWindow
     private static void StyleDialog(FocusDialog dialog) =>
         dialog.RequestedTheme = ThemeService.IsDark ? ElementTheme.Dark : ElementTheme.Light;
 
-    // ==================== 备份与还原 ====================
-
-    private async void BackupNav_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            await ShowBackupDialogAsync();
-        }
-        catch (Exception ex)
-        {
-            await ShowMessageAsync("备份与还原打不开", ex.Message);
-        }
-    }
-
-    /// <summary>
-    /// 备份与还原面板。
-    ///
-    /// <para>
-    /// 这里刻意**不接百度网盘 API**：开放平台的 AppKey 是「应用身份」，要软件作者实名申请并通过审核，
-    /// 用户光登录账号是拿不到的。而百度网盘的「同步空间」本身就是一个普通本地目录，
-    /// 把备份包写进去客户端就会自动上传 —— 用户只要登录自己的账号、开一下同步空间就成立。
-    /// 所以界面上说的还是「备份位置」，指向同步空间就是网盘备份，指向 U 盘就是本地备份。
-    /// </para>
-    /// </summary>
-    private async Task ShowBackupDialogAsync()
-    {
-        var dir = AppSettings.EffectiveBackupDir;
-
-        // 固定宽度 432，外面那层滚动区留了滚动条的位置（见 dialog 前），这里靠左对齐，
-        // 免得滚动条首尾出现/消失时整列控件左右跳。
-        // 主页的设置项保持原来的单列样式（0.9.32 的两列紧凑版已撤销）。
-        var stack = new StackPanel { Spacing = 9, Width = 432 };
-
-        // ---------- 备份位置 ----------
-        stack.Children.Add(Caption("备份位置"));
-
-        var pathText = new TextBlock
-        {
-            Text = dir,
-            FontSize = 12.5,
-            Foreground = Res("TextPrimary"),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            TextWrapping = TextWrapping.NoWrap,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        var changeButton = new Button
-        {
-            Content = "更改",
-            FontSize = 12.5,
-            Height = 30,
-            Padding = new Thickness(12, 0, 12, 0),
-            CornerRadius = new CornerRadius(8),
-            UseSystemFocusVisuals = false,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        var pathRow = new Grid();
-        pathRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        pathRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        pathText.Margin = new Thickness(0, 0, 8, 0);
-        pathRow.Children.Add(pathText);
-        Grid.SetColumn(changeButton, 1);
-        pathRow.Children.Add(changeButton);
-
-        stack.Children.Add(new Border
-        {
-            Background = Res("HoverBg"),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(12, 7, 7, 7),
-            Child = pathRow
-        });
-
-        var hint = new TextBlock
-        {
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = Res("TextTertiary"),
-            Margin = new Thickness(2, 0, 0, 0)
-        };
-        stack.Children.Add(hint);
-
-        // 已经开了同步空间、但目录还指着别处时，给一个一键切过去的入口
-        var useSyncButton = new HyperlinkButton
-        {
-            Content = "改用百度网盘同步空间",
-            FontSize = 11.5,
-            Padding = new Thickness(0),
-            Margin = new Thickness(0, -4, 0, 0),
-            Visibility = Visibility.Collapsed
-        };
-        stack.Children.Add(useSyncButton);
-
-        void SyncHint()
-        {
-            var sync = BackupService.DetectNetdiskSyncDir();
-            var inside = sync is not null && BackupService.IsInNetdiskSync(dir);
-
-            useSyncButton.Visibility = sync is not null && !inside
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-
-            if (inside)
-            {
-                // 把同步空间的实际路径写出来：用户开了同步空间却选错目录时，一眼能看出区别
-                hint.Text = $"已在百度网盘同步空间（{sync}）里：备份写完客户端会自动上传，"
-                          + "换电脑后等它同步下来就能还原。";
-                hint.Foreground = Res("TextSecondary");
-            }
-            else if (sync is null)
-            {
-                hint.Text = "百度网盘还没开「同步空间」。在客户端里打开它（设置 → 同步空间），再重新点开这个面板，"
-                          + "这里会自动指过去。不开也能用，那样备份只留在本机。";
-                hint.Foreground = Res("TextTertiary");
-            }
-            else
-            {
-                hint.Text = $"这个目录不在百度网盘同步空间（{sync}）里，备份目前只留在本机。";
-                hint.Foreground = Res("TextTertiary");
-            }
-        }
-
-        SyncHint();
-
-        // ---------- 备份范围 ----------
-        long pdfBytes = 0;
-        try
-        {
-            foreach (var file in Directory.GetFiles(NoteLibrary.Current.PdfDir, "*.pdf"))
-                pdfBytes += new FileInfo(file).Length;
-        }
-        catch { }
-
-        var pdfCheck = new CheckBox
-        {
-            Content = pdfBytes > 0
-                ? $"连 PDF 原件一起备份（约 {pdfBytes / 1048576.0:0} MB，会慢很多）"
-                : "连 PDF 原件一起备份（库里还没有 PDF）",
-            IsChecked = AppSettings.BackupWithPdf && pdfBytes > 0,
-            IsEnabled = pdfBytes > 0,
-            FontSize = 12.5,
-            MinHeight = 32
-        };
-        stack.Children.Add(pdfCheck);
-
-        // ---------- 立即备份 ----------
-        var backupButton = new Button
-        {
-            Content = "立即备份",
-            Height = 40,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Center,
-            CornerRadius = new CornerRadius(10),
-            Background = Res("Accent"),
-            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
-            BorderThickness = new Thickness(0),
-            UseSystemFocusVisuals = false,
-            FontSize = 13
-        };
-        stack.Children.Add(backupButton);
-
-        var progressText = new TextBlock
-        {
-            FontSize = 11.5,
-            Tag = "keep",
-            Foreground = Res("TextSecondary"),
-            Visibility = Visibility.Collapsed
-        };
-        var progressBar = new ProgressBar
-        {
-            Minimum = 0,
-            Maximum = 1,
-            Value = 0,
-            Height = 3,
-            Visibility = Visibility.Collapsed
-        };
-        stack.Children.Add(progressText);
-        stack.Children.Add(progressBar);
-
-        // ---------- 自动备份 ----------
-        // 一行：左标签 + 右控件。面板里好几处用，抽成局部函数
-        Grid LabeledRow(string label, FrameworkElement control)
-        {
-            var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            g.Children.Add(new TextBlock
-            {
-                Text = label,
-                FontSize = 12.5,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            Grid.SetColumn(control, 1);
-            g.Children.Add(control);
-            return g;
-        }
-
-        stack.Children.Add(Caption("自动备份"));
-
-        var autoSwitch = new ToggleSwitch
-        {
-            IsOn = AppSettings.AutoBackup,
-            OffContent = "关",
-            OnContent = "开",
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        autoSwitch.Toggled += (_, _) =>
-        {
-            AppSettings.SetAutoBackup(autoSwitch.IsOn);
-            if (_autoStatusText is not null)
-                _autoStatusText.Text = AutoBackupService.Instance.StatusText;
-        };
-
-        var autoRow = new Grid();
-        autoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        autoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        autoRow.Children.Add(new TextBlock
-        {
-            Text = "写完自动打包到同步空间",
-            FontSize = 12.5,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        Grid.SetColumn(autoSwitch, 1);
-        autoRow.Children.Add(autoSwitch);
-        stack.Children.Add(autoRow);
-
-        var minsBox = new ComboBox
-        {
-            ItemsSource = new int[] { 5, 10, 15, 30, 60 },
-            SelectedItem = AppSettings.AutoBackupMinutes,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            MinHeight = 32
-        };
-        minsBox.SelectionChanged += (_, _) =>
-        {
-            if (minsBox.SelectedItem is int v) AppSettings.SetAutoBackupMinutes(v);
-        };
-
-        var keepBox = new ComboBox
-        {
-            ItemsSource = new int[] { 3, 5, 10, 20, 30, 50 },
-            SelectedItem = AppSettings.AutoKeepCount,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            MinHeight = 32
-        };
-        keepBox.SelectionChanged += (_, _) =>
-        {
-            if (keepBox.SelectedItem is int v) AppSettings.SetAutoBackupKeep(v);
-        };
-
-        stack.Children.Add(LabeledRow("打包间隔（分钟）", minsBox));
-        stack.Children.Add(LabeledRow("保留份数", keepBox));
-
-        _autoStatusText = new TextBlock
-        {
-            FontSize = 11.5,
-            Tag = "keep",
-            Foreground = Res("TextTertiary"),
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 4, 0, 0),
-            Text = AutoBackupService.Instance.StatusText
-        };
-        stack.Children.Add(_autoStatusText);
-
-        // 面板关掉后把状态行引用摘掉，状态变化事件不会再碰它（在 dialog 创建后挂，见下）
-
-        // ---------- 历史备份 ----------
-        stack.Children.Add(new Border
-        {
-            Height = 1,
-            Background = Res("Divider"),
-            Margin = new Thickness(0, 4, 0, 1)
-        });
-        stack.Children.Add(Caption("历史备份"));
-
-        // 这里**故意不给列表自己套 ScrollViewer**：整个面板外面已经有一个滚动区（见下方 dialog），
-        // 再嵌一层的话滚轮会先被内层吃掉，内层到底之后又不一定能链到外层 —— 表现就是「滑不动」。
-        // 只有一份滚动区，滚轮行为才可预期。
-        var rowsHost = new StackPanel { Spacing = 6 };
-        stack.Children.Add(rowsHost);
-
-        var restoreButton = new Button
-        {
-            Content = "选一个备份来还原",
-            Height = 38,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Center,
-            CornerRadius = new CornerRadius(10),
-            IsEnabled = false,
-            FontSize = 12.5,
-            UseSystemFocusVisuals = false
-        };
-        stack.Children.Add(restoreButton);
-
-        // 刚开同步空间的人，以前那些包都还在本地文档目录里。给一条搬过去的捷径，
-        // 不然「我备份过的东西怎么没在网盘里」这个问题得靠用户自己拷文件解决。
-        var moveButton = new HyperlinkButton
-        {
-            Content = "把本机旧目录里的备份搬到网盘",
-            FontSize = 11.5,
-            Padding = new Thickness(0),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Visibility = Visibility.Collapsed
-        };
-        stack.Children.Add(moveButton);
-
-        // ---------- 列表状态 ----------
-        Border? pickedRow;
-        BackupInfo? picked;
-
-        void Pick(Border row, BackupInfo info)
-        {
-            if (pickedRow is not null && !ReferenceEquals(pickedRow, row))
-                pickedRow.Background = Res("HoverBg");
-
-            pickedRow = row;
-            picked = info;
-
-            row.Background = Res("AccentSoft");
-            restoreButton.IsEnabled = !info.Broken;
-            restoreButton.Content = info.Broken ? "这个备份读不出来" : "还原选中的备份";
-        }
-
-        Border BuildRow(BackupInfo info)
-        {
-            // 列表里可能混着两个目录的包，标一句免得用户以为包自己跑位了
-            var detail = info.DetailText;
-            if (!BackupService.SameDir(info.SourceDir, dir))
-                detail += " · 在本机旧目录";
-
-            var texts = new StackPanel();
-            texts.Children.Add(new TextBlock
-            {
-                Text = info.TimeText,
-                FontSize = 13,
-                Foreground = Res("TextPrimary")
-            });
-            texts.Children.Add(new TextBlock
-            {
-                Text = detail,
-                FontSize = 11.5,
-                Foreground = Res("TextTertiary"),
-                Margin = new Thickness(0, 2, 0, 0),
-                TextWrapping = TextWrapping.Wrap
-            });
-
-            var size = new TextBlock
-            {
-                Text = info.SizeText,
-                FontSize = 11.5,
-                Foreground = Res("TextSecondary"),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0)
-            };
-
-            var inner = new Grid();
-            inner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            inner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            inner.Children.Add(texts);
-            Grid.SetColumn(size, 1);
-            inner.Children.Add(size);
-
-            return new Border
-            {
-                Background = Res("HoverBg"),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(12, 9, 12, 9),
-                Child = inner,
-                Opacity = info.Broken ? 0.55 : 1
-            };
-        }
-
-        void Reload()
-        {
-            rowsHost.Children.Clear();
-            pickedRow = null;
-            picked = null;
-            restoreButton.IsEnabled = false;
-            restoreButton.Content = "选一个备份来还原";
-
-            // 旧目录（本地文档）也一起列：默认位置可能刚从「本地」切到「网盘」，
-            // 只列新位置会让用户以前攒的备份像凭空消失
-            var legacy = BackupService.LegacyLocalDir;
-            var dirs = new List<string> { dir };
-            if (!BackupService.SameDir(dir, legacy)) dirs.Add(legacy);
-
-            var list = BackupService.List(dirs);
-
-            // 旧目录里还有网盘没搬的包 → 给一条搬过去的捷径。
-            // 用已经读好的 list 数，别为了数数再解一遍 zip（每份都几 MB，慢）
-            var legacyCount = list.Count(x => BackupService.SameDir(x.SourceDir, legacy));
-            var targetCount = list.Count - legacyCount;
-            moveButton.Visibility = BackupService.IsInNetdiskSync(dir)
-                                 && legacyCount > 0
-                                 && targetCount < legacyCount
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-
-            if (list.Count == 0)
-            {
-                rowsHost.Children.Add(new TextBlock
-                {
-                    Text = Directory.Exists(dir)
-                        ? "这个目录里还没有备份。点上面的「立即备份」生成第一份。"
-                        : "备份目录还不存在，点「立即备份」会自动创建。",
-                    FontSize = 12,
-                    Foreground = Res("TextTertiary"),
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(4, 8, 4, 10)
-                });
-                return;
-            }
-
-            foreach (var info in list)
-            {
-                var row = BuildRow(info);
-                rowsHost.Children.Add(row);
-                row.PointerPressed += (_, _) => Pick(row, info);
-            }
-        }
-
-        Reload();
-
-        // ---------- 整页滚动 ----------
-        // 面板是竖着长的一串（位置 / 范围 / 试卷 / 自动备份 / 历史备份），窗口一矮，
-        // 下半截就会被 ContentDialog 直接裁掉，而且没有承接滚轮的容器 —— 表现就是
-        // 「历史备份根本看不到、也滑不动」。所以这里显式套一层 ScrollViewer，
-        // 高度按窗口实高算，保证任何窗口尺寸下都能滚到底。
-        var contentScroll = new ScrollViewer
-        {
-            Content = stack,
-            // 432 内容 + 12 滚动条：宽度写死，免得滚动条出现/消失时整页文字重排
-            Width = 444,
-            // 下限压到 120：窗口极矮时宁可滚动区小一点，也不能让对话框整体超出窗口
-            // （那会把底部按钮顶出屏幕，比滚不动更糟）
-            MaxHeight = Math.Clamp(Root.ActualHeight - 230, 160, 620),
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-        };
-
-        // ---------- 行为 ----------
-        var dialog = new FocusDialog
-        {
-            Title = "备份与还原",
-            Content = contentScroll,
-            QuickPanel = true,   // 0.9.33：编辑页不再画右上角 ✕；主页仍保留底部「关闭」
-            CloseButtonText = "关闭",
-            XamlRoot = Root.XamlRoot
-        };
-
-        // 面板关掉后把状态行引用摘掉，状态变化事件不会再碰它（避免写到已分离的控件上）
-        dialog.Closed += (_, _) => _autoStatusText = null;
-
-        // ---------- 试卷：总是随包走，另外给一个"铺成文件夹"的出口 ----------
-        // 这段放在 dialog 之后是必须的：导出要先 Hide 掉面板再弹系统目录选择器。
-        // 用 Insert 插回「PDF 勾选」下面，视觉位置不受影响。
-        if (ExamStore.Papers.Count > 0)
-        {
-            long examBytes = 0;
-            try
-            {
-                foreach (var file in Directory.GetFiles(NoteLibrary.Current.ExamPdfDir, "*.pdf"))
-                    examBytes += new FileInfo(file).Length;
-            }
-            catch { }
-
-            var at = stack.Children.IndexOf(pdfCheck) + 1;
-
-            stack.Children.Insert(at++, new Border
-            {
-                Height = 1,
-                Background = Res("Divider"),
-                Margin = new Thickness(0, 4, 0, 1)
-            });
-
-            stack.Children.Insert(at++, Caption("试卷"));
-
-            stack.Children.Insert(at++, new TextBlock
-            {
-                Text = $"库里有 {ExamStore.Papers.Count} 份试卷（{examBytes / 1048576.0:0.#} MB），"
-                     + "备份时总是连原件一起打包，不受上面那个勾选影响。",
-                FontSize = 11.5,
-                Foreground = Res("TextSecondary"),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 8)
-            });
-
-            var exportButton = new Button
-            {
-                Content = "按学期 / 考试导出试卷…",
-                Height = 38,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                CornerRadius = new CornerRadius(10),
-                FontSize = 12.5,
-                UseSystemFocusVisuals = false
-            };
-            stack.Children.Insert(at, exportButton);
-
-            exportButton.Click += async (_, _) =>
-            {
-                // 和下面「改位置」一样：弹窗开着再弹系统选择器有激活风险，先收掉
-                dialog.Hide();
-
-                var folderPicker = new FolderPicker
-                {
-                    SuggestedStartLocation = PickerLocationId.DocumentsLibrary
-                };
-                folderPicker.FileTypeFilter.Add("*");
-                WinRT.Interop.InitializeWithWindow.Initialize(folderPicker, _hwnd);
-
-                var folder = await folderPicker.PickSingleFolderAsync();
-
-                if (folder is null)
-                {
-                    await Task.Delay(60);
-                    await ShowBackupDialogAsync();
-                    return;
-                }
-
-                try
-                {
-                    var count = await Task.Run(() => BackupService.ExportExamFolder(folder.Path));
-
-                    await ShowMessageAsync("导出完成",
-                        $"已把 {count} 份试卷按「学期 / 考试 / 科目.pdf」铺到：\n{folder.Path}\n\n"
-                        + "目录如果指在百度网盘同步空间里，客户端会自动传上去，手机上就能直接翻。");
-                }
-                catch (Exception ex)
-                {
-                    await ShowMessageAsync("导出失败", ex.Message);
-                }
-
-                await Task.Delay(60);
-                await ShowBackupDialogAsync();
-            };
-        }
-
-        useSyncButton.Click += (_, _) =>
-        {
-            var sync = BackupService.DetectNetdiskSyncDir();
-            if (sync is null) return;
-
-            dir = System.IO.Path.Combine(sync, "焦点笔记备份");
-            pathText.Text = dir;
-            AppSettings.SetBackup(dir, AppSettings.BackupWithPdf);
-            SyncHint();
-            Reload();
-        };
-
-        moveButton.Click += async (_, _) =>
-        {
-            if (_busy) return;
-
-            _busy = true;
-            moveButton.IsEnabled = false;
-            moveButton.Content = "正在搬…";
-
-            try
-            {
-                var legacy = BackupService.LegacyLocalDir;
-                var n = await Task.Run(() => BackupService.CopyArchives(legacy, dir));
-
-                progressText.Text = n > 0
-                    ? $"已复制 {n} 份到网盘目录，客户端会自动上传"
-                    : "网盘目录里已经都有了，没有需要复制的";
-                progressText.Foreground = Res("TextSecondary");
-                progressText.Visibility = Visibility.Visible;
-
-                Reload();
-            }
-            catch (Exception ex)
-            {
-                progressText.Text = "搬移失败：" + ex.Message;
-                progressText.Foreground = Res("TextTertiary");
-                progressText.Visibility = Visibility.Visible;
-            }
-            finally
-            {
-                _busy = false;
-                moveButton.Content = "把本机旧目录里的备份搬到网盘";
-                moveButton.IsEnabled = true;
-            }
-        };
-
-        changeButton.Click += async (_, _) =>
-        {
-            // ContentDialog 开着的时候再弹系统选择器有激活风险，先收掉再选
-            dialog.Hide();
-
-            var picker = new FolderPicker
-            {
-                SuggestedStartLocation = PickerLocationId.DocumentsLibrary
-            };
-            picker.FileTypeFilter.Add("*");
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
-
-            var folder = await picker.PickSingleFolderAsync();
-            if (folder is not null)
-            {
-                dir = folder.Path;
-                AppSettings.SetBackup(dir, AppSettings.BackupWithPdf);
-            }
-
-            await Task.Delay(60);
-            await ShowBackupDialogAsync();
-        };
-
-        backupButton.Click += async (_, _) =>
-        {
-            if (_busy) return;
-
-            var withPdf = pdfCheck.IsChecked == true;
-
-            // 先把手上的改动写进库，否则备份包里没有刚写的那一笔
-            _busy = true;
-            backupButton.IsEnabled = false;
-            restoreButton.IsEnabled = false;
-            pdfCheck.IsEnabled = false;
-            changeButton.IsEnabled = false;
-            backupButton.Content = "正在备份…";
-
-            try
-            {
-                // 打开着的几本都得先落盘，否则备份包里缺的正是刚写的那几页
-                foreach (var session in _sessions.ToList())
-                    await SaveSessionAsync(session);
-
-                progressBar.Visibility = Visibility.Visible;
-                progressText.Visibility = Visibility.Visible;
-                progressBar.Maximum = Math.Max(1, NoteLibrary.Current.Notes.Count);
-
-                var progress = new Progress<(int Done, int Total, string What)>(p =>
-                {
-                    progressBar.Maximum = Math.Max(1, p.Total);
-                    progressBar.Value = p.Done;
-                    progressText.Text = $"{p.What} {p.Done}/{p.Total}";
-                });
-
-                var info = await Task.Run(() => BackupService.Create(dir, withPdf, progress));
-
-                AppSettings.SetBackup(dir, withPdf);
-                Reload();
-
-                // 新备份默认选上，省得用户再找一遍
-                if (rowsHost.Children.Count > 0 && rowsHost.Children[0] is Border first)
-                    Pick(first, info);
-
-                progressBar.Visibility = Visibility.Collapsed;
-                progressText.Text = $"已备份：{info.SizeText} · {info.NoteCount} 本笔记"
-                                  + (withPdf ? $" · 含 {info.PdfCount} 个 PDF" : "");
-                progressText.Visibility = Visibility.Visible;
-            }
-            catch (Exception ex)
-            {
-                progressBar.Visibility = Visibility.Collapsed;
-                progressText.Visibility = Visibility.Collapsed;
-                await ShowMessageAsync("备份失败", ex.Message);
-            }
-            finally
-            {
-                _busy = false;
-                backupButton.IsEnabled = true;
-                pdfCheck.IsEnabled = pdfBytes > 0;
-                changeButton.IsEnabled = true;
-                backupButton.Content = "立即备份";
-            }
-        };
-
-        restoreButton.Click += (_, _) =>
-        {
-            if (picked is null) return;
-            dialog.Hide();   // 还原要关标签、重建首页，对话框留着没意义
-        };
-
-        StyleDialog(dialog);
-        await dialog.ShowAsync();
-
-        if (picked is not null) await RestoreFromBackupAsync(picked);
-    }
-
     private static TextBlock Caption(string text) => new()
     {
         Text = text,
         FontSize = 12.5,
         Foreground = Res("TextSecondary")
     };
-
-    /// <summary>自检：直接把备份面板打开，再数一遍面板里的控件，确认 UI 真的建出来了。</summary>
-    public async Task ShowBackupDialogForTestAsync()
-    {
-        InkProbe.Log("BACKUP-DIALOG open");
-        try
-        {
-            // ShowAsync 会一直挂到用户关对话框，所以这里不等它，等布局完成直接查视觉树
-            _ = ShowBackupDialogAsync();
-
-            // ShowAsync 会一直挂到用户关对话框，所以这里不 await 它，等布局完成直接查视觉树
-            await Task.Delay(900);
-
-            FrameworkElement? panel = FocusDialog.Top?.Card;
-
-            if (panel is null)
-            {
-                InkProbe.Log("BACKUP-DIALOG no-panel");
-                return;
-            }
-
-            var texts = new List<string>();
-            var buttons = 0;
-            var checks = 0;
-            Walk(panel, texts, ref buttons, ref checks);
-
-            var shown = string.Join(" / ", texts.Take(8));
-            InkProbe.Log($"BACKUP-DIALOG ok buttons={buttons} checks={checks} texts={texts.Count} : {shown}");
-            Title = $"PROBE dialog buttons={buttons} texts={texts.Count}";
-        }
-        catch (Exception ex)
-        {
-            InkProbe.Log("BACKUP-DIALOG fail " + ex);
-        }
-    }
-
-    /// <summary>自检：临时目录里造包 → 滚动保留 → 盘不在跳过。不动用户数据，只验证自动备份逻辑。</summary>
-    public async Task AutoBackupProbeForTestAsync()
-    {
-        try
-        {
-            var temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "focusnote-autobackup-probe-" + Guid.NewGuid().ToString("N")[..8]);
-            try
-            {
-                var log = await AutoBackupService.SelfTestAsync(temp);
-                foreach (var line in log) InkProbe.Log(line);
-                InkProbe.Log("AUTOBACKUP-PROBE done lines=" + log.Count);
-            }
-            finally
-            {
-                try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            InkProbe.Log("AUTOBACKUP-PROBE fail " + ex);
-        }
-    }
 
     private static void Walk(DependencyObject node, List<string> texts, ref int buttons, ref int checks)
     {
@@ -6835,7 +6922,7 @@ public sealed partial class MainWindow
         {
             Title = "还原到这个备份？",
             Content = $"将用「{info.TimeText}」的备份（{info.NoteCount} 本笔记）覆盖当前的笔记和文件夹。\n\n"
-                    + "还原前会自动把现在的数据整份复制到一个 restore-safety 目录，选错了还能手工找回来。",
+                    + "还原前已把现在的整库存进本机时间线（「备份与还原 → 还原」里随时能切回）；旧版整包还原还会另留一份 restore-safety 副本。",
             PrimaryButtonText = "还原",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
@@ -6860,6 +6947,10 @@ public sealed partial class MainWindow
 
             // 还原出来是空库就空着，不能凭空塞示例笔记
             NoteLibrary.Current.Load(seedIfEmpty: false);
+
+            // 名单和课件索引也在备份里；重读内存缓存，否则界面上还是还原前的旧名单/旧课件。
+            RosterStore.Load();
+            CoursewareStore.Invalidate();
 
             // 试卷索引要跟着重载：exams.json 也被还原覆盖了，
             // 不重读的话左栏还挂着备份里那本笔记的旧试卷
