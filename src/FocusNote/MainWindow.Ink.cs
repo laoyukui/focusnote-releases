@@ -3809,7 +3809,8 @@ public sealed partial class MainWindow
 
         presenter.InputDeviceTypes = active && _canvasInputEnabled && !ProgramInkTakeover && !snapBlocking
                                      && !_circuitOpen && LicenseGate.CanEdit
-                                     && _tool is not (ToolKind.Eraser or ToolKind.Image or ToolKind.Shape)
+                                     && _tool is not (ToolKind.Eraser or ToolKind.Image or ToolKind.Shape
+                                                      or ToolKind.Text)
             ? InkInputDevices
             : CoreInputDeviceTypes.None;
 
@@ -4329,6 +4330,10 @@ public sealed partial class MainWindow
             return;
         }
 
+        // 1.8.17：换文档前先把正在编辑的文本框落到原文档上，
+        // 否则延迟的 LostFocus 提交会记到新切到的会话里。
+        CommitTextEdit();
+
         // 换文档：上一本选中的图片不能跟着过来（外框是画在那一页的图层上的）
         DeselectImage();
 
@@ -4584,6 +4589,10 @@ public sealed partial class MainWindow
     private void ApplyTool()
     {
         if (_active is null) return;
+
+        // 1.8.17：换工具、改颜色、切笔触之前，先把正在编辑的文本框收下 ——
+        // 否则输入框会跟着旧工具留在纸上，提交时状态也已经对不上。
+        CommitTextEdit();
 
         InkProbe.Log($"APPLY TOOL start tool={_tool} pages={_active.Pages.Count}");
 

@@ -397,6 +397,26 @@ public sealed partial class MainWindow
         var pointerPoint = e.GetCurrentPoint(Viewport);
         var pos = pointerPoint.Position;
 
+        // 文本框工具（1.8.17）：笔 / 鼠标点纸面 = 新建或编辑文字框。
+        // 触摸不拦（手指照旧滚动 / 缩放，否则文字工具下没法翻页）；笔尾仍只当橡皮。
+        if (_tool == ToolKind.Text
+            && (device == Microsoft.UI.Input.PointerDeviceType.Pen
+                || device == Microsoft.UI.Input.PointerDeviceType.Mouse))
+        {
+            if (device == Microsoft.UI.Input.PointerDeviceType.Pen && pointerPoint.Properties.IsEraser)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            // 点在正在编辑的输入框上：交给 TextBox 自己放置光标 / 选区
+            if (IsInTextEditor(e.OriginalSource)) return;
+
+            TextToolPointerDown(pos);
+            e.Handled = true;
+            return;
+        }
+
         // 橡皮光标圈：只有笔按下才画（PointerPressed 本身就意味着接触，不用信 IsInContact）。
         // 手指 / 鼠标 pressing 不画圈。笔尾在 page.Frame 被接管的情形也能经 handledEventsToo 收到。
         UpdateEraserCursor(pos, device, inContact: true, e.Pointer.PointerId);

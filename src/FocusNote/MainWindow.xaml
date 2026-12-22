@@ -1354,6 +1354,17 @@
                    Width="30" Height="30" Stretch="Uniform" />
           </RadioButton>
 
+          <!-- 文本框（1.8.17）：点纸面空白 = 在那个位置新建一个可打字的文本框；
+               点已有文字 = 改字（清空后确认 = 删掉这段字）。
+               编辑时页面临时摘掉墨迹输入，笔 / 鼠标点击才会正常交给输入框。 -->
+          <RadioButton x:Name="ToolText" GroupName="Tool" Style="{StaticResource ToolButton}"
+                       Tag="Text" ToolTipService.ToolTip="文本框 · 点纸面输入文字  (T)"
+                       AutomationProperties.Name="文本框"
+                       Checked="Tool_Checked">
+            <Image Source="ms-appx:///Assets/ToolIcons/textbox.png"
+                   Width="30" Height="30" Stretch="Uniform" />
+          </RadioButton>
+
           <Border Style="{StaticResource BarSeparator}" />
 
           <!-- 直尺：独立开关，不和那几支笔互斥。打开后纸面上出现一把可旋转的尺子，

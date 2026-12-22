@@ -71,6 +71,13 @@ public enum ToolKind
     Shape,
 
     /// <summary>
+    /// 文本框（1.8.17）：在纸面上点一下放一个输入框，用键盘 / 输入法直接打字，
+    /// 回车或点框外提交成页面上的 <see cref="TextObject"/>。
+    /// 和套索 / 图片一样摘掉墨迹输入（笔当普通指针用，点纸面才收得到事件）。
+    /// </summary>
+    Text,
+
+    /// <summary>
     /// 胶带（0.9.29）：在纸上拖出一段胶带盖住墨迹，再点一下掀开。
     ///
     /// <para>它不写墨迹、也不改墨迹 —— 只是盖在墨迹上面的一层贴纸。
@@ -542,6 +549,7 @@ public sealed partial class MainWindow : Window
         [ToolKind.Ballpoint] = Color.FromArgb(255, 0x1E, 0x1B, 0x17),
         [ToolKind.Highlighter] = Color.FromArgb(255, 0xE8, 0xA3, 0x3D),
         [ToolKind.Laser] = Color.FromArgb(255, 0xE8, 0x39, 0x4B),
+        [ToolKind.Text] = Color.FromArgb(255, 0x1E, 0x1B, 0x17),
     };
 
     /// <summary>当前工具的颜色（只读快捷方式）。</summary>
@@ -1652,6 +1660,7 @@ public sealed partial class MainWindow : Window
         CloseThumbs();
 
         // 套索选中和直尺都是编辑页的东西，回首页要收干净
+        CommitTextEdit();   // 1.8.17：正在编辑的文本框也先落地，别把半截输入留在画布上
         ClearLasso();
         DeselectImage();
         CancelErase();

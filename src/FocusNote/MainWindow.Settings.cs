@@ -3562,7 +3562,7 @@ public sealed partial class MainWindow
         var modal = HasOpenContentDialog()
                     || ThumbPanel.Visibility == Visibility.Visible
                     || _openFlyouts.Count > 0;
-        var custom = _tool is ToolKind.Lasso or ToolKind.Image || _circuitOpen;
+        var custom = _tool is ToolKind.Lasso or ToolKind.Image or ToolKind.Text || _circuitOpen;
 
         SetCanvasInputEnabled(!(modal || custom), blockHost: modal);
 
@@ -3710,7 +3710,7 @@ public sealed partial class MainWindow
 
         var wantPen = _canvasInputEnabled && !ProgramInkTakeover && !snapBlocking && !_circuitOpen
                       && _tool is not (ToolKind.Eraser or ToolKind.Image or ToolKind.Shape
-                                       or ToolKind.Tape);
+                                       or ToolKind.Tape or ToolKind.Text);
 
         var mode = wantPen
             ? Microsoft.UI.Xaml.Controls.InkInputProcessingMode.Inking
@@ -3988,6 +3988,19 @@ public sealed partial class MainWindow
         // 编辑页以外的视图不需要画笔快捷键
         if (EditorView.Visibility != Visibility.Visible || _active is null) return;
 
+        // 1.8.17：正在文本框里打字时，键盘全部让给输入框（字符、输入法、框内 Ctrl+Z 都归它）。
+        // 这里只兜底 Esc / Enter 收尾，且必须在下面的工具快捷键之前 —— 否则打个数字就把笔换了。
+        if (_textEditBox is not null)
+        {
+            if (e.Key is Windows.System.VirtualKey.Escape or Windows.System.VirtualKey.Enter)
+            {
+                e.Handled = true;
+                CommitTextEdit();
+            }
+
+            return;
+        }
+
         if (ctrl)
         {
             switch (e.Key)
@@ -4048,6 +4061,7 @@ public sealed partial class MainWindow
             case Windows.System.VirtualKey.Number8: ToolImage.IsChecked = true; break;
             case Windows.System.VirtualKey.Number9: ToolShape.IsChecked = true; break;
             case Windows.System.VirtualKey.L: RulerToggle.IsChecked = !RulerToggle.IsChecked; break;
+            case Windows.System.VirtualKey.T: ToolText.IsChecked = true; break;   // 1.8.17：文本框
 
             // 套索选中后按删除：这是最顺手的删法（图形上也有同样的按钮）
             case Windows.System.VirtualKey.Delete:
