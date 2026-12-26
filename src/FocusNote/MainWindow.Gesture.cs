@@ -394,27 +394,47 @@ public sealed partial class MainWindow
         }
 
         var device = e.Pointer.PointerDeviceType;
+        if (TextTouchSim && _tool == ToolKind.Text
+            && device == Microsoft.UI.Input.PointerDeviceType.Mouse)
+            device = Microsoft.UI.Input.PointerDeviceType.Touch;
         var pointerPoint = e.GetCurrentPoint(Viewport);
         var pos = pointerPoint.Position;
 
-        // 文本框工具（1.8.17）：笔 / 鼠标点纸面 = 新建或编辑文字框。
-        // 触摸不拦（手指照旧滚动 / 缩放，否则文字工具下没法翻页）；笔尾仍只当橡皮。
-        if (_tool == ToolKind.Text
-            && (device == Microsoft.UI.Input.PointerDeviceType.Pen
-                || device == Microsoft.UI.Input.PointerDeviceType.Mouse))
+        // 文本框工具（1.8.17）：笔 / 鼠标点纸面 = 新建或编辑文字框；笔尾仍只当橡皮。
+        // 触摸（1.8.17 触屏适配）：按下先记成「候选轻点」，继续走普通触摸流程 ——
+        // 轻点抬手时才开框 / 改字，拖动照常翻页，双指照常缩放。
+        if (_tool == ToolKind.Text)
         {
-            if (device == Microsoft.UI.Input.PointerDeviceType.Pen && pointerPoint.Properties.IsEraser)
+            if (device == Microsoft.UI.Input.PointerDeviceType.Pen
+                || device == Microsoft.UI.Input.PointerDeviceType.Mouse)
             {
+                if (device == Microsoft.UI.Input.PointerDeviceType.Pen && pointerPoint.Properties.IsEraser)
+                {
+                    e.Handled = true;
+                    return;
+                }
+
+                // 点在正在编辑的输入框上：交给 TextBox 自己放置光标 / 选区
+                if (IsInTextEditor(e.OriginalSource)) return;
+
+                TextToolPointerDown(pos);
                 e.Handled = true;
                 return;
             }
 
-            // 点在正在编辑的输入框上：交给 TextBox 自己放置光标 / 选区
-            if (IsInTextEditor(e.OriginalSource)) return;
+            if (device == Microsoft.UI.Input.PointerDeviceType.Touch)
+            {
+                // 手指按在输入框上：交给 TextBox 放光标 / 选区；记进浮层指针表，
+                // 这样移动 / 抬手都不会被当成翻页或轻点。
+                if (IsInTextEditor(e.OriginalSource))
+                {
+                    _overlayPointerIds.Add(e.Pointer.PointerId);
+                    return;
+                }
 
-            TextToolPointerDown(pos);
-            e.Handled = true;
-            return;
+                // 仅登记候选；下面照常进入触摸平移逻辑（移动超阈值会取消候选）。
+                TextTouchDown(e.Pointer.PointerId, pos);
+            }
         }
 
         // 橡皮光标圈：只有笔按下才画（PointerPressed 本身就意味着接触，不用信 IsInContact）。
@@ -690,6 +710,7 @@ public sealed partial class MainWindow
     {
         _rulerGrip = hit;
         _rulerPointerId = pointerId;
+        CancelTextTouchTap();   // 手指按在尺子上是去拖尺子，这一下不算文本框轻点
 
         if (hit == RulerHit.Body) Ruler.BeginMove(at);
         else Ruler.BeginRotate(hit);
@@ -748,6 +769,9 @@ public sealed partial class MainWindow
         }
 
         var device = e.Pointer.PointerDeviceType;
+        if (TextTouchSim && _tool == ToolKind.Text
+            && device == Microsoft.UI.Input.PointerDeviceType.Mouse)
+            device = Microsoft.UI.Input.PointerDeviceType.Touch;
         var pointerPoint = e.GetCurrentPoint(Viewport);
         var pos = pointerPoint.Position;
 
@@ -768,7 +792,11 @@ public sealed partial class MainWindow
         // 只有 Pen 会被画圈；笔悬停（IsInContact=false）时把圈收掉。
         UpdateEraserCursor(pos, device, pointerPoint.IsInContact, e.Pointer.PointerId);
 
-        if (device == Microsoft.UI.Input.PointerDeviceType.Touch) DropStaleTouches();
+        if (device == Microsoft.UI.Input.PointerDeviceType.Touch)
+        {
+            DropStaleTouches();
+            TextTouchMoved(e.Pointer.PointerId, pos);   // 手指挪开了就不算轻点（拖动翻页）
+        }
 
         // 橡皮手势：这一根指针只擦，不参与直尺 / 滚动 / 缩放
         if (_erasing && e.Pointer.PointerId == _erasePointerId)
@@ -994,6 +1022,9 @@ public sealed partial class MainWindow
         }
 
         var device = e.Pointer.PointerDeviceType;
+        if (TextTouchSim && _tool == ToolKind.Text
+            && device == Microsoft.UI.Input.PointerDeviceType.Mouse)
+            device = Microsoft.UI.Input.PointerDeviceType.Touch;
 
         if (device == Microsoft.UI.Input.PointerDeviceType.Touch) DropStaleTouches();
 
@@ -1040,6 +1071,23 @@ public sealed partial class MainWindow
         }
 
         if (device != Microsoft.UI.Input.PointerDeviceType.Touch) return;
+
+        // 文本框工具下的手指轻点：抬手时没怎么动 = 新建 / 编辑文字框（拖动翻页不走这里）。
+        if (_textTouchId == e.Pointer.PointerId)
+        {
+            var tapAt = _textTouchStart;
+            var releaseAt = e.GetCurrentPoint(Viewport).Position;
+            if (TryTakeTextTouchTap(e.Pointer.PointerId, releaseAt))
+            {
+                _panning = false;
+                _flingVel = 0;
+                _touch.Remove(e.Pointer.PointerId);
+                try { Viewport.ReleasePointerCapture(e.Pointer); } catch { }
+                TextToolTouchTap(tapAt);
+                e.Handled = true;
+                return;
+            }
+        }
 
         _touch.Remove(e.Pointer.PointerId);
 
@@ -1241,6 +1289,7 @@ public sealed partial class MainWindow
     /// <summary>手指消失（被系统抢走 / 滑出窗口 / 指针作废）时清掉。</summary>
     private void ForgetTouch(uint id)
     {
+        if (id == _textTouchId) CancelTextTouchTap();
         if (!_touch.Remove(id)) return;
 
         if (_pinching && (id == _pinchA || id == _pinchB)) EndPinchState();
@@ -1269,6 +1318,7 @@ public sealed partial class MainWindow
 
         _pinchA = a;
         _pinchB = b;
+        CancelTextTouchTap();   // 进入双指手势 = 这一下不是文本轻点
 
         var p0 = _touch[a].Pos;
         var p1 = _touch[b].Pos;

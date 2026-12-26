@@ -191,6 +191,8 @@ public sealed partial class MainWindow
     private FontIcon? _snapRotateGlyph;
     private bool _snapBarPressed;
     private DispatcherTimer? _snapIdleTimer;
+    // 套索圈中直线转来的端点手柄不自动消失：选中态要一直留着，直到点空白 / 换工具。
+    private bool _snapIdleAutoHide = true;
     private bool _snapDrag;
     private int _snapDragCorner;
     private Rect _snapDragStart;
@@ -1169,7 +1171,7 @@ public sealed partial class MainWindow
     // ==================== 缩放框 ====================
 
     private void ShowSnapHandles(PageView page, SnapShape shape, List<InkStroke> strokes,
-                                 int pageIndex, string? layerId)
+                                 int pageIndex, string? layerId, bool autoHide = true)
     {
         var layer = EnsureSnapLayer(page);
         if (layer is null) return;
@@ -1177,7 +1179,7 @@ public sealed partial class MainWindow
         // 0.9.58 诊断：记下形状类型与直线端点/虚线标记，自检与真机都靠它定位。
         // 图形直线会带 Vertices=[两端点]，一笔成形的直线同样如此，两者共用这套手柄。
         InkProbe.Log($"SNAP handles shown kind={shape.Kind} dashed={shape.Dashed} "
-                     + $"pts={shape.Vertices.Count} bounds={shape.Bounds()}");
+                     + $"pts={shape.Vertices.Count} bounds={shape.Bounds()} autoHide={autoHide}");
 
         CancelSnapDrag();
 
@@ -1186,6 +1188,7 @@ public sealed partial class MainWindow
         _snapInk = strokes;
         _snapPageIndex = pageIndex;
         _snapLayerId = layerId;
+        _snapIdleAutoHide = autoHide;
 
         UpdateSnapVisual(shape, preview: false);
         layer.Visibility = Visibility.Visible;
@@ -1197,7 +1200,7 @@ public sealed partial class MainWindow
 
         _snapIdleTimer ??= CreateSnapIdleTimer();
         _snapIdleTimer.Stop();
-        _snapIdleTimer.Start();
+        if (_snapIdleAutoHide) _snapIdleTimer.Start();
     }
 
     /// <summary>按页建一次缩放框，之后复用（每页一个 Canvas，切页不重建）。</summary>
@@ -1477,7 +1480,7 @@ public sealed partial class MainWindow
     {
         if (_snapIdleTimer is null) return;
         _snapIdleTimer.Stop();
-        _snapIdleTimer.Start();
+        if (_snapIdleAutoHide) _snapIdleTimer.Start();
     }
 
     /// <summary>把手柄摆到某个形状上。直线=两个端点圆圈；其余=四角圆圈。
@@ -1501,14 +1504,16 @@ public sealed partial class MainWindow
         foreach (var c in corners) framePoints.Add(c);
         _snapFrame.Points = framePoints;
         _snapFrame.StrokeThickness = SelectionFrameThickness / zoom;
-        _snapFrame.Visibility = preview ? Visibility.Collapsed : Visibility.Visible;
+
+        // 直线=两个端点圆圈：不画虚线外框，选中态只在两端出现两颗圆点。
+        var lineMode = shape.Kind == SnapKind.Line && shape.Vertices.Count >= 2;
+        _snapFrame.Visibility = preview || lineMode ? Visibility.Collapsed : Visibility.Visible;
 
         var radius = SelectionHandleRadius / zoom;      // 视觉圆点（与套索手柄同尺寸）
         var reach = 14 / zoom;       // 命中区半径（比视觉大 4 DIP）
 
         // 直线=两个端点；三角形=三个实际顶点；矩形=四个实际角点（会跟着旋转）；
         // 椭圆仍用外接框四角。
-        var lineMode = shape.Kind == SnapKind.Line && shape.Vertices.Count >= 2;
         var triangleMode = shape.Kind == SnapKind.Triangle && shape.Vertices.Count >= 3;
         var rectMode = shape.Kind == SnapKind.Rect;
         var outline = shape.Outline();

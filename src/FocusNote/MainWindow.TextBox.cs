@@ -36,6 +36,27 @@ public sealed partial class MainWindow
     /// <summary>点击已有文字时，四周多算一点容差（页内 DIP），字小时也好点中。</summary>
     private const double TextBoxHitPadding = 6;
 
+    /// <summary>手指点已有文字时的容差：指尖比鼠标粗，放宽一圈更好点中。</summary>
+    private const double TextBoxTouchHitPadding = 14;
+
+    /// <summary>手指挪动超过这么多 DIP 就算拖动翻页，不再当轻点（新建 / 改字）。</summary>
+    private const double TextTouchTapSlop = 12;
+
+    /// <summary>手指按住超过这么久也不算轻点（避免长按菜单 / 压着不动误开文本框）。</summary>
+    private const long TextTouchTapMs = 700;
+
+    // 自检开关：本机无法注入触摸事件时，把鼠标当手指走一遍触摸分支（正式使用不设该环境变量）。
+    private static bool TextTouchSim =>
+        Environment.GetEnvironmentVariable("FOCUSNOTE_TEXTBOX_TOUCH_SIM") == "1";
+
+    /// <summary>正在等待判定的触摸轻点（按下时登记，抬起时没怎么动才算点）。0 = 没有。</summary>
+    private uint _textTouchId;
+    private Windows.Foundation.Point _textTouchStart;
+    private long _textTouchStartTicks;
+
+    /// <summary>这一根手指按下时，页面上本来就有正在编辑的输入框（这一下只负责收尾，不再新建）。</summary>
+    private bool _textTouchStartedWhileEditing;
+
     /// <summary>正在编辑的输入框。null = 当前没在编辑。</summary>
     private TextBox? _textEditBox;
 
@@ -53,9 +74,18 @@ public sealed partial class MainWindow
     private string _textEditFont = "STKaiti";
     private uint _textEditArgb = 0xFF1E1B17;
 
-    /// <summary>文本框工具下按在纸面上（笔 / 鼠标）；触摸不进来，留给滚动。</summary>
-    private void TextToolPointerDown(Windows.Foundation.Point view)
+    /// <summary>
+    /// 文本框工具下按在纸面上（笔 / 鼠标按下即触发；触摸抬手判定为轻点后触发）。
+    /// <paramref name="touch"/> 为 true 时用更宽的命中容差（指尖比鼠标粗）。
+    /// </summary>
+    private void TextToolPointerDown(Windows.Foundation.Point view, bool touch = false)
     {
+        if (touch)
+        {
+            InkProbe.Log($"TEXTBOX touch-tap at=({view.X:F0},{view.Y:F0}) "
+                         + $"editing={(_textEditBox is not null ? 1 : 0)}");
+        }
+
         // 正在编辑时点别处：先把当前内容收下，这一下只负责结束，不顺手再新建一个框。
         if (_textEditBox is not null)
         {
@@ -74,22 +104,87 @@ public sealed partial class MainWindow
         if (page is null) return;
 
         var local = ToPagePoint(page, view);
+        var pad = touch ? TextBoxTouchHitPadding : TextBoxHitPadding;
 
         // 从后往前找（后加的字盖在上面）：点在已有文字上 = 改字（含美化出来的文字）
         for (var i = page.Texts.Count - 1; i >= 0; i--)
         {
             var t = page.Texts[i];
-            if (local.X >= t.X - TextBoxHitPadding
-                && local.X <= t.X + t.BoxWidth + TextBoxHitPadding
-                && local.Y >= t.Y - TextBoxHitPadding
-                && local.Y <= t.Y + t.BoxHeight + TextBoxHitPadding)
+            if (local.X >= t.X - pad
+                && local.X <= t.X + t.BoxWidth + pad
+                && local.Y >= t.Y - pad
+                && local.Y <= t.Y + t.BoxHeight + pad)
             {
-                BeginTextEdit(page, t, local);
+                BeginTextEdit(page, t, local, touch);
                 return;
             }
         }
 
-        BeginTextEdit(page, null, local);
+        BeginTextEdit(page, null, local, touch);
+    }
+
+    // ---- 触摸：轻点 = 新建 / 改字，拖动 = 翻页，双指 = 缩放 ----
+
+    /// <summary>文本工具下手指按下：先记成「候选轻点」，后面仍走普通触摸流程（拖动照常平移）。</summary>
+    private void TextTouchDown(uint id, Windows.Foundation.Point view)
+    {
+        // 已经有一根手指在待定，又来第二根 → 用户要缩放，不再算轻点
+        if (_textTouchId != 0 && _textTouchId != id)
+        {
+            CancelTextTouchTap();
+            return;
+        }
+
+        _textTouchId = id;
+        _textTouchStart = view;
+        _textTouchStartTicks = Environment.TickCount64;
+        _textTouchStartedWhileEditing = _textEditBox is not null;
+    }
+
+    /// <summary>
+    /// 文本工具下手指轻点抬起：新建 / 改字；若按下时正在编辑，这一下只收尾（和鼠标点空白一致）。
+    /// </summary>
+    private void TextToolTouchTap(Windows.Foundation.Point view)
+    {
+        if (_textTouchStartedWhileEditing || _textEditBox is not null)
+        {
+            InkProbe.Log("TEXTBOX touch-tap commit-only");
+            CommitTextEdit();
+            return;
+        }
+
+        TextToolPointerDown(view, touch: true);
+    }
+
+    /// <summary>手指移动超过阈值 = 拖动翻页，取消候选轻点。</summary>
+    private void TextTouchMoved(uint id, Windows.Foundation.Point view)
+    {
+        if (_textTouchId != id) return;
+
+        if (Math.Abs(view.X - _textTouchStart.X) > TextTouchTapSlop
+            || Math.Abs(view.Y - _textTouchStart.Y) > TextTouchTapSlop)
+            _textTouchId = 0;
+    }
+
+    private void CancelTextTouchTap()
+    {
+        _textTouchId = 0;
+    }
+
+    /// <summary>
+    /// 抬手时判断这一根是不是轻点：没挪动、按住时间够短。
+    /// 无论结果如何都会清掉候选状态。
+    /// </summary>
+    private bool TryTakeTextTouchTap(uint id, Windows.Foundation.Point releaseAt)
+    {
+        if (_textTouchId != id) return false;
+
+        var moved = Math.Abs(releaseAt.X - _textTouchStart.X) > TextTouchTapSlop
+            || Math.Abs(releaseAt.Y - _textTouchStart.Y) > TextTouchTapSlop;
+        var slow = Environment.TickCount64 - _textTouchStartTicks > TextTouchTapMs;
+
+        _textTouchId = 0;
+        return !moved && !slow;
     }
 
     /// <summary>鼠标 / 笔按下的源是不是落在这个输入框里（是就交给 TextBox，别抢）。</summary>
@@ -110,8 +205,10 @@ public sealed partial class MainWindow
     /// <summary>
     /// 打开一个输入框：<paramref name="target"/> 不为 null 是改已有文字，
     /// 为 null 是在 <paramref name="local"/> 处新建。
+    /// <paramref name="touch"/> = 由手指轻点唤起的。
     /// </summary>
-    private void BeginTextEdit(PageView page, TextObject? target, Windows.Foundation.Point local)
+    private void BeginTextEdit(PageView page, TextObject? target, Windows.Foundation.Point local,
+        bool touch = false)
     {
         if (_textEditBox is not null) CommitTextEdit();
 
@@ -202,7 +299,8 @@ public sealed partial class MainWindow
         });
 
         InkProbe.Log($"TEXTBOX begin page={page.Index} mode={(target is null ? "new" : "edit")} "
-                     + $"at=({_textEditX:F0},{_textEditY:F0}) fs={fontSize:F1} font={font}");
+                     + $"at=({_textEditX:F0},{_textEditY:F0}) fs={fontSize:F1} font={font}"
+                     + (touch ? " by=touch" : ""));
     }
 
     private void TextEditBox_KeyDown(object sender, KeyRoutedEventArgs e)

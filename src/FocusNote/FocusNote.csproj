@@ -31,7 +31,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.8.17</Version>
+    <Version>1.8.18</Version>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <!-- InkCanvas 目前仅在 Windows App SDK 实验通道可用，锁定版本，不做升级 -->
     <NoWarn>$(NoWarn);CS8305</NoWarn>

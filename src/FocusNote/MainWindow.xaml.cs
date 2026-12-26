@@ -1661,6 +1661,7 @@ public sealed partial class MainWindow : Window
 
         // 套索选中和直尺都是编辑页的东西，回首页要收干净
         CommitTextEdit();   // 1.8.17：正在编辑的文本框也先落地，别把半截输入留在画布上
+        CancelTextTouchTap();
         ClearLasso();
         DeselectImage();
         CancelErase();
@@ -5973,9 +5974,31 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<int, SoftwareBitmapSource> _thumbCache = [];
     private readonly List<int> _thumbCacheOrder = [];
     private readonly HashSet<int> _thumbPending = [];
+    /// <summary>导出路径栅格化 PDF 页时共用的 PDFium 闸门（缩略图预览改用串行泵，不再走这里）。</summary>
     private readonly SemaphoreSlim _thumbGate = new(2);
     /// <summary>每次打开/关闭缩略图面板递增，用来让还在排队的旧渲染作废。</summary>
     private int _thumbEpoch;
+
+    /// <summary>
+    /// 划动停手多久后才开始补图（毫秒）。快速划动时容器被接连回收/重建，
+    /// 这期间只留占位灰，不追着看不见的页渲染——既省 CPU，也避开高频换图把合成层拖垮。
+    /// </summary>
+    private const long ThumbSettleMs = 130;
+
+    /// <summary>容器变化（要页 / 回收）的最后时刻，用来判断是否还在快速划动。</summary>
+    private long _thumbLastChurnTicks;
+
+    /// <summary>当前被容器“要着”的页（ContainerContentChanging 加、回收时删）。</summary>
+    private readonly HashSet<int> _thumbWanted = [];
+
+    /// <summary>排队等着渲染的页（配合 _thumbPending 去重）。</summary>
+    private readonly Queue<int> _thumbQueue = [];
+
+    /// <summary>渲染泵是否在跑：同一时刻只跑一条，串行出图。</summary>
+    private bool _thumbPumpRunning;
+
+    /// <summary>已经统计过“有批注”的页，同一页重渲时不重复计数。</summary>
+    private readonly HashSet<int> _thumbInkedSeen = [];
 
     /// <summary>
     /// 缩略图面板里的一项。ImageWidth/ImageHeight 按页面比例预先算好，
@@ -6083,6 +6106,10 @@ public sealed partial class MainWindow : Window
         ReleaseThumbSources();
         _thumbs.Clear();
         _thumbPending.Clear();
+        _thumbWanted.Clear();
+        _thumbQueue.Clear();
+        _thumbInkedSeen.Clear();
+        _thumbLastChurnTicks = 0;
 
         var current = _pageIndex;
         for (var i = 0; i < doc.PageCount; i++)
@@ -6145,6 +6172,8 @@ public sealed partial class MainWindow : Window
     {
         _thumbEpoch++;
         _thumbPending.Clear();
+        _thumbWanted.Clear();
+        _thumbQueue.Clear();
         ReleaseThumbSources();
         ThumbGrid.ItemsSource = null;
         ThumbPanel.Visibility = Visibility.Collapsed;
@@ -6179,77 +6208,142 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 虚拟化滚到哪一页，才给哪一页启动 PDFium 渲染。
-    /// 同一页同时只允许一个任务在排队（_thumbPending），容器回收再滚回来会重新排队。
+    /// 虚拟化滚到哪一页，就给哪一页排队；真正的渲染交给 <see cref="PumpThumbsAsync"/> 串行做。
+    ///
+    /// 这里刻意保持同步、不用 async void：高频划动时，每个划过/回收的容器都会触发本事件，
+    /// 旧做法每次都起一个 async 任务各自等闸门再改图，几十上百个任务叠在一起既卡 UI，
+    /// 也容易在高频换图时触发合成层原生 fail-fast（0xC000027B，日志里什么都留不下）。
     /// </summary>
-    private async void ThumbGrid_ContainerContentChanging(
+    private void ThumbGrid_ContainerContentChanging(
         Microsoft.UI.Xaml.Controls.ListViewBase sender,
         Microsoft.UI.Xaml.Controls.ContainerContentChangingEventArgs args)
     {
-        if (args.Item is not ThumbItem item || item.Source is not null) return;
-        if (!_thumbPending.Add(item.PageIndex)) return;
-        var epoch = _thumbEpoch;
+        _thumbLastChurnTicks = Environment.TickCount64;
 
+        if (args.Item is not ThumbItem item) return;
+
+        // 容器被回收：这一页已经不在视口里了，排队中的渲染会跳过它
+        if (args.InRecycleQueue)
+        {
+            _thumbWanted.Remove(item.PageIndex);
+            return;
+        }
+
+        if (item.Source is not null) return;
+        _thumbWanted.Add(item.PageIndex);
+
+        // 缓存命中：同步贴图，不用再渲
+        if (_thumbCache.TryGetValue(item.PageIndex, out var cached))
+        {
+            item.Source = cached;
+            return;
+        }
+
+        if (_thumbPending.Add(item.PageIndex))
+            _thumbQueue.Enqueue(item.PageIndex);
+        EnsureThumbPump();
+    }
+
+    private void EnsureThumbPump()
+    {
+        if (_thumbPumpRunning) return;
+        if (ThumbPanel.Visibility != Visibility.Visible || _thumbQueue.Count == 0) return;
+        _thumbPumpRunning = true;
+        _ = PumpThumbsAsync();
+    }
+
+    /// <summary>
+    /// 串行渲染泵：等划动停手 → 取一个仍“被要着”的页 → 抽批注 → 后台渲染 → 回 UI 贴图。
+    /// 全链路不逃异常（不往 async void 漏），面板关闭 / 重开靠 _thumbEpoch 作废旧活。
+    /// </summary>
+    private async Task PumpThumbsAsync()
+    {
         try
         {
-            var doc = _active?.Doc;
-            if (doc is null) return;
-
-            if (_thumbCache.TryGetValue(item.PageIndex, out var cached))
+            while (true)
             {
-                item.Source = cached;
-                return;
-            }
+                if (ThumbPanel.Visibility != Visibility.Visible || _thumbQueue.Count == 0)
+                {
+                    _thumbPumpRunning = false;
+                    return;
+                }
 
-            await _thumbGate.WaitAsync();
+                // 还在快速划动：等手停（容器不再接连变化）再出图
+                if (Environment.TickCount64 - _thumbLastChurnTicks < ThumbSettleMs)
+                {
+                    await Task.Delay(35);
+                    continue;
+                }
 
-            try
-            {
-                // 面板关掉/重开过了：这一轮排队已经过期，别再往旧列表里塞图。
-                if (epoch != _thumbEpoch) return;
+                var index = _thumbQueue.Dequeue();
+                _thumbPending.Remove(index);
+                if (index < 0 || index >= _thumbs.Count) continue;
 
-                // 等锁的这几百毫秒里，另一个容器可能已经把同一页渲染完了
-                if (item.Source is null && _thumbCache.TryGetValue(item.PageIndex, out var hit))
+                var item = _thumbs[index];
+                if (item.Source is not null) continue;
+                if (!_thumbWanted.Contains(index)) continue;   // 已经滚出视口，不渲
+                if (_thumbCache.TryGetValue(index, out var hit))
                 {
                     item.Source = hit;
-                    return;
+                    continue;
                 }
 
-                SoftwareBitmap bitmap;
+                var epoch = _thumbEpoch;
+                var doc = _active?.Doc;
+                if (doc is null) continue;
+
+                SoftwareBitmap? bitmap = null;
+                PageInkData? ink = null;
                 try
                 {
-                    // 批注先在这个（UI）线程抽成纯数据——InkStroke 是 WinRT 对象，
-                    // 不能拿到后台线程去碰；抽完后渲染和描墨一起在后台做。
-                    var ink = await CollectPageInkAsync(item.PageIndex);
-                    // 顺手统计：有批注的页在缩略图里一眼就能看出写了字，
-                    // 右上角给个总数，翻起来心里有数
-                    if (ink is { Strokes.Count: > 0 })
-                    {
-                        _thumbInkedPages++;
-                        ThumbCount.Text = $"共 {_thumbs.Count} 页 · 批注 {_thumbInkedPages} 页";
-                    }
-                    bitmap = await Task.Run(() => doc.RenderPage(item.PageIndex, ThumbRenderWidth, ink));
+                    // 批注先在 UI 线程抽成纯数据——InkStroke 是 WinRT 对象，不能拿到后台线程去碰
+                    ink = await CollectPageInkAsync(index);
+                    if (epoch != _thumbEpoch || ThumbPanel.Visibility != Visibility.Visible) continue;
+                    if (!_thumbWanted.Contains(index)) continue;   // 抽批注期间滚走了
+
+                    bitmap = await Task.Run(() => doc.RenderPage(index, ThumbRenderWidth, ink));
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // 单页渲染失败就留着占位灰，不影响其他页
-                    return;
+                    bitmap?.Dispose();
+                    InkProbe.Log($"THUMB render fail idx={index}: {ex.GetType().Name} {ex.Message}");
+                    continue;                                       // 单页失败留占位灰，不影响其他页
                 }
 
-                if (epoch != _thumbEpoch)
+                if (bitmap is null) continue;
+
+                SoftwareBitmapSource? source = null;
+                try
+                {
+                    if (epoch != _thumbEpoch || ThumbPanel.Visibility != Visibility.Visible) continue;
+
+                    source = new SoftwareBitmapSource();
+                    await source.SetBitmapAsync(bitmap);
+                }
+                catch (Exception ex)
+                {
+                    InkProbe.Log($"THUMB set fail idx={index}: {ex.GetType().Name} {ex.Message}");
+                    try { source?.Dispose(); } catch { }
+                    source = null;
+                }
+                finally
                 {
                     bitmap.Dispose();
-                    return;
                 }
 
-                var source = new SoftwareBitmapSource();
-                try { await source.SetBitmapAsync(bitmap); }
-                finally { bitmap.Dispose(); }
+                if (source is null) continue;
 
-                if (epoch != _thumbEpoch)
+                if (epoch != _thumbEpoch || ThumbPanel.Visibility != Visibility.Visible)
                 {
-                    source.Dispose();
-                    return;
+                    try { source.Dispose(); } catch { }
+                    continue;
+                }
+
+                // 有批注的页在缩略图里一眼能看出写了字：右上角给个总数
+                if (ink is { Strokes.Count: > 0 } && _thumbInkedSeen.Add(index))
+                {
+                    _thumbInkedPages++;
+                    ThumbCount.Text = $"共 {_thumbs.Count} 页 · 批注 {_thumbInkedPages} 页";
                 }
 
                 while (_thumbCacheOrder.Count > 0 && _thumbCache.Count >= ThumbCacheLimit)
@@ -6259,30 +6353,24 @@ public sealed partial class MainWindow : Window
                     _thumbCache.Remove(oldest);
                 }
 
-                _thumbCache[item.PageIndex] = source;
-                _thumbCacheOrder.Add(item.PageIndex);
-                item.Source = source;
-            }
-            finally
-            {
-                _thumbGate.Release();
+                _thumbCache[index] = source;
+                _thumbCacheOrder.Add(index);
+
+                // 还看得见才贴上去；滚走了就留在缓存里，回来时 ContainerContentChanging 直接命中
+                if (_thumbWanted.Contains(index))
+                    item.Source = source;
             }
         }
-        finally
+        catch (Exception ex)
         {
-            // 新面板可能已经为同一页排了新任务，旧任务不能把它一起清掉。
-            if (epoch == _thumbEpoch) _thumbPending.Remove(item.PageIndex);
+            // 泵自己出错也别把队列卡死：复位标记，下一次容器变化会重新起泵
+            InkProbe.Log($"THUMB pump fail: {ex.GetType().Name} {ex.Message}");
+            _thumbPumpRunning = false;
         }
     }
 
     /// <summary>缩略图抽稀步长（DIP）。240px 宽的图上 0.7 DIP 已经远小于一个像素。</summary>
     private const double ThumbInkStep = 0.7;
-
-    /// <summary>
-    /// 离线解码 ISF 用的临时容器，独占复用、读完即清。
-    /// 不挂 XAML 树，所以不必为了读一页批注去建 InkCanvas。
-    /// </summary>
-    private Windows.UI.Input.Inking.InkStrokeContainer? _thumbInkDecoder;
 
     /// <summary>本次预览里已叠加批注的页数（显示在面板右上角）。</summary>
     private int _thumbInkedPages;
@@ -6341,7 +6429,7 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// 从 PageLayers 的 ISF 离线解码出一页所有可见层的笔画（合并）。没任何可见层内容时返回 null。
     /// </summary>
-    private async Task<List<Windows.UI.Input.Inking.InkStroke>?> CollectStoredLayerStrokesAsync(
+    private static async Task<List<Windows.UI.Input.Inking.InkStroke>?> CollectStoredLayerStrokesAsync(
         EditorSession session, int index)
     {
         if (index >= session.PageLayers.Count) return null;
@@ -6350,7 +6438,9 @@ public sealed partial class MainWindow : Window
         var any = false;
         var result = new List<Windows.UI.Input.Inking.InkStroke>();
 
-        _thumbInkDecoder ??= new Windows.UI.Input.Inking.InkStrokeContainer();
+        // 每次调用用独立的临时容器：不共享可变 WinRT 容器，避免两次解码交错 Clear/Load
+        // 把两页批注串在一起（绝不为了读一页批注去给每页建 InkCanvas）。
+        var decoder = new Windows.UI.Input.Inking.InkStrokeContainer();
 
         foreach (var stored in layers)
         {
@@ -6358,9 +6448,9 @@ public sealed partial class MainWindow : Window
             if (stored.Ink is not { Length: > 0 }) continue;
 
             any = true;
-            await InkSerializer.LoadAsync(_thumbInkDecoder, stored.Ink);
-            result.AddRange(_thumbInkDecoder.GetStrokes());
-            _thumbInkDecoder.Clear();
+            await InkSerializer.LoadAsync(decoder, stored.Ink);
+            result.AddRange(decoder.GetStrokes());
+            decoder.Clear();
         }
 
         return any ? result : null;

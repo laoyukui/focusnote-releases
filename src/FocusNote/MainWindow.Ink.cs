@@ -358,6 +358,10 @@ public sealed partial class MainWindow
         // 按在别处：先清掉上一次的选中，再开始新的一圈
         ClearLasso();
 
+        // 上一次选中的是「两端圆圈」的直线（套索圈直线会转成 Snap 手柄）：
+        // 按在圆圈和工具条以外时把端点手柄一起收掉，否则会和新一圈的套索框叠在一起。
+        if (ReferenceEquals(_snapPage, page)) HideSnapHandles();
+
         if (_tool != ToolKind.Lasso)
         {
             // 图形选中态点空白 = 只取消选中。不 capture、不标 Handled，
@@ -547,6 +551,22 @@ public sealed partial class MainWindow
                      + $"texts={_lassoTexts.Count} imgs={_lassoImages.Count} "
                      + $"pdfRegion={(_lassoPdfRegion is { } rg ? $"{rg.Width:F0}x{rg.Height:F0}" : "null")}");
 
+        // 直线（图形工具画的实线 / 虚线直线、一笔成型变直的直线）：用套索圈中后不走
+        // 矩形套索框，而是转成和「一笔成型」同一套 SnapShape(Line) 端点手柄 ——
+        // 只在两端出现两颗圆圈，按住任意一颗拖动即可绕另一端旋转 + 缩放。
+        if (_lassoStrokes.Count > 0 && _lassoTexts.Count == 0 && _lassoImages.Count == 0
+            && TryGetSelectedLine(_lassoStrokes, out var lineShape))
+        {
+            var lineStrokes = _lassoStrokes.ToList();
+            ClearLasso();
+            ShowSnapHandles(page, lineShape, lineStrokes, page.Index, ActiveLayerId(page),
+                            autoHide: false);
+            InkProbe.Log($"LASSO line->snap endpoints=({lineShape.Vertices[0].X:F0},"
+                         + $"{lineShape.Vertices[0].Y:F0})-({lineShape.Vertices[1].X:F0},"
+                         + $"{lineShape.Vertices[1].Y:F0}) dashed={lineShape.Dashed}");
+            return;
+        }
+
         if (!hasRealContent && _lassoPdfRegion is null)
         {
             ClearLasso();
@@ -592,6 +612,78 @@ public sealed partial class MainWindow
             }
 
         ShowLassoBox(page, l, t, r, b);
+    }
+
+    /// <summary>
+    /// 套索圈中的笔画是不是「一条直线」：图形工具的实线 / 虚线直线、一笔成型变直的直线
+    /// （直尺直线同理）都满足「所有采样点严格落在同一直线上」。
+    /// 三角 / 圆 / 矩形 / 曲线 / 手写笔画总有偏离直线的点，过不了 0.9 DIP 的容差。
+    /// 多条短笔迹共线 = 图形工具的虚线直线（<see cref="SnapShape.Dashed"/> = true）。
+    /// </summary>
+    private static bool TryGetSelectedLine(List<InkStroke> strokes, out SnapShape shape)
+    {
+        shape = null!;
+        if (strokes.Count == 0) return false;
+
+        var pts = new List<Point>();
+        foreach (var st in strokes)
+        {
+            var inkPts = st.GetInkPoints();
+            if (inkPts.Count == 0) continue;
+            foreach (var ip in inkPts) pts.Add(ip.Position);
+        }
+        if (pts.Count < 2) return false;
+
+        // 最远点对 = 直线的两个端点（不需要知道点串顺序，虚线的多段短笔迹也能拼）
+        static double Dist2(Point a, Point b)
+        {
+            var dx = a.X - b.X;
+            var dy = a.Y - b.Y;
+            return dx * dx + dy * dy;
+        }
+
+        var seed = pts[0];
+        var a = seed;
+        var far = -1.0;
+        foreach (var p in pts)
+        {
+            var d = Dist2(seed, p);
+            if (d > far) { far = d; a = p; }
+        }
+        var b = a;
+        far = -1.0;
+        foreach (var p in pts)
+        {
+            var d = Dist2(a, p);
+            if (d > far) { far = d; b = p; }
+        }
+
+        var len = Math.Sqrt(far);
+        if (len < 8) return false;
+
+        var ux = (b.X - a.X) / len;
+        var uy = (b.Y - a.Y) / len;
+        const double tol = 0.9;
+        foreach (var p in pts)
+        {
+            var vx = p.X - a.X;
+            var vy = p.Y - a.Y;
+            // 到直线的垂距 + 保证不跑到两端点之外
+            if (Math.Abs(vx * uy - vy * ux) > tol) return false;
+            var along = vx * ux + vy * uy;
+            if (along < -tol || along > len + tol) return false;
+        }
+
+        shape = new SnapShape
+        {
+            Kind = SnapKind.Line,
+            Closed = false,
+            C = new Point((a.X + b.X) / 2, (a.Y + b.Y) / 2),
+            Vertices = [a, b],
+            // 一条连续笔迹 → 实线；图形工具虚线按弧长切成多段短笔迹 → 虚线
+            Dashed = strokes.Count > 1
+        };
+        return true;
     }
 
     /// <summary>
@@ -4333,6 +4425,7 @@ public sealed partial class MainWindow
         // 1.8.17：换文档前先把正在编辑的文本框落到原文档上，
         // 否则延迟的 LostFocus 提交会记到新切到的会话里。
         CommitTextEdit();
+        CancelTextTouchTap();
 
         // 换文档：上一本选中的图片不能跟着过来（外框是画在那一页的图层上的）
         DeselectImage();
@@ -4593,6 +4686,7 @@ public sealed partial class MainWindow
         // 1.8.17：换工具、改颜色、切笔触之前，先把正在编辑的文本框收下 ——
         // 否则输入框会跟着旧工具留在纸上，提交时状态也已经对不上。
         CommitTextEdit();
+        CancelTextTouchTap();
 
         InkProbe.Log($"APPLY TOOL start tool={_tool} pages={_active.Pages.Count}");
 

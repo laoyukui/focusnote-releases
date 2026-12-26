@@ -3126,7 +3126,7 @@ public sealed partial class MainWindow
     //    不触发书写、不触发单指平移。
 
     // 0.9.120：Axes = 第一象限坐标系（原点在左下，X 向右、Y 向上，带箭头与 O）
-    private enum ShapeKind { Line, Rect, Circle, Curve, Axes }
+    private enum ShapeKind { Line, Rect, Circle, Curve, Axes, Ray }
 
     private bool _shapeDrawing;
     private uint _shapePointerId;
@@ -3147,6 +3147,10 @@ public sealed partial class MainWindow
 
     // 坐标系预览：X/Y 两轴 + 4 条箭头短线（原点不标 O）
     private readonly List<Line> _shapeAxesPrevLines = new();
+
+    // 光线预览：主段复用 _shapePrevLine，另加 2 条箭头翼
+    private readonly List<Line> _shapeRayPrevWings = new();
+    private double _shapeRayWingView;
 
     /// <summary>按下这一下之前，图形按钮是不是已经选中了：区分「第一次点」和「再点一次」。</summary>
     private bool _shapePressedWasChecked;
@@ -3222,7 +3226,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// 形状面板：上排挑形状（直线 / 矩形 / 圆 / 曲线），下排挑线型（实线 / 虚线）。
+    /// 形状面板：上排挑形状（直线 / 矩形 / 圆 / 曲线 / 坐标系 / 光线），下排挑线型（实线 / 虚线）。
     ///
     /// 两排是正交的 —— 「虚线矩形」「虚线圆」「虚线曲线」这种组合照样画得出来。
     /// 原来那排文字按钮把虚线做成和形状并列的第四项，实际上只有直线能虚。
@@ -3230,12 +3234,12 @@ public sealed partial class MainWindow
     /// </summary>
     private StackPanel BuildShapePanel(Action close)
     {
-        // 5×48 + 4×6 = 264（0.9.120 加了坐标系格），显式写宽度，小窗才不会被撑成默认宽
-        var panel = new StackPanel { Spacing = 8, Width = 264 };
+        // 6×48 + 5×6 = 318（0.9.120 加了坐标系格，光线再加一格），显式写宽度，小窗才不会被撑成默认宽
+        var panel = new StackPanel { Spacing = 8, Width = 318 };
         var shapeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var dashRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
 
-        ToggleButton? lineCell = null, rectCell = null, circleCell = null, curveCell = null, axesCell = null;
+        ToggleButton? lineCell = null, rectCell = null, circleCell = null, curveCell = null, axesCell = null, rayCell = null;
         ToggleButton? solidCell = null, dashedCell = null;
 
         void Refresh()
@@ -3245,6 +3249,7 @@ public sealed partial class MainWindow
             PaintShapeCell(circleCell, _shapeKind == ShapeKind.Circle);
             PaintShapeCell(curveCell, _shapeKind == ShapeKind.Curve);
             PaintShapeCell(axesCell, _shapeKind == ShapeKind.Axes);
+            PaintShapeCell(rayCell, _shapeKind == ShapeKind.Ray);
             PaintShapeCell(solidCell, !_shapeDashed);
             PaintShapeCell(dashedCell, _shapeDashed);
         }
@@ -3261,6 +3266,7 @@ public sealed partial class MainWindow
         circleCell = ShapeCell("圆", CircleGlyph(), () => Pick(() => _shapeKind = ShapeKind.Circle));
         curveCell = ShapeCell("曲线", CurveGlyph(), () => Pick(() => _shapeKind = ShapeKind.Curve));
         axesCell = ShapeCell("坐标系", AxesGlyph(), () => Pick(() => _shapeKind = ShapeKind.Axes));
+        rayCell = ShapeCell("光线", RayGlyph(), () => Pick(() => _shapeKind = ShapeKind.Ray));
 
         // 线型这排用水平线：和上排的对角斜线在视觉上分得开，不会看成同一个东西
         solidCell = ShapeCell("实线", HorizontalGlyph(dashed: false), () => Pick(() => _shapeDashed = false));
@@ -3271,6 +3277,7 @@ public sealed partial class MainWindow
         shapeRow.Children.Add(circleCell);
         shapeRow.Children.Add(curveCell);
         shapeRow.Children.Add(axesCell);
+        shapeRow.Children.Add(rayCell);
 
         dashRow.Children.Add(solidCell);
         dashRow.Children.Add(dashedCell);
@@ -3453,6 +3460,61 @@ public sealed partial class MainWindow
         return host;
     }
 
+    /// <summary>光线面板图标：斜线 + 中后段方向箭头，和纯斜线的「直线」一眼分得开。</summary>
+    private static Canvas RayGlyph()
+    {
+        var host = ShapeGlyphHost();
+        var a = new Windows.Foundation.Point(3, 16);
+        var b = new Windows.Foundation.Point(17, 4);
+        var g = RayArrowGeometry(a, b, 4.6);
+        host.Children.Add(new Line
+        {
+            X1 = a.X, Y1 = a.Y, X2 = b.X, Y2 = b.Y,
+            StrokeThickness = 1.5,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
+        });
+        host.Children.Add(new Polyline
+        {
+            Points = new PointCollection
+            {
+                new(g.w1X, g.w1Y), new(g.tipX, g.tipY), new(g.w2X, g.w2Y)
+            },
+            StrokeThickness = 1.5,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
+        });
+        return host;
+    }
+
+    /// <summary>光线箭头翼长（页内 DIP）：随笔宽缩放，夹在 8~15 DIP，醒目但不像两把剪刀。</summary>
+    private static double RayArrowWing(double penWidth)
+        => Math.Clamp(penWidth * 3.5, 8.0, 15.0);
+
+    /// <summary>
+    /// 光线箭头几何：尖端落在线段 72% 处（物理课本里光线箭头在中后段表示传播方向，
+    /// 光线本体还能继续往前延伸）；两翼从尖端往回折，且不超过线长 20%，短线不会长出大箭头。
+    /// </summary>
+    private static (double tipX, double tipY, double w1X, double w1Y, double w2X, double w2Y)
+        RayArrowGeometry(Windows.Foundation.Point a, Windows.Foundation.Point b, double maxWing)
+    {
+        var dx = b.X - a.X;
+        var dy = b.Y - a.Y;
+        var len = Math.Sqrt(dx * dx + dy * dy);
+        var ux = len > 1e-6 ? dx / len : 1.0;
+        var uy = len > 1e-6 ? dy / len : 0.0;
+        var nx = -uy;
+        var ny = ux;
+        var tipX = a.X + dx * 0.72;
+        var tipY = a.Y + dy * 0.72;
+        var wing = Math.Min(maxWing, len * 0.20);
+        var half = wing * 0.38;
+        var bx = tipX - wing * ux;
+        var by = tipY - wing * uy;
+        return (tipX, tipY, bx + half * nx, by + half * ny, bx - half * nx, by - half * ny);
+    }
+
     /// <summary>
     /// 坐标系箭头翼长：预览和落笔共用这一套，所见即所得。
     /// 按短边 4%、封顶 4 DIP（原来封顶 10 DIP，用细笔时翼线能有笔宽的七八倍，
@@ -3579,6 +3641,24 @@ public sealed partial class MainWindow
                 _shapeAxesPrevLines.Add(ln);
                 ShapePreview.Children.Add(ln);
             }
+
+            // 光线预览：2 条箭头翼（主段复用 _shapePrevLine）
+            for (var i = 0; i < 2; i++)
+            {
+                var ln = new Line
+                {
+                    Stroke = stroke,
+                    StrokeThickness = thick,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    IsHitTestVisible = false,
+                    Visibility = Visibility.Collapsed
+                };
+                _shapeRayPrevWings.Add(ln);
+                ShapePreview.Children.Add(ln);
+            }
+            var z0 = _zoom > 0 ? _zoom : 1;
+            _shapeRayWingView = RayArrowWing(attr.Size.Width) * z0;
         }
         ShapePreview.Visibility = Visibility.Visible;
     }
@@ -3588,12 +3668,15 @@ public sealed partial class MainWindow
         if (_shapePrevLine is null) return;
 
         var axes = _shapeKind == ShapeKind.Axes;
-        _shapePrevLine.Visibility = _shapeKind == ShapeKind.Line ? Visibility.Visible : Visibility.Collapsed;
+        var ray = _shapeKind == ShapeKind.Ray;
+        _shapePrevLine.Visibility = _shapeKind == ShapeKind.Line || ray ? Visibility.Visible : Visibility.Collapsed;
+        _shapePrevLine.StrokeDashArray = null;
         _shapePrevRect.Visibility = _shapeKind == ShapeKind.Rect ? Visibility.Visible : Visibility.Collapsed;
         _shapePrevEllipse.Visibility = _shapeKind == ShapeKind.Circle ? Visibility.Visible : Visibility.Collapsed;
         if (_shapePrevCurve is not null)
             _shapePrevCurve.Visibility = _shapeKind == ShapeKind.Curve ? Visibility.Visible : Visibility.Collapsed;
         foreach (var ln in _shapeAxesPrevLines) ln.Visibility = axes ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var ln in _shapeRayPrevWings) ln.Visibility = ray ? Visibility.Visible : Visibility.Collapsed;
 
         // 0.9.120 坐标系：拖出第一象限矩形，原点在左下 (x0,y1)，X 向右、Y 向上。
         if (axes)
@@ -3633,6 +3716,28 @@ public sealed partial class MainWindow
             var pts = new PointCollection();
             foreach (var p in FitSmoothCurve(_shapeTrail)) pts.Add(p);
             _shapePrevCurve.Points = pts;
+            return;
+        }
+
+        if (ray)
+        {
+            var z = _zoom > 0 ? _zoom : 1;
+            var dash = Math.Max(6.0, CurrentInkAttributes().Size.Width * 2.5) * z;
+            if (_shapeDashed) _shapePrevLine.StrokeDashArray = new DoubleCollection { dash, dash * 0.8 };
+            var g = RayArrowGeometry(a, b, _shapeRayWingView);
+            _shapePrevLine.X1 = a.X; _shapePrevLine.Y1 = a.Y;
+            _shapePrevLine.X2 = b.X; _shapePrevLine.Y2 = b.Y;
+            var wings = new (double x1, double y1, double x2, double y2)[]
+            {
+                (g.w1X, g.w1Y, g.tipX, g.tipY),
+                (g.w2X, g.w2Y, g.tipX, g.tipY)
+            };
+            for (var i = 0; i < _shapeRayPrevWings.Count && i < wings.Length; i++)
+            {
+                var s = wings[i];
+                var ln = _shapeRayPrevWings[i];
+                ln.X1 = s.x1; ln.Y1 = s.y1; ln.X2 = s.x2; ln.Y2 = s.y2;
+            }
             return;
         }
 
@@ -3685,6 +3790,10 @@ public sealed partial class MainWindow
             else if (_shapeKind == ShapeKind.Axes)
             {
                 strokes = BuildAxesStrokes(pa, pb, attr);
+            }
+            else if (_shapeKind == ShapeKind.Ray)
+            {
+                strokes = BuildRayStrokes(pa, pb, _shapeDashed, attr);
             }
             else
             {
@@ -3751,6 +3860,7 @@ public sealed partial class MainWindow
         ShapeKind.Circle => "圆",
         ShapeKind.Curve => "曲线",
         ShapeKind.Axes => "坐标系",
+        ShapeKind.Ray => "光线",
         _ => "图形"
     };
 
@@ -3812,6 +3922,28 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
+    /// 光线：一条带方向箭头的直线。主段按实线 / 虚线走 <see cref="BuildShapeStrokes"/>，
+    /// 箭头两翼始终是实线（免得虚线把箭头切碎），各成一笔，和主段一起存盘 / 撤销。
+    /// </summary>
+    private static List<InkStroke> BuildRayStrokes(Windows.Foundation.Point pa,
+        Windows.Foundation.Point pb, bool dashed, InkDrawingAttributes attr)
+    {
+        var strokes = BuildShapeStrokes(new List<Windows.Foundation.Point> { pa, pb }, dashed, attr);
+        var g = RayArrowGeometry(pa, pb, RayArrowWing(attr.Size.Width));
+        var tip = new Windows.Foundation.Point(g.tipX, g.tipY);
+        var builder = new InkStrokeBuilder();
+        builder.SetDefaultDrawingAttributes(attr);
+        InkStroke Seg(Windows.Foundation.Point a, Windows.Foundation.Point b)
+        {
+            var pts = Densify([a, b], 2.0).Select(p => new InkPoint(p, 0.5f)).ToList();
+            return builder.CreateStrokeFromInkPoints(pts, System.Numerics.Matrix3x2.Identity);
+        }
+        strokes.Add(Seg(new Windows.Foundation.Point(g.w1X, g.w1Y), tip));
+        strokes.Add(Seg(new Windows.Foundation.Point(g.w2X, g.w2Y), tip));
+        return strokes;
+    }
+
+    /// <summary>
     /// 第一象限坐标系：原点在拖动框左下角，X 轴向右、Y 轴向上，各带箭头，
     /// 原点不标字母。每部分各成一笔（系统墨迹按笔保存/撤销，互不影响）。
     /// </summary>
@@ -3858,8 +3990,8 @@ public sealed partial class MainWindow
 
         // 曲线不走这里（CommitShape 直接用拖动轨迹）；留个退化直线兜底，
         // 免得将来有人误调用时画出个椭圆来。
-        // 坐标系走 BuildAxesStrokes 专用多笔；这里兜底退化成一条对角线，绝不当圆画
-        if (kind is ShapeKind.Line or ShapeKind.Curve or ShapeKind.Axes)
+        // 坐标系 / 光线各走专用多笔；这里兜底退化成一条对角线，绝不当圆画
+        if (kind is ShapeKind.Line or ShapeKind.Curve or ShapeKind.Axes or ShapeKind.Ray)
         {
             pts.Add(pa);
             pts.Add(pb);
