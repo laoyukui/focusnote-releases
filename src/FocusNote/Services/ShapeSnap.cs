@@ -138,6 +138,29 @@ public sealed class SnapShape
         };
     }
 
+    /// <summary>整体平移 dx,dy（按住图形本体拖动用）：顶点 / 中心一起挪，形状参数不变。</summary>
+    public SnapShape Translated(double dx, double dy)
+    {
+        List<Point> pts = Vertices;
+        if (Vertices.Count > 0)
+        {
+            pts = new List<Point>(Vertices.Count);
+            foreach (var p in Vertices) pts.Add(new Point(p.X + dx, p.Y + dy));
+        }
+
+        return new SnapShape
+        {
+            Kind = Kind,
+            Closed = Closed,
+            C = new Point(C.X + dx, C.Y + dy),
+            Rx = Rx,
+            Ry = Ry,
+            Angle = Angle,
+            Vertices = pts,
+            Dashed = Dashed
+        };
+    }
+
     /// <summary>
     /// 三角形拖动某一个顶点：另外两个顶点不动，重新算质心。
     /// 三角形三个角的角度由新的三点决定，UI 直接按返回的形状刷新标注。

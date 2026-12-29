@@ -445,6 +445,8 @@ public sealed class FocusDialog
     {
         if (_closed) return Task.FromResult(_result);
 
+        Services.L10n.LocalizeDialog(this);
+
         if (!_built)
         {
             _built = true;

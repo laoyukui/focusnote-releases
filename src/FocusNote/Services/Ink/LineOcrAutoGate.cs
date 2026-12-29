@@ -13,10 +13,13 @@ namespace FocusNote.Services.Ink;
 /// </summary>
 public static class LineOcrAutoGate
 {
-    public const double MinAverageConfidence = 0.98;
-    // 真实整行“电流所做的功叫电功” avg=.989，但一个普通汉字只有 .929；
-    // 旧的 .95 逐字门槛把整行正确结果也拒了。整行平均更重要，单个字放宽到 .90。
-    public const double MinCharConfidence = 0.90;
+    // 真实手写（用户“武功初三①班（笔记）”整页 24 块实测）：
+    //   '①电能：' avg=.953 min=.819 —— 识别完全正确，却被旧门槛 .98/.90 拒掉；
+    //   整页 24 块没有任何一块达到 .98/.90，等于自动美化对真实手写体完全不触发。
+    // 放宽到 .92/.65：仍要求整块平均高置信 + 没有太离谱的单字，但正确行能过得了门。
+    public const double MinAverageConfidence = 0.92;
+    // 单个字可以因连笔/手写体波动到 .65 左右，低于它说明该字本身认不准（可能是公式/符号混入）。
+    public const double MinCharConfidence = 0.65;
     // 纯数字/纯序号块没有汉字上下文兜底，认错一位整块就是错数，门槛比含汉字的块更高。
     public const double MinDigitAverageConfidence = 0.99;
     public const double MinDigitCharConfidence = 0.95;

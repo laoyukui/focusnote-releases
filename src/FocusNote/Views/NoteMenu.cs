@@ -54,6 +54,7 @@ internal static class NoteMenu
         // MenuFlyout 只挂在局部变量上会被 GC 静默回收（弹不出来且无任何报错），
         // 必须留一个强引用 —— 文件夹树菜单踩过同一个坑。
         _open = flyout;
+        FocusNote.Services.L10n.Localize(flyout);
         flyout.ShowAt(anchor);
     }
 

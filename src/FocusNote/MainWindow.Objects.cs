@@ -2054,9 +2054,18 @@ public sealed partial class MainWindow
             var tapes = TapeStrokeIds(page);
             all = container.GetStrokes().Where(s => !tapes.Contains(s.Id) && !s.DrawingAttributes.DrawAsHighlighter).ToList();
             if (all.Count == 0) return false;
-            var targetIds = all.Where(s => !page.BeautifySettled.Contains(s.Id) && !page.RestoredIds.Contains(s.Id))
-                               .Select(s => s.Id).ToHashSet();
-            if (targetIds.Count == 0) return false;
+
+            // freshIds：本轮真正的新笔（未判定 / 未还原）。没有新笔就不用跑识别。
+            var freshIds = all.Where(s => !page.BeautifySettled.Contains(s.Id) && !page.RestoredIds.Contains(s.Id))
+                              .Select(s => s.Id).ToHashSet();
+            if (freshIds.Count == 0) return false;
+            // targetIds：整块可被消费的范围 = 除「用户明确还原成手写」之外的笔。
+            // 修复「写一行字中途停顿就整行永远不再美化」：以前只允许消费未判定的新笔，
+            // 先写半行停一下，这半行被拒并记 settled；后面接写的新笔永远因为「块里混有旧笔」
+            // 被整块拒绝并白白记成已判定 —— 自动美化于是漏掉大量本来能美化的行。
+            // 现在整块（含先前的半行）一起重新识别，整行高置信通过就整块转文字；
+            // 用户明确「还原为手写」的笔仍然一票否决。
+            var targetIds = all.Where(s => !page.RestoredIds.Contains(s.Id)).Select(s => s.Id).ToHashSet();
 
             var boxes = new List<InkBox>(all.Count);
             for (var i = 0; i < all.Count; i++)
@@ -2065,17 +2074,17 @@ public sealed partial class MainWindow
                 boxes.Add(new InkBox(i, r.Left, r.Top, r.Right, r.Bottom));
             }
             var blocks = HandwritingLayout.GroupLinesAndBlocks(boxes);
-            InkProbe.Log($"LINEO AUTO page={page.Index} strokes={all.Count} target={targetIds.Count} blocks={blocks.Count}");
+            InkProbe.Log($"LINEO AUTO page={page.Index} strokes={all.Count} target={targetIds.Count} fresh={freshIds.Count} blocks={blocks.Count}");
             foreach (var block in blocks.OrderBy(b => b.Top).ThenBy(b => b.Left))
             {
                 var subset = block.Indices.Select(i => all[i]).ToList();
-                var allTarget = subset.All(s => targetIds.Contains(s.Id) && !page.RestoredIds.Contains(s.Id));
-                if (!allTarget)
+                if (subset.Any(s => page.RestoredIds.Contains(s.Id)))
                 {
-                    // 混有旧笔/已还原笔的块绝不自动动；只把其中的新笔记为已判定，避免每次抬笔重复尝试。
-                    foreach (var s in subset) if (targetIds.Contains(s.Id)) rejected.Add(s.Id);
+                    // 混有用户明确还原成手写的笔：整块不动，只把块里的新笔记成已判定，免得每轮重试。
+                    foreach (var s in subset) if (freshIds.Contains(s.Id)) rejected.Add(s.Id);
                     continue;
                 }
+                if (!subset.Any(s => freshIds.Contains(s.Id))) continue;   // 整块都是已判定旧笔：不用重跑
                 if (subset.Count < LineOcrAutoGate.MinStrokes || block.Height < LineOcrAutoGate.MinBlockHeight)
                 {
                     foreach (var s in subset) rejected.Add(s.Id);

@@ -526,6 +526,7 @@ public sealed partial class MainWindow
     /// </summary>
     private void ShowExamFlyout(FlyoutBase flyout, FrameworkElement anchor)
     {
+        L10n.Localize(flyout);
         flyout.ShowAt(anchor, new FlyoutShowOptions
         {
             Placement = FlyoutPlacementMode.BottomEdgeAlignedRight

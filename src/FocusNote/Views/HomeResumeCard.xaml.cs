@@ -27,10 +27,12 @@ public sealed partial class HomeResumeCard : UserControl
     {
         Entry = entry;
         TitleText.Text = entry.Title;
-        MetaText.Text = "上次编辑 · " + CardText.FriendlyDate(entry.UpdatedAt);
-        ToolTipService.SetToolTip(RootCard, "继续编辑：" + entry.Title);
-        AutomationProperties.SetName(RootCard, "继续上次：" + entry.Title);
-        AutomationProperties.SetName(ContinueButton, "继续书写 " + entry.Title);
+        MetaText.Text = Services.L10n.IsEnglish
+            ? "Last edited · " + CardText.FriendlyDate(entry.UpdatedAt)
+            : "上次编辑 · " + CardText.FriendlyDate(entry.UpdatedAt);
+        ToolTipService.SetToolTip(RootCard, Services.L10n.T("继续编辑：") + entry.Title);
+        AutomationProperties.SetName(RootCard, Services.L10n.T("继续上次：") + entry.Title);
+        AutomationProperties.SetName(ContinueButton, Services.L10n.T("继续书写 ") + entry.Title);
 
         if (entry.CoverId >= 0 && CoverPhotos.IsPhoto(entry.CoverId))
         {

@@ -75,11 +75,22 @@ public partial class App : Application
 
         InkProbe.Log("ARGS " + string.Join(" ", cli));
 
-        if (cli.Length > 1 && File.Exists(cli[1]))
+        // 一次可传多份 PDF（资源管理器多选后「打开方式」）；--export <路径> 是自检参数，
+        // 紧跟其后的路径不算待导入文件。
+        var launchPaths = new List<string>();
+        string? exportTo = null;
+        for (var i = 1; i < cli.Length; i++)
         {
-            var path = cli[1];
-            var exportTo = cli.Length > 3 && cli[2] == "--export" ? cli[3] : null;
+            if (cli[i] == "--export" && i + 1 < cli.Length)
+            {
+                exportTo = cli[++i];
+                continue;
+            }
+            if (File.Exists(cli[i])) launchPaths.Add(cli[i]);
+        }
 
+        if (launchPaths.Count > 0)
+        {
             _ = window.DispatcherQueue.TryEnqueue(async () =>
             {
                 try
@@ -87,7 +98,10 @@ public partial class App : Application
                     // 0.9.45：双击 PDF 交给本程序打开，是在窗口首帧之前就要切编辑页的。
                     // 那会让合成层 fail-fast（0xC000027B），所以先等窗口真的起来。
                     await window.WhenWindowReadyAsync();
-                    await window.LoadPdfFromPathAsync(path);
+                    if (launchPaths.Count == 1)
+                        await window.LoadPdfFromPathAsync(launchPaths[0]);
+                    else
+                        await window.LoadPdfsFromPathsAsync(launchPaths);
                     if (exportTo is not null) await window.ExportToAsync(exportTo);
                 }
                 catch (Exception ex) { Log(ex); }

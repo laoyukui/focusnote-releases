@@ -209,6 +209,15 @@ public sealed partial class MainWindow
     // ---- 直线端点拖动（对齐参考样：直线只有两个端点圆圈，拖端点改长度角度）----
     private bool _snapLineMode;
     private Point _snapDragLinePoint;
+    // 0=未吸附 1=垂直 2=水平 3=竖直。带回滞：已经吸住的轴要退出得超过更大角度，
+    // 避免指针停在 7° 临界线附近时对齐线来回跳。
+    private int _snapLineAlign;
+    // 直线端点拖动中：直接用墨迹的 PointTransform 实时做「绕固定端点旋转 + 缩放」，
+    // 原笔迹跟着手走（不再留一条旧位置的黑线 + 细虚线预览）。
+    private bool _snapLiveLine;
+    // 按住选中的直线本体拖动 = 整条平移（手指 / 笔 / 鼠标都行）
+    private bool _snapMoveMode;
+    private Point _snapMoveDelta;
 
     // ---- 三角形顶点拖动 / 矩形拖角 / 三角形、矩形旋转 ----
     private bool _snapVertexMode;
@@ -223,6 +232,7 @@ public sealed partial class MainWindow
     // 拖端点时若接近水平 / 竖直 / 与页面另一条直线垂直，就把端点吸附到精确对齐，
     // 并画一条虚线 + 文字标签告诉用户「现在是水平 / 竖直 / 垂直」。
     private const double SnapGuideTolDeg = 7.0;   // 角度容差：7° 内认为对齐
+    private const double SnapGuideHoldDeg = 10.5; // 已吸住后要超过这个角才脱开（回滞，防抖动）
     private Canvas? _snapGuideLayer;
     private readonly List<Line> _snapGuideLines = [];
     private TextBlock? _snapGuideLabel;
@@ -1343,7 +1353,7 @@ public sealed partial class MainWindow
 
         // 按在圆点以外的纸上 = 放弃缩放：收起框、把笔还给墨迹层（这一下不写字）
         page.Frame.AddHandler(UIElement.PointerPressedEvent,
-            new PointerEventHandler((_, _) =>
+            new PointerEventHandler((_, args) =>
             {
                 // 点在选中工具条上不算「点空白处」，否则删除按钮还没收到 Click 框就被收掉了
                 if (_snapBarPressed)
@@ -1353,6 +1363,8 @@ public sealed partial class MainWindow
                 }
                 if (_snapDrag) return;
                 if (!ReferenceEquals(_snapPage, page)) return;
+                // 按在选中的直线本身上：不收起手柄，改为整条拖动平移
+                if (TryBeginSnapBodyDrag(page, args)) { args.Handled = true; return; }
                 HideSnapHandles();
             }),
             handledEventsToo: true);
@@ -1378,7 +1390,6 @@ public sealed partial class MainWindow
             host.Children.Add(visual);
 
             host.PointerPressed += (s, e) => SnapDotPressed(corner, s, e);
-            host.PointerMoved += SnapDotMoved;
             host.PointerReleased += SnapDotReleased;
             host.PointerCaptureLost += (_, _) => EndSnapDrag(commit: true);
 
@@ -1669,37 +1680,45 @@ public sealed partial class MainWindow
         // 统一选中工具条：摆在图形正上方，放不下时翻到下方；随缩放反向缩放保持屏幕尺寸不变。
         if (_snapToolBar is { } bar && _snapToolLabel is { } toolLabel)
         {
-            toolLabel.Text = SnapKindName(shape.Kind);
-            var shrink = 1 / zoom;
-            if (bar.RenderTransform is ScaleTransform scale)
+            // 拖动预览时工具条一律收起，不再每帧 Measure 一遍布局（直线跟手卡顿的来源之一）
+            if (preview)
             {
-                scale.ScaleX = scale.ScaleY = shrink;
+                bar.Visibility = Visibility.Collapsed;
             }
-            // 先显形再 Measure：Collapsed 的元素量出来是 0，会导致工具条从图形中心开始铺
-            bar.Visibility = Visibility.Visible;
-            bar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            var bw = bar.DesiredSize.Width * shrink;
-            var bh = bar.DesiredSize.Height * shrink;
-            var pageW = _snapPage?.W ?? 0;
-            var pageH = _snapPage?.H ?? 0;
-            var gap = 10 * shrink;
-            var edge = 6 * shrink;
-            var left = bounds.X + (bounds.Width - bw) / 2;
-            if (pageW > bw + edge * 2) left = Math.Clamp(left, edge, pageW - bw - edge);
-            var top = bounds.Y - bh - gap;
-            if (top < edge)
+            else
             {
-                var below = bounds.Y + bounds.Height + gap;
-                top = pageH <= 0 || below + bh <= pageH - edge ? below : bounds.Y + gap;
+                toolLabel.Text = SnapKindName(shape.Kind);
+                var shrink = 1 / zoom;
+                if (bar.RenderTransform is ScaleTransform scale)
+                {
+                    scale.ScaleX = scale.ScaleY = shrink;
+                }
+                // 先显形再 Measure：Collapsed 的元素量出来是 0，会导致工具条从图形中心开始铺
+                bar.Visibility = Visibility.Visible;
+                bar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                var bw = bar.DesiredSize.Width * shrink;
+                var bh = bar.DesiredSize.Height * shrink;
+                var pageW = _snapPage?.W ?? 0;
+                var pageH = _snapPage?.H ?? 0;
+                var gap = 10 * shrink;
+                var edge = 6 * shrink;
+                var left = bounds.X + (bounds.Width - bw) / 2;
+                if (pageW > bw + edge * 2) left = Math.Clamp(left, edge, pageW - bw - edge);
+                var top = bounds.Y - bh - gap;
+                if (top < edge)
+                {
+                    var below = bounds.Y + bounds.Height + gap;
+                    top = pageH <= 0 || below + bh <= pageH - edge ? below : bounds.Y + gap;
+                }
+                Canvas.SetLeft(bar, left);
+                Canvas.SetTop(bar, top);
+                bar.Visibility = Visibility.Visible;
             }
-            Canvas.SetLeft(bar, left);
-            Canvas.SetTop(bar, top);
-            bar.Visibility = preview ? Visibility.Collapsed : Visibility.Visible;
         }
 
         if (_snapPreview is null) return;
 
-        if (preview)
+        if (preview && !lineMode)
         {
             var previewOutline = shape.Outline();
             var pts = new PointCollection();
@@ -1710,6 +1729,7 @@ public sealed partial class MainWindow
         }
         else
         {
+            // 直线拖动时原笔迹本身已经跟着手指实时变形，不再叠一条细轮廓预览
             _snapPreview.Visibility = Visibility.Collapsed;
         }
     }
@@ -1773,6 +1793,9 @@ public sealed partial class MainWindow
         _snapRotateMode = false;
         _snapDragRotateDelta = 0;
         _snapDragTargetPoint = _snapDragOrigin;
+        _snapLineAlign = 0;
+        _snapLiveLine = false;
+        _snapMoveMode = false;
 
         // 直线：这一角就是端点编号（0=起点 1=终点），拖动走端点路径
         _snapLineMode = _snapShape.Kind == SnapKind.Line && _snapShape.Vertices.Count >= 2;
@@ -1794,26 +1817,72 @@ public sealed partial class MainWindow
         RestartSnapIdle();
     }
 
-    private void SnapDotMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_snapDrag || _snapPage is null || _snapDragShape is null) return;
-        if (e.Pointer.PointerId != _snapDragPointer) return;
-
-        var local = ToPagePoint(_snapPage, e.GetCurrentPoint(Viewport).Position);
-        ApplySnapDragPoint(local);
-        e.Handled = true;
-    }
-
     /// <summary>
     /// 视口统一转来的拖动（手柄 host 的 PointerMoved 在部分设备/命中路径下收不到；
-    /// Viewport 是 handledEventsToo，移动事件一定能到这里）。
+    /// Viewport 是 handledEventsToo，移动事件一定能到这里）。端点手柄不再单独挂
+    /// PointerMoved，免得一次移动进来跑两遍重活。
     /// </summary>
     private void SnapHandleMoveFromViewport(Point view)
     {
         if (!_snapDrag || _snapPage is null || _snapDragShape is null) return;
+        RestartSnapIdle();
         var local = ToPagePoint(_snapPage, view);
-        if (_snapRotateMode) ApplySnapRotatePoint(local);
+        if (_snapMoveMode) ApplySnapMovePoint(local);
+        else if (_snapRotateMode) ApplySnapRotatePoint(local);
         else ApplySnapDragPoint(local);
+    }
+
+    /// <summary>
+    /// 漏在选中直线本体上的指针按下：开始整条平移。
+    /// 命中区按屏幕 22px 换算到页面坐标（随缩放反向变化），整条线中线±tol 内都算按住。
+    /// </summary>
+    private bool TryBeginSnapBodyDrag(PageView page, PointerRoutedEventArgs e)
+    {
+        if (_snapShape is not { Kind: SnapKind.Line } line || line.Vertices.Count < 2) return false;
+        if (!ReferenceEquals(_snapPage, page)) return false;
+        if (_active is not { } session || !session.Pages.Contains(page)) return false;
+
+        var local = ToPagePoint(page, e.GetCurrentPoint(Viewport).Position);
+        var zoom = _zoom > 0 ? _zoom : 1;
+        var tol = Math.Max(12.0, 22.0 / zoom);
+        if (DistanceToSegment(local, line.Vertices[0], line.Vertices[1]) > tol) return false;
+
+        _snapDrag = true;
+        _snapDragCorner = -1;
+        _snapDragShape = line;
+        _snapDragStart = line.Bounds();
+        _snapDragOrigin = local;
+        _snapDragTargetPoint = local;
+        _snapDragPointer = e.Pointer.PointerId;
+        _snapConsumedPointer = e.Pointer.PointerId;
+        _snapLineMode = false;
+        _snapVertexMode = false;
+        _snapRotateMode = false;
+        _snapMoveMode = true;
+        _snapMoveDelta = default;
+        _snapLineAlign = 0;
+        _snapLiveLine = false;
+        HideSnapGuides();
+        try { Viewport.CapturePointer(e.Pointer); } catch { }
+        InkProbe.Log($"SNAP move down at=({local.X:F0},{local.Y:F0})");
+        RestartSnapIdle();
+        return true;
+    }
+
+    /// <summary>整条平移拖动：原笔迹用 PointTransform 跟着手指走，手柄 / 工具条同步。</summary>
+    private void ApplySnapMovePoint(Point local)
+    {
+        if (_snapDragShape is not { } shape) return;
+        var dx = local.X - _snapDragOrigin.X;
+        var dy = local.Y - _snapDragOrigin.Y;
+        _snapMoveDelta = new Point(dx, dy);
+        var live = System.Numerics.Matrix3x2.CreateTranslation((float)dx, (float)dy);
+        foreach (var stroke in _snapInk)
+        {
+            try { stroke.PointTransform = live; } catch { }
+        }
+        _snapLiveLine = true;
+        UpdateSnapVisual(shape.Translated(dx, dy), preview: true);
     }
 
     private void ApplySnapDragPoint(Point local)
@@ -1837,6 +1906,19 @@ public sealed partial class MainWindow
             local = ApplyLineAlignment(other, local);
 
             _snapDragLinePoint = local;
+
+            // 原笔迹本身跟着手指实时旋转 / 伸缩：PointTransform 只是渲染期的仿射变换，
+            // 不改点位数据、不进撤销栈（抬手时 EndSnapDrag 再按最终端点重建真笔迹）。
+            // 以前只动一根细轮廓预览、原笔迹钉在原地，拖起来像卡住，还多出一条
+            // 旧位置的黑线看着像「基准线跑偏」。
+            var from = lineShape.Vertices[Math.Min(_snapDragCorner, lineShape.Vertices.Count - 1)];
+            var live = LineEndpointTransform(other, from, local);
+            foreach (var stroke in _snapInk)
+            {
+                try { stroke.PointTransform = live; } catch { }
+            }
+            _snapLiveLine = true;
+
             UpdateSnapVisual(lineShape.WithLineEndpoint(_snapDragCorner, local), preview: true);
             return;
         }
@@ -1926,8 +2008,32 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
+    /// 直线端点拖动时给原笔迹用的仿射变换：固定 anchor 不动，把 from 映射到 to
+    /// （等价于绕 anchor 旋转并等比缩放）。InkStroke.PointTransform 只影响渲染，
+    /// 不改点位，抬手后 EndSnapDrag 会按最终端点重建新笔迹。
+    /// </summary>
+    private static System.Numerics.Matrix3x2 LineEndpointTransform(Point anchor, Point from, Point to)
+    {
+        var vx = from.X - anchor.X;
+        var vy = from.Y - anchor.Y;
+        var wx = to.X - anchor.X;
+        var wy = to.Y - anchor.Y;
+        var v2 = vx * vx + vy * vy;
+        if (v2 < 1e-9) return System.Numerics.Matrix3x2.Identity;
+
+        // 复数除法 (wx + i·wy) / (vx + i·vy) = 缩放·cosθ + i·缩放·sinθ
+        var cs = (vx * wx + vy * wy) / v2;
+        var sn = (vx * wy - vy * wx) / v2;
+        var m31 = anchor.X - (anchor.X * cs - anchor.Y * sn);
+        var m32 = anchor.Y - (anchor.X * sn + anchor.Y * cs);
+        return new System.Numerics.Matrix3x2((float)cs, (float)sn, (float)-sn, (float)cs,
+                                              (float)m31, (float)m32);
+    }
+
+    /// <summary>
     /// 把拖动端点吸附到最近的对齐目标，并画虚线提示。返回吸附后的端点。
     /// 优先级：与已有直线垂直 > 水平 > 竖直（垂直最能体现用户意图）。
+    /// 已吸住的轴用更宽的退出门槛（回滞），避免停在临界角时对齐线来回跑、线看着「跑偏」。
     /// </summary>
     private Point ApplyLineAlignment(Point anchor, Point raw)
     {
@@ -1935,11 +2041,13 @@ public sealed partial class MainWindow
         var dx = raw.X - anchor.X;
         var dy = raw.Y - anchor.Y;
         var len = Math.Sqrt(dx * dx + dy * dy);
-        if (len < 0.001) return raw;
+        if (len < 0.001) { _snapLineAlign = 0; return raw; }
 
         var ux = dx / len;
         var uy = dy / len;                       // 当前单位方向
         var tol = Math.Sin(SnapGuideTolDeg * Math.PI / 180.0);
+        var tolHold = Math.Sin(SnapGuideHoldDeg * Math.PI / 180.0);
+        var prev = _snapLineAlign;
 
         // ---- 与已有直线垂直：|当前方向 · 参考方向| < sin(tol) ----
         var bestPerp = double.MaxValue;
@@ -1953,8 +2061,9 @@ public sealed partial class MainWindow
             var dot = Math.Abs(ux * (rx / rl) + uy * (ry / rl));
             if (dot < bestPerp) { bestPerp = dot; bestLine = (ra, rb); }
         }
-        if (bestPerp < tol && bestLine is { } refLine)
+        if (bestPerp < (prev == 1 ? tolHold : tol) && bestLine is { } refLine)
         {
+            _snapLineAlign = 1;
             // 把当前方向投影到参考线的垂线上，保持长度不变
             var rx = refLine.B.X - refLine.A.X;
             var ry = refLine.B.Y - refLine.A.Y;
@@ -1974,8 +2083,9 @@ public sealed partial class MainWindow
         }
 
         // ---- 水平：竖直分量足够小。虚线覆盖两端并各延伸一段（支持反向拖）----
-        if (Math.Abs(uy) < tol)
+        if (Math.Abs(uy) < (prev == 2 ? tolHold : tol))
         {
+            _snapLineAlign = 2;
             var snapped = new Point(raw.X, anchor.Y);
             var pad = Math.Max(40, len * 0.35);
             ShowSnapGuideLine(new Point(Math.Min(anchor.X, raw.X) - pad, anchor.Y),
@@ -1984,8 +2094,9 @@ public sealed partial class MainWindow
         }
 
         // ---- 竖直：水平分量足够小 ----
-        if (Math.Abs(ux) < tol)
+        if (Math.Abs(ux) < (prev == 3 ? tolHold : tol))
         {
+            _snapLineAlign = 3;
             var snapped = new Point(anchor.X, raw.Y);
             var pad = Math.Max(40, len * 0.35);
             ShowSnapGuideLine(new Point(anchor.X, Math.Min(anchor.Y, raw.Y) - pad),
@@ -1993,6 +2104,7 @@ public sealed partial class MainWindow
             return snapped;
         }
 
+        _snapLineAlign = 0;
         return raw;
     }
 
@@ -2057,6 +2169,7 @@ public sealed partial class MainWindow
         _snapConsumedPointer = e.Pointer.PointerId;
         _snapLineMode = false;
         _snapVertexMode = false;
+        _snapMoveMode = false;
         _snapRotateMode = true;
         _snapDragRotateDelta = 0;
         _snapDragTargetPoint = _snapDragOrigin;
@@ -2105,6 +2218,18 @@ public sealed partial class MainWindow
         _snapVertexMode = false;
         _snapRotateMode = false;
         _snapDragRotateDelta = 0;
+        _snapLineAlign = 0;
+        _snapMoveMode = false;
+        _snapMoveDelta = default;
+        // 直线拖动的实时变形只是渲染期 PointTransform，取消 / 收尾时恢复成点位原样
+        if (_snapLiveLine)
+        {
+            foreach (var stroke in _snapInk)
+            {
+                try { stroke.PointTransform = System.Numerics.Matrix3x2.Identity; } catch { }
+            }
+            _snapLiveLine = false;
+        }
         HideSnapGuides();
         _snapRefLines.Clear();
     }
@@ -2125,7 +2250,18 @@ public sealed partial class MainWindow
 
         // 直线：按拖动后的端点重建；其余：按最终包围盒重建
         SnapShape final;
-        if (_snapVertexMode && _snapDragShape is { Kind: SnapKind.Triangle } vertexShape
+        if (_snapMoveMode)
+        {
+            // 只是轻点了一下直线、没真的拖动：不重建笔迹、不记撤销，选中状态保持
+            if (Math.Abs(_snapMoveDelta.X) < 0.75 && Math.Abs(_snapMoveDelta.Y) < 0.75)
+            {
+                CancelSnapDrag();
+                if (_snapShape is { } same) UpdateSnapVisual(same, preview: false);
+                return;
+            }
+            final = _snapDragShape.Translated(_snapMoveDelta.X, _snapMoveDelta.Y);
+        }
+        else if (_snapVertexMode && _snapDragShape is { Kind: SnapKind.Triangle } vertexShape
             && _snapDragCorner < vertexShape.Vertices.Count)
         {
             final = vertexShape.WithVertex(_snapDragCorner, _snapDragTargetPoint);
@@ -2153,6 +2289,17 @@ public sealed partial class MainWindow
         {
             CancelSnapDrag();
             return;
+        }
+
+        // 拖动中挂上去的 PointTransform 只是渲染用，重建 / 记撤销之前必须还原，
+        // 否则进了 UndoStep.Removed 的旧笔迹带着变形，撤销回来位置会歪。
+        if (_snapLiveLine)
+        {
+            foreach (var stroke in _snapInk)
+            {
+                try { stroke.PointTransform = System.Numerics.Matrix3x2.Identity; } catch { }
+            }
+            _snapLiveLine = false;
         }
 
         var before = _snapInk;
@@ -2186,6 +2333,10 @@ public sealed partial class MainWindow
         _snapInk = after;
         _snapShape = final;
         _snapDragShape = null;
+        _snapLiveLine = false;
+        _snapLineAlign = 0;
+        _snapMoveMode = false;
+        _snapMoveDelta = default;
 
         UpdateSnapVisual(final, preview: false);
         RestartSnapIdle();

@@ -111,6 +111,7 @@ public sealed partial class MainWindow
         }
 
         flyout.Content = BuildPickerContent(useful, target?.Text, Pick);
+        L10n.Localize(flyout);
         flyout.ShowAt(anchor);
 
         InkProbe.Log($"CHARPICK open page={page.Index} strokes={strokes.Count} "

@@ -132,6 +132,7 @@ public sealed partial class FolderCard : UserControl
 
         // MenuFlyout 挂在局部变量上会被 GC 静默回收（弹不出来且无报错），必须留强引用
         _openMenu = flyout;
+        FocusNote.Services.L10n.Localize(flyout);
         flyout.ShowAt(MoreButton);
     }
 }

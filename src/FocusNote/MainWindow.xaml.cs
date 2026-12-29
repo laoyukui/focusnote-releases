@@ -550,6 +550,9 @@ public sealed partial class MainWindow : Window
         [ToolKind.Highlighter] = Color.FromArgb(255, 0xE8, 0xA3, 0x3D),
         [ToolKind.Laser] = Color.FromArgb(255, 0xE8, 0x39, 0x4B),
         [ToolKind.Text] = Color.FromArgb(255, 0x1E, 0x1B, 0x17),
+        // 图形工具也要有独立颜色条目：缺了它 SetToolColor 的 ContainsKey 直接丢弃，
+        // 点色板完全没反应（画出来的形状永远黑）。颜色随 ToolColors 一起落盘。
+        [ToolKind.Shape] = Color.FromArgb(255, 0x1E, 0x1B, 0x17),
     };
 
     /// <summary>当前工具的颜色（只读快捷方式）。</summary>
@@ -1105,6 +1108,7 @@ public sealed partial class MainWindow : Window
                 new PointerEventHandler(PenTool_PointerPressed), true);
 
         AppSettings.Load();
+        L10n.Init();           // 界面语言：在 XAML 文本与动态 UI 构建之前定下来
         RestoreToolColors();   // 0.9.24：色位和每支笔的颜色都跟着设置文件恢复
 
         // 侧栏宽度：恢复上次的拖拽结果（0.4.19）
@@ -1355,6 +1359,10 @@ public sealed partial class MainWindow : Window
 
         Root.Loaded += (_, _) =>
         {
+            // 整窗首次布局完成后，把 XAML 静态文本与已建卡片统一翻成当前语言
+            Title = L10n.WindowTitle;
+            L10n.Apply(Root);
+
             // 0.9.45：先记「窗口真的起来了」。启动早期直接切编辑页会让合成层 fail-fast
             // （双击 PDF 交给本程序打开、--open-first 都走这条路），见 WhenWindowReadyAsync。
             _windowReady.TrySetResult();
@@ -3792,26 +3800,62 @@ public sealed partial class MainWindow : Window
     /// <summary>首页的导入入口：导入完直接进编辑页。</summary>
     private async void OpenPdfHome_Click(object sender, RoutedEventArgs e) => await PickAndImportPdfAsync();
 
+    /// <summary>
+    /// 一次可选多份 PDF，逐份复制进库；导入完打开第一份（只选一份时行为不变）。
+    /// </summary>
     private async Task PickAndImportPdfAsync()
     {
         if (_busy) return;
         if (!await EnsureCanEditAsync("导入 PDF")) return;
 
-        var picker = new FileOpenPicker
+        IReadOnlyList<Windows.Storage.StorageFile>? files = null;
+        try
         {
-            SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
-            ViewMode = PickerViewMode.List
-        };
-        picker.FileTypeFilter.Add(".pdf");
+            var picker = new FileOpenPicker
+            {
+                SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
+                ViewMode = PickerViewMode.List
+            };
+            picker.FileTypeFilter.Add(".pdf");
 
-        // 桌面应用必须在 picker 上挂 HWND，否则调用会直接抛异常
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
+            // 桌面应用必须在 picker 上挂 HWND，否则调用会直接抛异常
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
 
-        var file = await picker.PickSingleFileAsync();
-        if (file is null) return;
+            files = await picker.PickMultipleFilesAsync();
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("打不开文件选择框", ex.Message);
+            return;
+        }
+
+        if (files is null || files.Count == 0) return;
+
+        var paths = files.Select(f => f.Path)
+                         .Where(p => !string.IsNullOrWhiteSpace(p))
+                         .ToList();
+        if (paths.Count == 0) return;
 
         // 在哪个文件夹里点的新建，导入的 PDF 就落在哪个文件夹
-        await ImportPdfAsync(file.Path, CurrentFolder);
+        var (entries, failures) = await ImportPdfsAsync(paths, CurrentFolder);
+
+        if (entries.Count == 0)
+        {
+            await ShowMessageAsync("打不开这些 PDF", failures.Count > 0
+                ? string.Join("\n", failures)
+                : "没有可导入的 PDF 文件");
+            return;
+        }
+
+        if (failures.Count > 0)
+            await ShowMessageAsync("部分 PDF 导入失败", string.Join("\n", failures));
+
+        await OpenEntryAsync(entries[0]);
+
+        // 首页卡片的封面：导入后就顺手把首页缩略图渲出来（后台跑，不挡打开）。
+        // 批量导入时每一本都要补，不然退回首页会看到好几张图案封面。
+        foreach (var entry in entries)
+            _ = NoteLibrary.Current.EnsurePdfThumbAsync(entry);
     }
 
     /// <summary>当前正在看的文件夹；不在文件夹视图里就是「未分类」。</summary>
@@ -3819,6 +3863,34 @@ public sealed partial class MainWindow : Window
 
     /// <summary>供命令行启动与自动化测试直接调用。</summary>
     public Task LoadPdfFromPathAsync(string path) => ImportPdfAsync(path);
+
+    /// <summary>
+    /// 供命令行一次打开多份 PDF（资源管理器多选后「打开方式」）。
+    /// 全部入库后打开第一份，和文件选择框多选的行为一致。
+    /// </summary>
+    public async Task LoadPdfsFromPathsAsync(IEnumerable<string> paths)
+    {
+        var list = new List<string>();
+        foreach (var p in paths)
+            if (!string.IsNullOrWhiteSpace(p)) list.Add(p);
+        if (list.Count == 0) return;
+
+        var (entries, failures) = await ImportPdfsAsync(list);
+        if (entries.Count == 0)
+        {
+            await ShowMessageAsync("打不开这些 PDF", failures.Count > 0
+                ? string.Join("\n", failures)
+                : "没有可导入的 PDF 文件");
+            return;
+        }
+
+        if (failures.Count > 0)
+            await ShowMessageAsync("部分 PDF 导入失败", string.Join("\n", failures));
+
+        await OpenEntryAsync(entries[0]);
+        foreach (var entry in entries)
+            _ = NoteLibrary.Current.EnsurePdfThumbAsync(entry);
+    }
 
     /// <summary>调试用：直接打开最近编辑的一本笔记（命令行 --open-first）。</summary>
     public async Task OpenFirstNoteAsync()
@@ -5528,44 +5600,72 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 导入 PDF：先复制进库，再打开库内副本。
+    /// 批量导入 PDF：先复制进库，再打开库内副本。
     /// 这样一来源文件被删、被移动、被别的程序独占，都不影响后续批注。
+    /// 单份坏了不影响其它份，失败原因汇总给调用方提示。
     /// </summary>
-    private async Task ImportPdfAsync(string path, string folder = "")
+    private async Task<(List<NoteEntry> Entries, List<string> Failures)> ImportPdfsAsync(
+        IEnumerable<string> paths, string folder = "")
     {
+        var entries = new List<NoteEntry>();
+        var failures = new List<string>();
+
         _busy = true;
         try
         {
-            var entry = await NoteLibrary.Current.ImportPdfAsync(path, folder);
-
-            // 老版本的批注是按 PDF 路径哈希存的，顺手搬过来，升级不丢笔迹
-            try
+            foreach (var path in paths)
             {
-                var legacy = NoteStore.LegacyPathFor(path);
-                var target = NoteStore.PathFor(entry.Id);
-                if (File.Exists(legacy) && !File.Exists(target)) File.Copy(legacy, target);
-            }
-            catch
-            {
-                // 迁移失败就当作没有旧批注
-            }
+                try
+                {
+                    var entry = await NoteLibrary.Current.ImportPdfAsync(path, folder);
 
-            _busy = false;
-            await OpenEntryAsync(entry);
+                    // 老版本的批注是按 PDF 路径哈希存的，顺手搬过来，升级不丢笔迹
+                    try
+                    {
+                        var legacy = NoteStore.LegacyPathFor(path);
+                        var target = NoteStore.PathFor(entry.Id);
+                        if (File.Exists(legacy) && !File.Exists(target)) File.Copy(legacy, target);
+                    }
+                    catch
+                    {
+                        // 迁移失败就当作没有旧批注
+                    }
 
-            // 首页卡片的封面：导入后就顺手把首页缩略图渲出来（后台跑，不挡打开）。
-            // 不提前做的话，用户从编辑页退回首页会先看到一张图案封面，
-            // 后台补图跑完才"啪"地换成文档首页，很跳眼。
-            _ = NoteLibrary.Current.EnsurePdfThumbAsync(entry);
-        }
-        catch (Exception ex)
-        {
-            await ShowMessageAsync("打不开这个 PDF", ex.Message);
+                    entries.Add(entry);
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{System.IO.Path.GetFileName(path)}：{ex.Message}");
+                }
+            }
         }
         finally
         {
             _busy = false;
         }
+
+        return (entries, failures);
+    }
+
+    /// <summary>单份导入（命令行打开、导出后重开等旧入口）：入库后直接打开。</summary>
+    private async Task ImportPdfAsync(string path, string folder = "")
+    {
+        var (entries, failures) = await ImportPdfsAsync([path], folder);
+        if (entries.Count == 0)
+        {
+            await ShowMessageAsync("打不开这个 PDF", failures.FirstOrDefault() ?? "未知错误");
+            return;
+        }
+
+        if (failures.Count > 0)
+            await ShowMessageAsync("导入失败", failures[0]);
+
+        await OpenEntryAsync(entries[0]);
+
+        // 首页卡片的封面：导入后就顺手把首页缩略图渲出来（后台跑，不挡打开）。
+        // 不提前做的话，用户从编辑页退回首页会先看到一张图案封面，
+        // 后台补图跑完才"啪"地换成文档首页，很跳眼。
+        _ = NoteLibrary.Current.EnsurePdfThumbAsync(entries[0]);
     }
 
     /// <summary>

@@ -139,6 +139,7 @@ public sealed partial class FolderCoverCard : UserControl
         flyout.Items.Add(remove);
 
         _openMenu = flyout;
+        FocusNote.Services.L10n.Localize(flyout);
         flyout.ShowAt(TitleButton);
     }
 }

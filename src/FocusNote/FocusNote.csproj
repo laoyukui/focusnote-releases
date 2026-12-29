@@ -31,7 +31,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.8.18</Version>
+    <Version>1.8.19</Version>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <!-- InkCanvas 目前仅在 Windows App SDK 实验通道可用，锁定版本，不做升级 -->
     <NoWarn>$(NoWarn);CS8305</NoWarn>
@@ -62,6 +62,8 @@
     <!-- 1.2.6 内置图文说明书：一份 PDF，随软件离线发货。
          非打包应用按 exe 目录解析路径，必须复制到输出目录。 -->
     <Content Include="Assets\Help\*.pdf" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 中英界面词表：运行时按设置读取，改文案不用重新编译 -->
+    <Content Include="Assets\Localization\*.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- 商店包图标：仅 MSIX 模式纳入（被 Package.appxmanifest 引用）。Inno 流程忽略 -->
     <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\StoreLogo.png" />
     <Content Condition="'$(MsixPackage)' == 'true'" Include="Assets\Logo.png" />

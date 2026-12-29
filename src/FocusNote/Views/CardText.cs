@@ -16,7 +16,8 @@ internal static class CardText
     /// <summary>笔记卡的副标题：<c>PDF · 32 页 · 09/10</c>（非 PDF 不带类型前缀）。</summary>
     public static string Meta(Services.NoteEntry entry)
     {
-        var pages = $"{entry.PageCount} 页";
+        var en = Services.L10n.IsEnglish;
+        var pages = en ? $"{entry.PageCount} pages" : $"{entry.PageCount} 页";
         var date = FriendlyDate(entry.UpdatedAt);
         var meta = entry.IsPdf ? $"PDF · {pages} · {date}" : $"{pages} · {date}";
         if (entry.Tags.Count == 0) return meta;
@@ -30,14 +31,25 @@ internal static class CardText
     /// <summary>文件夹卡的副标题：<c>12 个笔记 · 09/10</c>；空文件夹只写「空文件夹」。</summary>
     public static string FolderMeta(int noteCount, DateTime? latest)
         => noteCount == 0 || latest is null
-            ? "空文件夹"
-            : $"{noteCount} 个笔记 · {FriendlyDate(latest.Value)}";
+            ? Services.L10n.T("空文件夹")
+            : Services.L10n.IsEnglish
+                ? $"{noteCount} notes · {FriendlyDate(latest.Value)}"
+                : $"{noteCount} 个笔记 · {FriendlyDate(latest.Value)}";
 
     /// <summary>把时间写成人话。未来时间（时钟偏差）当作「刚刚」，别显示成负数分钟。</summary>
     public static string FriendlyDate(DateTime time)
     {
         var now = DateTime.Now;
         var span = now - time;
+
+        if (Services.L10n.IsEnglish)
+        {
+            if (span.TotalMinutes < 1) return "Just now";
+            if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes} min ago";
+            if (time.Date == now.Date) return "Today " + time.ToString("HH:mm", CultureInfo.InvariantCulture);
+            if (time.Date == now.Date.AddDays(-1)) return "Yesterday";
+            return time.ToString("MM/dd", CultureInfo.InvariantCulture);
+        }
 
         if (span.TotalMinutes < 1) return "刚刚";
         if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes} 分钟前";

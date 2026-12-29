@@ -162,7 +162,8 @@ public sealed partial class MainWindow
             .Where(n => Matches(n, includeSubfolders: true))
             .ToList();
 
-        HomeCountText.Text = matched.Count + " 篇";
+        var en = L10n.IsEnglish;
+        HomeCountText.Text = en ? $"{matched.Count} notes" : matched.Count + " 篇";
 
         var latest = matched.Count > 0 ? matched.Max(n => n.UpdatedAt) : (DateTime?)null;
         var when = latest is null ? "" : CardText.FriendlyDate(latest.Value);
@@ -170,45 +171,52 @@ public sealed partial class MainWindow
         if (query.Length > 0)
         {
             HomeSubtitle.Text = matched.Count > 0
-                ? $"找到 {matched.Count} 份与“{query}”相关的资料"
-                : "没有找到相关资料，换个关键词试试";
+                ? en ? $"Found {matched.Count} items matching \"{query}\"" : $"找到 {matched.Count} 份与“{query}”相关的资料"
+                : L10n.T("没有找到相关资料，换个关键词试试");
         }
         else if (_kindFilter is not null)
         {
-            var kind = _kindFilter == NoteKind.Note ? "笔记" : "PDF";
+            var kind = _kindFilter == NoteKind.Note ? (en ? "note" : "笔记") : "PDF";
             HomeSubtitle.Text = latest is null
-                ? $"这里还没有 {kind} 资料"
-                : $"{matched.Count} 份{kind} · 最近编辑 {when}";
+                ? en ? $"No {kind} items here yet" : $"这里还没有 {kind} 资料"
+                : en ? $"{matched.Count} {kind} items · Last edited {when}" : $"{matched.Count} 份{kind} · 最近编辑 {when}";
         }
         else if (_filter == HomeFilter.All)
         {
             HomeSubtitle.Text = latest is null
-                ? "还没有笔记，点右上角「新建笔记」开始"
-                : $"{matched.Count} 份资料 · 最近编辑 {when}";
+                ? L10n.T("还没有笔记，点右上角「新建笔记」开始")
+                : en ? $"{matched.Count} items · Last edited {when}" : $"{matched.Count} 份资料 · 最近编辑 {when}";
         }
         else if (_filter == HomeFilter.Folder)
         {
             HomeSubtitle.Text = latest is null
-                ? "这个文件夹还是空的"
-                : $"{matched.Count} 份资料 · 最近编辑 {when}";
+                ? L10n.T("这个文件夹还是空的")
+                : en ? $"{matched.Count} items · Last edited {when}" : $"{matched.Count} 份资料 · 最近编辑 {when}";
         }
         else if (_filter == HomeFilter.Unfiled)
         {
-            HomeSubtitle.Text = $"{matched.Count} 份资料，等待放进合适的文件夹";
+            HomeSubtitle.Text = en
+                ? $"{matched.Count} items waiting to be placed in a folder"
+                : $"{matched.Count} 份资料，等待放进合适的文件夹";
         }
         else if (_filter == HomeFilter.Untagged)
         {
-            HomeSubtitle.Text = $"{matched.Count} 份资料尚未添加标签";
+            HomeSubtitle.Text = en
+                ? $"{matched.Count} items have no tags yet"
+                : $"{matched.Count} 份资料尚未添加标签";
         }
         else if (_filter == HomeFilter.Trash)
         {
-            HomeSubtitle.Text = matched.Count == 0 ? "回收站是空的" : $"{matched.Count} 份笔记已移入回收站";
+            HomeSubtitle.Text = matched.Count == 0
+                ? L10n.T("回收站是空的")
+                : en ? $"{matched.Count} notes in the Recycle Bin" : $"{matched.Count} 份笔记已移入回收站";
         }
         else
         {
             HomeSubtitle.Text = latest is null
-                ? $"# {_tagFilter} · 还没有相关资料"
-                : $"# {_tagFilter} · {matched.Count} 份资料 · 最近编辑 {when}";
+                ? en ? $"# {_tagFilter} · No matching items" : $"# {_tagFilter} · 还没有相关资料"
+                : en ? $"# {_tagFilter} · {matched.Count} items · Last edited {when}"
+                     : $"# {_tagFilter} · {matched.Count} 份资料 · 最近编辑 {when}";
         }
         UpdateHomeTitle();
     }
@@ -216,6 +224,13 @@ public sealed partial class MainWindow
     private static string HomeGreeting()
     {
         var hour = DateTime.Now.Hour;
+        if (L10n.IsEnglish)
+        {
+            if (hour < 6) return "It's late";
+            if (hour < 12) return "Good morning";
+            if (hour < 18) return "Good afternoon";
+            return "Good evening";
+        }
         if (hour < 6) return "夜深了";
         if (hour < 12) return "上午好";
         if (hour < 18) return "下午好";
@@ -229,6 +244,8 @@ public sealed partial class MainWindow
     private static string HomeHeadline()
     {
         var tail = AppSettings.HomeGreetingCustom;
+        if (L10n.IsEnglish)
+            return $"{HomeGreeting()}, {(string.IsNullOrWhiteSpace(tail) ? "Welcome back" : tail)}";
         if (string.IsNullOrWhiteSpace(tail)) tail = "欢迎回来";
         return $"{HomeGreeting()}，{tail}";
     }
@@ -236,6 +253,20 @@ public sealed partial class MainWindow
     private static string HomeTodayLine()
     {
         var now = DateTime.Now;
+        if (L10n.IsEnglish)
+        {
+            var enDay = now.DayOfWeek switch
+            {
+                DayOfWeek.Monday => "Monday",
+                DayOfWeek.Tuesday => "Tuesday",
+                DayOfWeek.Wednesday => "Wednesday",
+                DayOfWeek.Thursday => "Thursday",
+                DayOfWeek.Friday => "Friday",
+                DayOfWeek.Saturday => "Saturday",
+                _ => "Sunday"
+            };
+            return $"{now.ToString("MMMM d", System.Globalization.CultureInfo.InvariantCulture)} · {enDay}";
+        }
         var weekday = now.DayOfWeek switch
         {
             DayOfWeek.Monday => "星期一",
@@ -259,26 +290,29 @@ public sealed partial class MainWindow
             ? Visibility.Visible
             : Visibility.Collapsed;
 
+        var lib = L10n.IsEnglish ? "Library" : "资料库";
         var scope = _filter switch
         {
             HomeFilter.Folder when _folderFilter.Length > 0 => _folderFilter.Replace("/", " / "),
-            HomeFilter.Unfiled => "未分类",
-            HomeFilter.Untagged => "未标签",
-            HomeFilter.Trash => "回收站",
+            HomeFilter.Unfiled => L10n.T("未分类"),
+            HomeFilter.Untagged => L10n.T("未标签"),
+            HomeFilter.Trash => L10n.T("回收站"),
             HomeFilter.Tag when _tagFilter.Length > 0 => "# " + _tagFilter,
             _ => ""
         };
 
         if (_searchText.Length > 0)
         {
-            HomeEyebrow.Text = scope.Length > 0 ? $"资料库 / {scope} / 搜索" : "资料库 / 搜索";
-            SectionTitle.Text = "搜索结果";
+            HomeEyebrow.Text = scope.Length > 0
+                ? L10n.IsEnglish ? $"{lib} / {scope} / Search" : $"资料库 / {scope} / 搜索"
+                : L10n.IsEnglish ? $"{lib} / Search" : "资料库 / 搜索";
+            SectionTitle.Text = L10n.T("搜索结果");
             return;
         }
 
         if (inFolder)
         {
-            HomeEyebrow.Text = "资料库 / " + scope;
+            HomeEyebrow.Text = $"{lib} / " + scope;
             SectionTitle.Text = NoteLibrary.NameOf(_folderFilter);
             return;
         }
@@ -290,14 +324,14 @@ public sealed partial class MainWindow
             return;
         }
 
-        HomeEyebrow.Text = "资料库 / " + scope;
+        HomeEyebrow.Text = $"{lib} / " + scope;
         SectionTitle.Text = _filter switch
         {
-            HomeFilter.Unfiled => "未分类",
-            HomeFilter.Untagged => "未标签",
-            HomeFilter.Trash => "回收站",
+            HomeFilter.Unfiled => L10n.T("未分类"),
+            HomeFilter.Untagged => L10n.T("未标签"),
+            HomeFilter.Trash => L10n.T("回收站"),
             HomeFilter.Tag when _tagFilter.Length > 0 => "# " + _tagFilter,
-            _ => "全部笔记"
+            _ => L10n.T("全部笔记")
         };
     }
 
@@ -1450,10 +1484,12 @@ public sealed partial class MainWindow
         // 空状态提示：文件夹层说「还没有笔记」，搜索结果说「没搜到」
         _emptyHintShown = shown == 0 && _resumeCard is null;
         EmptyHint.Text = _searchText.Length > 0
-            ? $"没有找到包含「{_searchText}」的资料，换个关键词试试"
+            ? L10n.IsEnglish
+                ? $"No items containing \"{_searchText}\" found; try another keyword"
+                : $"没有找到包含「{_searchText}」的资料，换个关键词试试"
             : AtFolderLevel
-                ? "这里还没有笔记。点右上角的「新建笔记」，或者把已有笔记移进来。"
-                : "还没有笔记。点右上角的「新建笔记」开始。";
+                ? L10n.T("这里还没有笔记。点右上角的「新建笔记」，或者把已有笔记移进来。")
+                : L10n.T("还没有笔记。点右上角的「新建笔记」开始。");
         EmptyHint.Visibility = _emptyHintShown ? Visibility.Visible : Visibility.Collapsed;
 
         // 卡片/行都是新建的，批量选择态要重新刷一遍（选择的 Id 集合在重建期间是保留的）
@@ -1463,6 +1499,7 @@ public sealed partial class MainWindow
         _ = SweepThumbnailsAsync();
 
         UpdateHomeHeader();
+        L10n.Apply(HomeView);   // 重建出的卡片与空态提示同步当前语言
     }
 
     private static NoteEntry? PickResumeEntry(List<NoteEntry> pool)
@@ -2065,6 +2102,7 @@ public sealed partial class MainWindow
 
         // MenuFlyout 只挂在局部变量上会被 GC 静默回收，必须留强引用。
         _navNewNoteMenu = flyout;
+        L10n.Localize(flyout);
         flyout.ShowAt(anchor);
     }
 
@@ -2099,6 +2137,7 @@ public sealed partial class MainWindow
         }
 
         _homeSortMenu = flyout;
+        L10n.Localize(flyout);
         flyout.ShowAt(HomeSortButton);
     }
 

@@ -400,6 +400,10 @@ public sealed partial class MainWindow
         var pointerPoint = e.GetCurrentPoint(Viewport);
         var pos = pointerPoint.Position;
 
+        // Snap 手柄 / 选中直线本体已经接管了这根指针（按压时先于这里登记过 id）：
+        // 所有工具统一早退，免得被文本框、图形、套索、书写分支再吃一遍。
+        if (e.Pointer.PointerId == _snapConsumedPointer) { e.Handled = true; return; }
+
         // 文本框工具（1.8.17）：笔 / 鼠标点纸面 = 新建或编辑文字框；笔尾仍只当橡皮。
         // 触摸（1.8.17 触屏适配）：按下先记成「候选轻点」，继续走普通触摸流程 ——
         // 轻点抬手时才开框 / 改字，拖动照常翻页，双指照常缩放。
@@ -451,9 +455,8 @@ public sealed partial class MainWindow
         }
 
         // 0.9.58：图形直线画完后给的是「两端点圆点」手柄（一笔成型那套 SnapLayer）。
-        // 端点 host 的 PointerPressed 先于这里触发并登记 _snapConsumedPointer；它已 set
-        // Handled，但 OnViewportPressed 是 handledEventsToo 仍会收到——必须早退，否则按在
-        // 端点上会被当成「画新形状」又起一笔。这根 id 直到抬手才清（见 released 守卫）。
+        // 端点 host / 直线本体按压在更早的位置登记 _snapConsumedPointer 并已统一早退；
+        // 这里再守一道（手指路径等），这根 id 直到抬手才清（见 released 守卫）。
         if (e.Pointer.PointerId == _snapConsumedPointer) { e.Handled = true; return; }
 
         // 图形工具：画形状，不写字、不平移。提前拦截，别走后面的书写 / 平移分支。

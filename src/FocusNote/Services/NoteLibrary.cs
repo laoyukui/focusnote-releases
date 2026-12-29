@@ -1649,6 +1649,9 @@ public static class AppSettings
     /// <summary>界面主题。"System" / "Light" / "Dark"，其余值一律按跟随系统处理。</summary>
     public static string Theme { get; private set; } = "System";
 
+    /// <summary>界面语言："Chinese"（默认）或 "English"。</summary>
+    public static string Language { get; private set; } = "Chinese";
+
     /// <summary>首页左栏宽度（像素）。默认 236，范围 200~380。落盘后由设置文件恢复。</summary>
     public static double SidebarWidth { get; private set; } = 236;
 
@@ -1747,6 +1750,7 @@ public static class AppSettings
         public int AutoBackupMinutes { get; set; } = 15;
         public int AutoKeepCount { get; set; } = 10;
         public string Theme { get; set; } = "System";
+        public string Language { get; set; } = "Chinese";
         public double SidebarWidth { get; set; }
         public string LastOpenedId { get; set; } = "";
         public bool LegacyImportDone { get; set; }
@@ -1839,6 +1843,7 @@ public static class AppSettings
             AutoBackupMinutes = Math.Clamp(data.AutoBackupMinutes, 5, 120);
             AutoKeepCount = Math.Clamp(data.AutoKeepCount, 3, 50);
             Theme = data.Theme is "Light" or "Dark" ? data.Theme : "System";
+            Language = data.Language == "English" ? "English" : "Chinese";
 
             if (data.SidebarWidth is >= 200 and <= 380)
                 SidebarWidth = data.SidebarWidth;
@@ -2094,6 +2099,13 @@ public static class AppSettings
         Save();
     }
 
+    /// <summary>记界面语言。只认 Chinese / English。</summary>
+    public static void SetLanguage(string language)
+    {
+        Language = language == "English" ? "English" : "Chinese";
+        Save();
+    }
+
     /// <summary>记侧栏宽度（自动收敛到 200~380）。</summary>
     public static void SetSidebarWidth(double width)
     {
@@ -2222,6 +2234,7 @@ public static class AppSettings
                 AutoBackupMinutes = AutoBackupMinutes,
                 AutoKeepCount = AutoKeepCount,
                 Theme = Theme,
+                Language = Language,
                 SidebarWidth = SidebarWidth,
                 LastOpenedId = LastOpenedId,
                 LegacyImportDone = LegacyImportDone,

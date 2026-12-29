@@ -318,7 +318,14 @@ public sealed partial class MainWindow
         // 再 ClearLasso（框和按钮一起被移除），按钮就永远点不到了。
         if (InLassoButton(p)) return;
 
-        // 顶部中央旋转手柄：笔画 / 图片可以旋转（文字没有旋转姿态）。
+        // 直线选中态（两端圆圈手柄）：按在直线本身上 = 整条拖动平移。
+        // 套索层是页面里最先拿到指针的一层，必须先在这里接住；否则会先跑到下面的
+        // ClearLasso + HideSnapHandles，手柄一收就变成「画新套索」了。
+        if (ReferenceEquals(_snapPage, page) && TryBeginSnapBodyDrag(page, e))
+        {
+            e.Handled = true;
+            return;
+        }
         if (hasSelection && (_lassoStrokes.Count > 0 || _lassoImages.Count > 0)
             && _lassoTexts.Count == 0
             && InLassoRotateHandle(p))

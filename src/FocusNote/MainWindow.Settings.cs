@@ -3013,6 +3013,7 @@ public sealed partial class MainWindow
             _openFlyouts.Remove(flyout);
             SyncCanvasInput();
         };
+        L10n.Localize(flyout);
         flyout.ShowAt(anchor);
     }
 
@@ -5167,6 +5168,7 @@ public sealed partial class MainWindow
         // 所以点主题按钮时把整个设置窗收掉、按新主题重建，并回到刚才那一页。
         var currentPanelLabel = string.IsNullOrEmpty(initialPanel) ? "通用" : initialPanel;
         var reopeningForTheme = false;
+        var reopeningForLang = false;
 
         // ---------- 外观 ----------
         var themeOptions = new List<(Button Btn, ThemeMode Mode)>();
@@ -5279,6 +5281,124 @@ public sealed partial class MainWindow
             BorderThickness = new Thickness(1),
             Padding = new Thickness(12, 11, 12, 11),
             Child = themeRow
+        });
+
+        // ---------- 界面语言 ----------
+        var langOptions = new List<(Button Btn, AppLang Lang)>();
+        var langTrack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+        void RefreshLangOptions()
+        {
+            foreach (var (btn, lang) in langOptions)
+            {
+                var on = lang == L10n.Current;
+                btn.Background = on ? Res("Surface") : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                if (btn.Content is TextBlock tb)
+                {
+                    tb.Foreground = Res(on ? "AccentDeep" : "TextSecondary");
+                    tb.FontWeight = on
+                        ? Microsoft.UI.Text.FontWeights.SemiBold
+                        : Microsoft.UI.Text.FontWeights.Normal;
+                }
+            }
+        }
+        var langRow = new Grid { ColumnSpacing = 12 };
+        langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var langIcon = new FontIcon
+        {
+            Glyph = "\uF2B7",
+            FontFamily = IconFace,
+            FontSize = 16,
+            Foreground = Res("TextSecondary"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var langIconHost = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(8),
+            Background = Res("HoverBg"),
+            Child = langIcon
+        };
+        langRow.Children.Add(langIconHost);
+        var langTexts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        langTexts.Children.Add(new TextBlock
+        {
+            Text = "语言",
+            FontSize = 12.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = Res("TextPrimary")
+        });
+        langTexts.Children.Add(new TextBlock
+        {
+            Text = "切换整个界面的显示语言",
+            FontSize = 11,
+            Foreground = Res("TextTertiary")
+        });
+        Grid.SetColumn(langTexts, 1);
+        langRow.Children.Add(langTexts);
+
+        foreach (var lang in new[] { AppLang.Chinese, AppLang.English })
+        {
+            var label = lang == AppLang.Chinese ? "简体中文" : "English";
+            var btn = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = label,
+                    FontSize = 11.5,
+                    VerticalAlignment = VerticalAlignment.Center
+                },
+                Height = 30,
+                MinHeight = 0,
+                MinWidth = 0,
+                Padding = new Thickness(11, 0, 11, 0),
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(0),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                UseSystemFocusVisuals = false
+            };
+            AutomationProperties.SetName(btn, "语言：" + label);
+            var picked = lang;
+            btn.Click += async (_, _) =>
+            {
+                if (L10n.Current == picked || reopeningForLang) return;
+                reopeningForLang = true;
+                var keep = currentPanelLabel;
+                L10n.Set(picked, save: true, applyRoot: Root);
+                Title = L10n.WindowTitle;
+                if (settingsDialog is not null)
+                {
+                    settingsDialog.Hide();
+                    await Task.Delay(160);
+                }
+                L10n.Apply(Root);
+                await ShowSettingsDialogAsync(keep);
+            };
+            langOptions.Add((btn, picked));
+            langTrack.Children.Add(btn);
+        }
+        RefreshLangOptions();
+        var langTrackHost = new Border
+        {
+            Background = Res("HoverBg"),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = langTrack
+        };
+        Grid.SetColumn(langTrackHost, 2);
+        langRow.Children.Add(langTrackHost);
+        Add(new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = Res("Surface"),
+            BorderBrush = Res("Divider"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 11, 12, 11),
+            Child = langRow
         });
 
         // ---------- 首页问候语 ----------
@@ -5685,6 +5805,9 @@ public sealed partial class MainWindow
         // 双栏设置面板需要更宽：默认 ClassicMaxWidth=640 会把右侧开关/内容裁掉
         settingsDialog.Resources["ContentDialogMaxWidth"] = 840.0;
         settingsDialog.Resources["ContentDialogMinWidth"] = 760.0;
+
+        // 设置窗的静态文案统一按当前语言刷新（含各分类标题、开关行与按钮）
+        L10n.Apply(settingsRoot);
 
         StyleDialog(settingsDialog);
 
